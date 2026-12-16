@@ -16,8 +16,10 @@ posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 
 ## What `install` does
 
-1. Checks: root, Debian 13, x86_64, systemd, not installed yet.
-2. Asks: hostname, primary domain, admin email, public IPv4.
+1. Checks: root, Debian 13, x86_64, systemd, not installed yet, and outbound
+   port 25 (it greets Gmail's or Outlook's mail server). Refuses otherwise.
+2. Asks: hostname, primary domain, admin email, public IPv4 (a private,
+   shared or reserved address is refused). Reports a missing or wrong PTR record.
 3. Installs Debian packages: knot, nftables, unattended-upgrades.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.0 and verifies its pinned SHA-256.

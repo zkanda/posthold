@@ -132,7 +132,7 @@ pub fn own_records(cfg: &Config, zone: &Fqdn) -> Vec<Record> {
     ];
     for name in [&cfg.hostname, &ns1, &ns2] {
         if name.is_in(zone) {
-            r.push(Record { owner: name.clone(), ttl: 3600, rdata: Rdata::A(cfg.ipv4) });
+            r.push(Record { owner: name.clone(), ttl: 3600, rdata: Rdata::A(cfg.ipv4.addr()) });
         }
     }
     r

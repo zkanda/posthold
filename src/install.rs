@@ -6,7 +6,8 @@
 
 use crate::{
     apply,
-    config::{Config, Email, Fqdn},
+    config::{Config, Email, Fqdn, PublicIpv4},
+    dns,
     knot::Knot,
     paths, release,
     stalwart::Stalwart,
@@ -19,8 +20,9 @@ use registry::schema::{
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, Read, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, TcpStream, ToSocketAddrs},
     path::Path,
+    time::Duration,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -28,6 +30,7 @@ pub type Result<T> = std::result::Result<T, String>;
 pub fn install() -> Result<()> {
     preflight()?;
     let cfg = ask()?;
+    reverse_dns(&cfg);
 
     step("Installing Debian packages");
     packages()?;
@@ -73,6 +76,49 @@ fn preflight() -> Result<()> {
     if Path::new(paths::CONFIG).exists() {
         return Err(format!("Posthold is already installed: edit {} and run `posthold apply`", paths::CONFIG));
     }
+    println!("Checking that this server can reach port 25 on other mail servers...");
+    outbound_smtp()
+}
+
+/// Sending mail needs outbound port 25, which many hosting providers block.
+/// Passes if one large provider's mail server greets us.
+fn outbound_smtp() -> Result<()> {
+    let (mut tried, mut lookup_errors) = (Vec::new(), Vec::new());
+    for domain in ["gmail.com", "outlook.com"] {
+        let hosts = match dns::mx(domain) {
+            Ok(hosts) => hosts,
+            Err(e) => {
+                lookup_errors.push(format!("{domain}: {e}"));
+                continue;
+            }
+        };
+        for host in hosts.into_iter().take(2) {
+            match smtp_greeting(&host) {
+                Ok(()) => return Ok(()),
+                Err(e) => tried.push(format!("{host}: {e}")),
+            }
+        }
+    }
+    if tried.is_empty() {
+        return Err(format!("cannot look up other mail servers; check this server's DNS:\n  {}", lookup_errors.join("\n  ")));
+    }
+    Err(format!(
+        "this server cannot reach port 25 on other mail servers, so it cannot send mail:\n  {}\n\
+         Many hosting providers block outbound port 25 by default. Ask yours to lift the block, then run `posthold install` again.",
+        tried.join("\n  ")
+    ))
+}
+
+fn smtp_greeting(host: &str) -> Result<()> {
+    let addr = (host, 25).to_socket_addrs().map_err(|e| e.to_string())?.find(|a| a.is_ipv4()).ok_or("no IPv4 address")?;
+    let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    conn.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let mut code = [0u8; 3];
+    conn.read_exact(&mut code).map_err(|e| e.to_string())?;
+    if &code != b"220" {
+        return Err(format!("unexpected greeting {:?}", String::from_utf8_lossy(&code)));
+    }
+    let _ = conn.write_all(b"QUIT\r\n");
     Ok(())
 }
 
@@ -119,16 +165,12 @@ fn ask() -> Result<Config> {
         println!("  {hostname} must be inside {d}: Posthold serves ns1.{hostname} and ns2.{hostname} from that zone");
     };
     let admin_email: Email = ask_typed("Admin email for failure reports, best outside this server", None)?;
-    let ip_default = detect_ipv4().map(|ip| ip.to_string());
-    let ipv4: Ipv4Addr = loop {
-        match prompt("Public IPv4 address", ip_default.as_deref())?.parse::<Ipv4Addr>() {
-            Ok(ip) => break ip,
-            Err(e) => println!("  {e}"),
-        }
-    };
-    if ipv4.is_private() || ipv4.is_loopback() || ipv4.is_link_local() {
-        println!("  warning: {ipv4} is not a public address; DNS will point other servers at it");
+    let detected = detect_ipv4();
+    let ip_default = detected.and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok()).map(|ip| ip.to_string());
+    if let (Some(ip), None) = (detected, &ip_default) {
+        println!("  This server's own address, {ip}, is not public. Enter the public address your provider assigned.");
     }
+    let ipv4: PublicIpv4 = ask_typed("Public IPv4 address", ip_default.as_deref())?;
     let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain] };
     cfg.validate()?;
     Ok(cfg)
@@ -140,6 +182,25 @@ fn detect_ipv4() -> Option<Ipv4Addr> {
     let mut words = out.split_whitespace();
     words.find(|w| *w == "src")?;
     words.next()?.parse().ok()
+}
+
+/// Many receivers reject mail from an address whose PTR record is missing or
+/// names another host. Only the hosting provider can set it, so this reports.
+fn reverse_dns(cfg: &Config) {
+    let ip = cfg.ipv4;
+    let host = &cfg.hostname;
+    match dns::ptr(ip.addr()) {
+        Ok(names) if names.iter().any(|n| n == host.as_str()) => println!("\nReverse DNS: {ip} -> {host}"),
+        Ok(names) if names.is_empty() => {
+            println!("\nwarning: {ip} has no reverse DNS (PTR) record; many mail servers will reject its mail.");
+            println!("  Ask your hosting provider to set it to {host}.");
+        }
+        Ok(names) => {
+            println!("\nwarning: reverse DNS of {ip} is {}, not {host}; many mail servers will reject its mail.", names.join(", "));
+            println!("  Ask your hosting provider to set it to {host}.");
+        }
+        Err(e) => println!("\nwarning: could not look up reverse DNS of {ip}: {e}"),
+    }
 }
 
 // ---------- packages, secrets, binary ----------

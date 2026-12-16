@@ -8,6 +8,7 @@
 
 mod apply;
 mod config;
+mod dns;
 mod firewall;
 mod install;
 mod knot;
