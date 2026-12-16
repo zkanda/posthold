@@ -237,7 +237,11 @@ fn stalwart_binary() -> Result<()> {
     }
     println!("downloading {}", release::STALWART_URL);
     let mut bytes = Vec::new();
-    ureq::get(release::STALWART_URL)
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+        .get(release::STALWART_URL)
         .call()
         .map_err(|e| format!("download failed: {e}"))?
         .into_reader()
@@ -350,10 +354,13 @@ fn bootstrap(cfg: &Config) -> Result<()> {
 fn handoff(cfg: &Config) -> Result<()> {
     // Stalwart publishes its records to Knot shortly after it starts.
     let s = Stalwart::local()?;
-    let _ = system::wait_for("Stalwart's DNS records in Knot", 120, || {
-        let status = apply::dns_status(cfg, &s)?;
-        if status.iter().all(|(_, missing, total)| missing.is_empty() && *total > 0) { Ok(()) } else { Err("not yet".into()) }
+    let published = system::wait_for("Stalwart's DNS records in Knot", 120, || {
+        let missing: usize = apply::dns_status(cfg, &s)?.iter().map(|(_, missing, total)| if *total == 0 { 1 } else { missing.len() }).sum();
+        if missing == 0 { Ok(()) } else { Err(format!("{missing} RRsets not served yet")) }
     });
+    if let Err(e) = published {
+        println!("{e}\nThe check below shows which records are missing.");
+    }
 
     println!("\nAt your registrar, for each domain:");
     let ns1 = cfg.hostname.child("ns1");

@@ -1,6 +1,13 @@
 //! Small, checked wrappers around the OS: commands, files, services.
 
-use std::{io::Read, os::unix::fs::PermissionsExt, path::Path, process::Command, thread, time::Duration};
+use std::{
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -72,15 +79,63 @@ pub fn random_password() -> Result<String> {
     Ok(random_base64(24)?.chars().filter(char::is_ascii_alphanumeric).take(24).collect())
 }
 
-/// Retries `f` once a second until it succeeds or `secs` pass.
+/// Retries `f` about once a second until it succeeds or `secs` seconds have
+/// passed. Silent for the first few seconds; then says what it is waiting
+/// for, and every 30 seconds why it is still waiting.
 pub fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut last = String::new();
-    for _ in 0..secs {
-        match f() {
-            Ok(v) => return Ok(v),
-            Err(e) => last = e,
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(secs);
+    let mut next_report = start + Duration::from_secs(30);
+    let mut waiting = false;
+    loop {
+        let last = match f() {
+            Ok(v) => {
+                if waiting {
+                    println!("{what}: ready after {}s", start.elapsed().as_secs());
+                }
+                return Ok(v);
+            }
+            Err(e) => e,
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("timed out after {secs}s waiting for {what}: {last}"));
         }
-        thread::sleep(Duration::from_secs(1));
+        if !waiting && now >= start + Duration::from_secs(3) {
+            println!("waiting for {what} (up to {secs}s)...");
+            waiting = true;
+        } else if waiting && now >= next_report {
+            println!("  still waiting for {what} after {}s: {last}", start.elapsed().as_secs());
+            next_report += Duration::from_secs(30);
+        }
+        thread::sleep(Duration::from_secs(1).min(deadline - now));
     }
-    Err(format!("timed out waiting for {what}: {last}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn wait_for_returns_once_ready() {
+        let mut tries = 0;
+        let got = wait_for("test", 10, || {
+            tries += 1;
+            if tries < 3 { Err("not yet".to_string()) } else { Ok(tries) }
+        });
+        assert_eq!(got, Ok(3));
+    }
+
+    #[test]
+    fn wait_for_stops_at_the_deadline_in_seconds() {
+        let start = Instant::now();
+        let got: Result<(), String> = wait_for("test", 2, || {
+            std::thread::sleep(Duration::from_millis(700)); // slow attempts must not stretch the deadline
+            Err("never".to_string())
+        });
+        let elapsed = start.elapsed();
+        assert!(got.unwrap_err().contains("timed out after 2s"));
+        assert!(elapsed < Duration::from_millis(3500), "{elapsed:?}");
+    }
 }

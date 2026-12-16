@@ -8,6 +8,7 @@ use base64::Engine;
 use crate::{paths, system};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 pub struct Stalwart {
     base: String,
@@ -38,7 +39,13 @@ impl Stalwart {
     pub fn new(url: &str, user: &str, password: &str) -> Self {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
         let base = url.trim_end_matches('/').to_string();
-        let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+        // Bounded, so a hung Stalwart makes Posthold fail with an error instead of hanging.
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(60))
+            .build();
         Stalwart { api: format!("{base}/jmap/"), base, auth: format!("Basic {token}"), agent }
     }
 
