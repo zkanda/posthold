@@ -34,6 +34,8 @@ pub const ETC_HOSTS: &str = "/etc/hosts";
 
 /// Backup: S3 keys and the repository password, root-only.
 pub const BACKUP_SECRETS: &str = "/etc/posthold/backup.toml";
+/// The local backup repository, root only. Copy it off the server to restore from it.
+pub const LOCAL_REPO: &str = "/var/backups/posthold";
 /// Posthold's state: the backup staging and restore directories.
 pub const STATE_DIR: &str = "/var/lib/posthold";
 pub const CACHE_DIR: &str = "/var/cache/posthold";

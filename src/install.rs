@@ -5,7 +5,7 @@
 //! Every step is idempotent, so a failed install can be run again.
 
 use crate::{
-    apply,
+    apply, backup,
     config::{Config, Email, Fqdn, PublicIpv4},
     dns,
     knot::Knot,
@@ -412,8 +412,14 @@ fn handoff(cfg: &Config) -> Result<()> {
     println!("    Stalwart retries on its own; until then it serves a self-signed certificate.");
 
     println!("\nStalwart admin and webmail: https://{}/admin and https://{}/webmail", cfg.hostname, cfg.hostname);
-    println!("Administrator credentials: {}\n", paths::STALWART_ADMIN);
-    println!("Checking the installation:");
+    println!("Administrator credentials: {}", paths::STALWART_ADMIN);
+    println!("Backup password: {} (keep a copy outside this server)\n", paths::BACKUP_SECRETS);
+
+    println!("First backup, kept on this server (`posthold backup setup` adds an off-site copy):");
+    if let Err(e) = backup::run(cfg) {
+        println!("{e}\nThe nightly backup retries; `posthold check` reports it.");
+    }
+    println!("\nChecking the installation:");
     apply::check(cfg)
 }
 
