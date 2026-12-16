@@ -31,3 +31,21 @@ pub const AUTO_UPGRADES: &str = "/etc/apt/apt.conf.d/20auto-upgrades";
 pub const CLOUD_INIT_DIR: &str = "/etc/cloud/cloud.cfg.d";
 pub const CLOUD_INIT_HOSTNAME: &str = "/etc/cloud/cloud.cfg.d/99-posthold-hostname.cfg";
 pub const ETC_HOSTS: &str = "/etc/hosts";
+
+/// Backup: S3 keys and the repository password, root-only.
+pub const BACKUP_SECRETS: &str = "/etc/posthold/backup.toml";
+/// Posthold's state: the backup staging and restore directories.
+pub const STATE_DIR: &str = "/var/lib/posthold";
+pub const CACHE_DIR: &str = "/var/cache/posthold";
+/// rustic's local cache of the repository index.
+pub const BACKUP_CACHE: &str = "/var/cache/posthold/rustic";
+/// Each program writes its part here; the directory is one snapshot.
+pub const BACKUP_STAGING: &str = "/var/lib/posthold/staging";
+pub const STAGED_STALWART: &str = "/var/lib/posthold/staging/stalwart";
+pub const STAGED_POSTHOLD: &str = "/var/lib/posthold/staging/posthold";
+pub const STAGED_KNOT_PARENT: &str = "/var/lib/posthold/staging/knot";
+pub const STAGED_KNOT: &str = "/var/lib/posthold/staging/knot/zones";
+/// Where `posthold restore` downloads the snapshot.
+pub const BACKUP_RESTORE: &str = "/var/lib/posthold/restore";
+pub const BACKUP_SERVICE: &str = "/etc/systemd/system/posthold-backup.service";
+pub const BACKUP_TIMER: &str = "/etc/systemd/system/posthold-backup.timer";

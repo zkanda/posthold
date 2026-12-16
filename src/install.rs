@@ -54,15 +54,15 @@ pub fn install() -> Result<()> {
     handoff(&cfg)
 }
 
-fn step(what: &str) {
+pub(crate) fn step(what: &str) {
     println!("\n==> {what}");
 }
 
 // ---------- checks before touching anything ----------
 
-fn preflight() -> Result<()> {
+pub(crate) fn preflight() -> Result<()> {
     if system::run("id", &["-u"])?.trim() != "0" {
-        return Err("run posthold install as root".into());
+        return Err("run posthold as root".into());
     }
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let field = |k: &str| os.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(|v| v.trim_matches('"').to_string());
@@ -127,7 +127,7 @@ fn smtp_greeting(host: &str) -> Result<()> {
 // ---------- questions ----------
 
 /// Reads one answer; an empty answer takes the default.
-fn prompt(question: &str, default: Option<&str>) -> Result<String> {
+pub(crate) fn prompt(question: &str, default: Option<&str>) -> Result<String> {
     match default {
         Some(d) => print!("{question} [{d}]: "),
         None => print!("{question}: "),
@@ -145,7 +145,7 @@ fn prompt(question: &str, default: Option<&str>) -> Result<String> {
 }
 
 /// Asks until the answer parses into `T`.
-fn ask_typed<T: TryFrom<String, Error = String>>(question: &str, default: Option<&str>) -> Result<T> {
+pub(crate) fn ask_typed<T: TryFrom<String, Error = String>>(question: &str, default: Option<&str>) -> Result<T> {
     loop {
         match T::try_from(prompt(question, default)?) {
             Ok(v) => return Ok(v),
@@ -173,7 +173,7 @@ fn ask() -> Result<Config> {
         println!("  This server's own address, {ip}, is not public. Enter the public address your provider assigned.");
     }
     let ipv4: PublicIpv4 = ask_typed("Public IPv4 address", ip_default.as_deref())?;
-    let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain] };
+    let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain], backup: None };
     cfg.validate()?;
     Ok(cfg)
 }
@@ -186,7 +186,7 @@ fn domain_default(hostname: &Fqdn) -> Option<Fqdn> {
 }
 
 /// The source address of the default route.
-fn detect_ipv4() -> Option<Ipv4Addr> {
+pub(crate) fn detect_ipv4() -> Option<Ipv4Addr> {
     let out = system::run("ip", &["-4", "route", "get", "1.1.1.1"]).ok()?;
     let mut words = out.split_whitespace();
     words.find(|w| *w == "src")?;
@@ -214,7 +214,7 @@ fn reverse_dns(cfg: &Config) {
 
 // ---------- packages, secrets, binary ----------
 
-fn packages() -> Result<()> {
+pub(crate) fn packages() -> Result<()> {
     let env = [("DEBIAN_FRONTEND", "noninteractive")];
     system::run_visible("apt-get", &["-q", "update"], &env)?;
     let mut args = vec!["-q", "-y", "--no-install-recommends", "install"];
@@ -232,7 +232,7 @@ fn secrets() -> Result<()> {
 }
 
 /// Copies the running binary to /usr/local/bin, so `posthold` is on the PATH.
-fn install_self() -> Result<()> {
+pub(crate) fn install_self() -> Result<()> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the running binary: {e}"))?;
     let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     if std::fs::read(paths::POSTHOLD_BIN).ok().as_deref() == Some(bytes.as_slice()) {
@@ -246,7 +246,7 @@ fn install_self() -> Result<()> {
     Ok(())
 }
 
-fn stalwart_binary() -> Result<()> {
+pub(crate) fn stalwart_binary() -> Result<()> {
     let installed = system::run(paths::STALWART_BIN, &["--version"]).unwrap_or_default();
     if installed.trim() == release::STALWART_VERSION {
         println!("stalwart {} already installed", release::STALWART_VERSION);
@@ -328,17 +328,22 @@ fn bootstrap_settings(cfg: &Config) -> Result<Bootstrap> {
     })
 }
 
-fn bootstrap(cfg: &Config) -> Result<()> {
+/// The stalwart system user and its config directory.
+pub(crate) fn stalwart_user() -> Result<()> {
     if system::run("id", &["-u", "stalwart"]).is_err() {
         system::run(
             "useradd",
             &["--system", "--user-group", "--home-dir", "/var/lib/stalwart", "--no-create-home", "--shell", "/usr/sbin/nologin", "stalwart"],
         )?;
     }
-    // Stalwart writes config.json itself when it leaves bootstrap mode.
     std::fs::create_dir_all("/etc/stalwart").map_err(|e| e.to_string())?;
     system::run("chown", &["stalwart:stalwart", "/etc/stalwart"])?;
-    system::run("chmod", &["0750", "/etc/stalwart"])?;
+    system::run("chmod", &["0750", "/etc/stalwart"]).map(|_| ())
+}
+
+fn bootstrap(cfg: &Config) -> Result<()> {
+    // Stalwart writes config.json itself when it leaves bootstrap mode.
+    stalwart_user()?;
 
     if Path::new(paths::STALWART_CONF).exists() && Path::new(paths::STALWART_ADMIN).exists() {
         println!("stalwart already bootstrapped");
@@ -413,7 +418,7 @@ fn handoff(cfg: &Config) -> Result<()> {
 }
 
 /// Nameservers, and glue when they live inside the domain itself.
-fn print_delegation(cfg: &Config) {
+pub(crate) fn print_delegation(cfg: &Config) {
     let ns1 = cfg.hostname.child("ns1");
     let ns2 = cfg.hostname.child("ns2");
     for zone in &cfg.domains {

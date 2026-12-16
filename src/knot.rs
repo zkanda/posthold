@@ -274,8 +274,20 @@ impl Knot {
 
     /// Full backup of one zone: zone contents (journal), signing keys and timers.
     /// `+journal` is required: without a zone file, the default backup omits the records.
-    pub fn backup(&self, zone: &Fqdn, dir: &str) -> Result<()> {
-        self.knotc(&["zone-backup", zone.as_str(), "+backupdir", dir, "+journal"]).map(|_| ())
+    /// `-b` waits for the backup to finish; `dir` must not exist yet.
+    pub fn backup(&self, zones: &[Fqdn], dir: &str) -> Result<()> {
+        let mut args = vec!["-b", "zone-backup"];
+        args.extend(zones.iter().map(Fqdn::as_str));
+        args.extend(["+backupdir", dir, "+journal"]);
+        self.knotc(&args).map(|_| ())
+    }
+
+    /// Restores zones written by `backup`: records, DNSSEC keys and timers.
+    pub fn restore(&self, zones: &[Fqdn], dir: &str) -> Result<()> {
+        let mut args = vec!["-b", "zone-restore"];
+        args.extend(zones.iter().map(Fqdn::as_str));
+        args.extend(["+backupdir", dir, "+journal"]);
+        self.knotc(&args).map(|_| ())
     }
 }
 
