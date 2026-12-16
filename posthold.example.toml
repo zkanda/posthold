@@ -1,12 +1,7 @@
-hostname = "box.example.test"
-ipv4 = "192.0.2.10"
-admin_email = "admin@example.test"
-domains = ["example.test", "example.org"]
-
-[stalwart]
-url = "http://127.0.0.1:8080"
-admin = "admin@example.test"
-password_file = "/opt/proto/admin.pass"
-
-[knot]
-config = "/opt/proto/knot/knot.conf"
+# /etc/posthold/posthold.toml, as `posthold install` writes it.
+# Edit, then run `posthold apply`.
+hostname = "mail.example.com"
+# Placeholder: replace with this server's public address.
+ipv4 = "1.2.3.4"
+admin_email = "postmaster@example.net"
+domains = ["example.com", "example.org"]

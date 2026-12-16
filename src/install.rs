@@ -1,0 +1,369 @@
+//! `posthold install`: a fresh Debian 13 server to a running mail host.
+//!
+//! Asks four questions, runs the same steps as `posthold apply` with
+//! Stalwart's one-time bootstrap in between, then writes `posthold.toml`.
+//! Every step is idempotent, so a failed install can be run again.
+
+use crate::{
+    apply,
+    config::{Config, Email, Fqdn, PublicIpv4},
+    dns,
+    knot::Knot,
+    paths, release,
+    stalwart::Stalwart,
+    system::{self, ROOT},
+};
+use registry::schema::{
+    enums::{IpProtocol, LogRotateFrequency, TracingLevel, TsigAlgorithm},
+    structs::{Bootstrap, DataStore, DnsServerBootstrap, DnsServerTsig, RocksDbStore, SecretKey, SecretKeyValue, Tracer, TracerLog},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufRead, Read, Write},
+    net::{Ipv4Addr, TcpStream, ToSocketAddrs},
+    path::Path,
+    time::Duration,
+};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+pub fn install() -> Result<()> {
+    preflight()?;
+    let cfg = ask()?;
+    reverse_dns(&cfg);
+
+    step("Installing Debian packages");
+    packages()?;
+    step("Generating secrets");
+    secrets()?;
+    step("Installing Stalwart");
+    stalwart_binary()?;
+    step("Firewall, security updates and services");
+    apply::system_files(&cfg)?;
+    step("Configuring Knot DNS");
+    apply::knot(&cfg)?;
+    step("Bootstrapping Stalwart");
+    bootstrap(&cfg)?;
+    step("Configuring Stalwart");
+    apply::stalwart(&cfg)?;
+    // Written last: its presence marks a finished install, so a failed one can be re-run.
+    cfg.save()?;
+    step("Done");
+    handoff(&cfg)
+}
+
+fn step(what: &str) {
+    println!("\n==> {what}");
+}
+
+// ---------- checks before touching anything ----------
+
+fn preflight() -> Result<()> {
+    if system::run("id", &["-u"])?.trim() != "0" {
+        return Err("run posthold install as root".into());
+    }
+    let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let field = |k: &str| os.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(|v| v.trim_matches('"').to_string());
+    if field("ID").as_deref() != Some("debian") || field("VERSION_ID").as_deref() != Some("13") {
+        return Err(format!("Posthold runs on Debian 13; this is {}", field("PRETTY_NAME").unwrap_or("an unknown system".into())));
+    }
+    if std::env::consts::ARCH != "x86_64" {
+        return Err(format!("Posthold runs on x86_64; this is {}", std::env::consts::ARCH));
+    }
+    if !Path::new("/run/systemd/system").exists() {
+        return Err("Posthold needs systemd as the init system".into());
+    }
+    if Path::new(paths::CONFIG).exists() {
+        return Err(format!("Posthold is already installed: edit {} and run `posthold apply`", paths::CONFIG));
+    }
+    println!("Checking that this server can reach port 25 on other mail servers...");
+    outbound_smtp()
+}
+
+/// Sending mail needs outbound port 25, which many hosting providers block.
+/// Passes if one large provider's mail server greets us.
+fn outbound_smtp() -> Result<()> {
+    let (mut tried, mut lookup_errors) = (Vec::new(), Vec::new());
+    for domain in ["gmail.com", "outlook.com"] {
+        let hosts = match dns::mx(domain) {
+            Ok(hosts) => hosts,
+            Err(e) => {
+                lookup_errors.push(format!("{domain}: {e}"));
+                continue;
+            }
+        };
+        for host in hosts.into_iter().take(2) {
+            match smtp_greeting(&host) {
+                Ok(()) => return Ok(()),
+                Err(e) => tried.push(format!("{host}: {e}")),
+            }
+        }
+    }
+    if tried.is_empty() {
+        return Err(format!("cannot look up other mail servers; check this server's DNS:\n  {}", lookup_errors.join("\n  ")));
+    }
+    Err(format!(
+        "this server cannot reach port 25 on other mail servers, so it cannot send mail:\n  {}\n\
+         Many hosting providers block outbound port 25 by default. Ask yours to lift the block, then run `posthold install` again.",
+        tried.join("\n  ")
+    ))
+}
+
+fn smtp_greeting(host: &str) -> Result<()> {
+    let addr = (host, 25).to_socket_addrs().map_err(|e| e.to_string())?.find(|a| a.is_ipv4()).ok_or("no IPv4 address")?;
+    let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    conn.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let mut code = [0u8; 3];
+    conn.read_exact(&mut code).map_err(|e| e.to_string())?;
+    if &code != b"220" {
+        return Err(format!("unexpected greeting {:?}", String::from_utf8_lossy(&code)));
+    }
+    let _ = conn.write_all(b"QUIT\r\n");
+    Ok(())
+}
+
+// ---------- questions ----------
+
+/// Reads one answer; an empty answer takes the default.
+fn prompt(question: &str, default: Option<&str>) -> Result<String> {
+    match default {
+        Some(d) => print!("{question} [{d}]: "),
+        None => print!("{question}: "),
+    }
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    let n = std::io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+    let answer = line.trim();
+    match (answer.is_empty(), default) {
+        (false, _) => Ok(answer.to_string()),
+        (true, Some(d)) => Ok(d.to_string()),
+        (true, None) if n == 0 => Err(format!("no answer to {question:?}")),
+        (true, None) => prompt(question, None),
+    }
+}
+
+/// Asks until the answer parses into `T`.
+fn ask_typed<T: TryFrom<String, Error = String>>(question: &str, default: Option<&str>) -> Result<T> {
+    loop {
+        match T::try_from(prompt(question, default)?) {
+            Ok(v) => return Ok(v),
+            Err(e) => println!("  {e}"),
+        }
+    }
+}
+
+fn ask() -> Result<Config> {
+    println!("Posthold will turn this server into a mail host. Four questions:\n");
+    let host_default = system::run("hostname", &["-f"]).ok().map(|h| h.trim().to_string()).filter(|h| h.matches('.').count() >= 2);
+    let hostname: Fqdn = ask_typed("Server hostname, e.g. mail.example.com", host_default.as_deref())?;
+    let domain_default = hostname.as_str().split_once('.').map(|(_, d)| d.to_string());
+    let domain: Fqdn = loop {
+        let d: Fqdn = ask_typed("Primary mail domain", domain_default.as_deref())?;
+        if hostname.is_in(&d) {
+            break d;
+        }
+        println!("  {hostname} must be inside {d}: Posthold serves ns1.{hostname} and ns2.{hostname} from that zone");
+    };
+    let admin_email: Email = ask_typed("Admin email for failure reports, best outside this server", None)?;
+    let detected = detect_ipv4();
+    let ip_default = detected.and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok()).map(|ip| ip.to_string());
+    if let (Some(ip), None) = (detected, &ip_default) {
+        println!("  This server's own address, {ip}, is not public. Enter the public address your provider assigned.");
+    }
+    let ipv4: PublicIpv4 = ask_typed("Public IPv4 address", ip_default.as_deref())?;
+    let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain] };
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// The source address of the default route.
+fn detect_ipv4() -> Option<Ipv4Addr> {
+    let out = system::run("ip", &["-4", "route", "get", "1.1.1.1"]).ok()?;
+    let mut words = out.split_whitespace();
+    words.find(|w| *w == "src")?;
+    words.next()?.parse().ok()
+}
+
+/// Many receivers reject mail from an address whose PTR record is missing or
+/// names another host. Only the hosting provider can set it, so this reports.
+fn reverse_dns(cfg: &Config) {
+    let ip = cfg.ipv4;
+    let host = &cfg.hostname;
+    match dns::ptr(ip.addr()) {
+        Ok(names) if names.iter().any(|n| n == host.as_str()) => println!("\nReverse DNS: {ip} -> {host}"),
+        Ok(names) if names.is_empty() => {
+            println!("\nwarning: {ip} has no reverse DNS (PTR) record; many mail servers will reject its mail.");
+            println!("  Ask your hosting provider to set it to {host}.");
+        }
+        Ok(names) => {
+            println!("\nwarning: reverse DNS of {ip} is {}, not {host}; many mail servers will reject its mail.", names.join(", "));
+            println!("  Ask your hosting provider to set it to {host}.");
+        }
+        Err(e) => println!("\nwarning: could not look up reverse DNS of {ip}: {e}"),
+    }
+}
+
+// ---------- packages, secrets, binary ----------
+
+fn packages() -> Result<()> {
+    let env = [("DEBIAN_FRONTEND", "noninteractive")];
+    system::run_visible("apt-get", &["-q", "update"], &env)?;
+    let mut args = vec!["-q", "-y", "--no-install-recommends", "install"];
+    args.extend(release::PACKAGES);
+    system::run_visible("apt-get", &args, &env)
+}
+
+fn secrets() -> Result<()> {
+    std::fs::create_dir_all(paths::SECRETS_DIR).map_err(|e| e.to_string())?;
+    system::run("chmod", &["0700", paths::SECRETS_DIR])?;
+    if !Path::new(paths::TSIG_KEY).exists() {
+        system::write_file(paths::TSIG_KEY, &format!("{}\n", system::random_base64(32)?), 0o600, ROOT)?;
+    }
+    Ok(())
+}
+
+fn stalwart_binary() -> Result<()> {
+    let installed = system::run(paths::STALWART_BIN, &["--version"]).unwrap_or_default();
+    if installed.trim() == release::STALWART_VERSION {
+        println!("stalwart {} already installed", release::STALWART_VERSION);
+        return Ok(());
+    }
+    println!("downloading {}", release::STALWART_URL);
+    let mut bytes = Vec::new();
+    ureq::get(release::STALWART_URL)
+        .call()
+        .map_err(|e| format!("download failed: {e}"))?
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("download failed: {e}"))?;
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if digest != release::STALWART_SHA256 {
+        return Err(format!("stalwart archive checksum mismatch: got {digest}, pinned {}", release::STALWART_SHA256));
+    }
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+    let staged = format!("{}.posthold-new", paths::STALWART_BIN);
+    let mut found = false;
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let is_bin = entry.path().ok().and_then(|p| p.file_name().map(|n| n == "stalwart")).unwrap_or(false);
+        if is_bin && entry.header().entry_type().is_file() {
+            entry.unpack(&staged).map_err(|e| format!("{staged}: {e}"))?;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err("stalwart archive has no `stalwart` binary".into());
+    }
+    system::run("chmod", &["0755", &staged])?;
+    std::fs::rename(&staged, paths::STALWART_BIN).map_err(|e| e.to_string())?;
+    let version = system::run(paths::STALWART_BIN, &["--version"])?;
+    if version.trim() != release::STALWART_VERSION {
+        return Err(format!("installed stalwart reports version {:?}", version.trim()));
+    }
+    println!("stalwart {} installed at {} (sha256 verified)", release::STALWART_VERSION, paths::STALWART_BIN);
+    Ok(())
+}
+
+// ---------- Stalwart bootstrap ----------
+
+/// The settings Stalwart's bootstrap mode needs, built from Stalwart's own types.
+fn bootstrap_settings(cfg: &Config) -> Result<Bootstrap> {
+    let loopback = serde_json::from_str("\"127.0.0.1\"").map_err(|e| e.to_string())?;
+    Ok(Bootstrap {
+        default_hostname: cfg.hostname.to_string(),
+        default_domain: cfg.primary().to_string(),
+        request_tls_certificate: true,
+        generate_dkim_keys: true,
+        publish_mx: true,
+        data_store: DataStore::RocksDb(RocksDbStore { path: paths::STALWART_DATA.into(), ..Default::default() }),
+        tracer: Tracer::Log(TracerLog {
+            path: paths::STALWART_LOGS.into(),
+            prefix: "stalwart.log".into(),
+            rotate: LogRotateFrequency::Daily,
+            ansi: false,
+            enable: true,
+            level: TracingLevel::Info,
+            ..Default::default()
+        }),
+        dns_server: DnsServerBootstrap::Tsig(DnsServerTsig {
+            host: loopback,
+            port: 53,
+            key_name: "stalwart".into(),
+            key: SecretKey::Value(SecretKeyValue { secret: apply::tsig_secret()? }),
+            protocol: IpProtocol::Tcp,
+            tsig_algorithm: TsigAlgorithm::HmacSha256,
+            description: "Knot on this server (managed by posthold)".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+fn bootstrap(cfg: &Config) -> Result<()> {
+    if system::run("id", &["-u", "stalwart"]).is_err() {
+        system::run(
+            "useradd",
+            &["--system", "--user-group", "--home-dir", "/var/lib/stalwart", "--no-create-home", "--shell", "/usr/sbin/nologin", "stalwart"],
+        )?;
+    }
+    // Stalwart writes config.json itself when it leaves bootstrap mode.
+    std::fs::create_dir_all("/etc/stalwart").map_err(|e| e.to_string())?;
+    system::run("chown", &["stalwart:stalwart", "/etc/stalwart"])?;
+    system::run("chmod", &["0750", "/etc/stalwart"])?;
+
+    if Path::new(paths::STALWART_CONF).exists() && Path::new(paths::STALWART_ADMIN).exists() {
+        println!("stalwart already bootstrapped");
+        system::systemctl(&["enable", "--now", "stalwart"])?;
+        return Ok(());
+    }
+
+    // Bootstrap mode: a one-time admin, and the setup listener on loopback only.
+    let password = system::random_password()?;
+    let env = format!("STALWART_RECOVERY_ADMIN=posthold:{password}\nSTALWART_RECOVERY_MODE_BIND=127.0.0.1\n");
+    system::write_file(paths::BOOTSTRAP_ENV, &env, 0o600, ROOT)?;
+    system::systemctl(&["daemon-reload"])?;
+    system::systemctl(&["enable", "stalwart"])?;
+    system::systemctl(&["restart", "stalwart"])?;
+    let setup = Stalwart::new(paths::STALWART_URL, "posthold", &password);
+    setup.wait_ready(90)?;
+
+    let admin = setup.bootstrap(&bootstrap_settings(cfg)?)?;
+    let text = toml::to_string(&admin).map_err(|e| e.to_string())?;
+    system::write_file(paths::STALWART_ADMIN, &text, 0o600, ROOT)?;
+    println!("stalwart: administrator {} created (credentials in {})", admin.username, paths::STALWART_ADMIN);
+
+    system::remove_file(paths::BOOTSTRAP_ENV)?;
+    system::systemctl(&["restart", "stalwart"])?;
+    Stalwart::local()?.wait_ready(90)
+}
+
+// ---------- handoff ----------
+
+fn handoff(cfg: &Config) -> Result<()> {
+    // Stalwart publishes its records to Knot shortly after it starts.
+    let s = Stalwart::local()?;
+    let _ = system::wait_for("Stalwart's DNS records in Knot", 120, || {
+        let status = apply::dns_status(cfg, &s)?;
+        if status.iter().all(|(_, missing, total)| missing.is_empty() && *total > 0) { Ok(()) } else { Err("not yet".into()) }
+    });
+
+    println!("\nAt your registrar, for each domain:");
+    let ns1 = cfg.hostname.child("ns1");
+    let ns2 = cfg.hostname.child("ns2");
+    for zone in &cfg.domains {
+        println!("\n  {zone}");
+        println!("    nameservers: {ns1}, {ns2}");
+        if ns1.is_in(zone) {
+            println!("    glue records: {ns1} -> {ip}, {ns2} -> {ip}", ip = cfg.ipv4);
+        }
+        match Knot.ds(zone) {
+            Some(ds) => println!("    DS record: {ds}"),
+            None => println!("    DS record: not ready yet; `posthold check` prints it"),
+        }
+    }
+    println!("\nStalwart admin and webmail: https://{}/admin and https://{}/webmail", cfg.hostname, cfg.hostname);
+    println!("Administrator credentials: {}\n", paths::STALWART_ADMIN);
+    println!("Checking the installation:");
+    apply::check(cfg)
+}

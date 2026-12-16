@@ -5,13 +5,23 @@
 //! compiler instead of by hand-written JSON.
 
 use base64::Engine;
-use serde::{Serialize, de::DeserializeOwned};
+use crate::{paths, system};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 pub struct Stalwart {
     base: String,
     api: String,
     auth: String,
+    /// Loopback only: never through a proxy.
+    agent: ureq::Agent,
+}
+
+/// Stalwart's administrator, as the bootstrap call returned it.
+#[derive(Serialize, Deserialize)]
+pub struct AdminCredential {
+    pub username: String,
+    pub secret: String,
 }
 
 /// One registry object: its server id and its typed value.
@@ -28,12 +38,30 @@ impl Stalwart {
     pub fn new(url: &str, user: &str, password: &str) -> Self {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
         let base = url.trim_end_matches('/').to_string();
-        Stalwart { api: format!("{base}/jmap/"), base, auth: format!("Basic {token}") }
+        let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+        Stalwart { api: format!("{base}/jmap/"), base, auth: format!("Basic {token}"), agent }
+    }
+
+    /// The local Stalwart, as Posthold's administrator.
+    pub fn local() -> Result<Self> {
+        let path = paths::STALWART_ADMIN;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let c: AdminCredential = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+        Ok(Stalwart::new(paths::STALWART_URL, &c.username, &c.secret))
+    }
+
+    /// Waits until Stalwart answers JMAP with these credentials.
+    pub fn wait_ready(&self, secs: u64) -> Result<()> {
+        system::wait_for("Stalwart", secs, || self.call(json!([["x:Bootstrap/get", {}, "0"]])).or_else(|e| {
+            // Outside bootstrap mode the method does not exist; any JMAP answer means ready.
+            if e.starts_with("JMAP error") { Ok(vec![]) } else { Err(e) }
+        }))
+        .map(|_| ())
     }
 
     /// Uploads a blob into `account` and returns its blob id.
     pub fn upload(&self, account: &str, content_type: &str, bytes: &[u8]) -> Result<String> {
-        let resp: Value = ureq::post(&format!("{}/jmap/upload/{account}/", self.base))
+        let resp: Value = self.agent.post(&format!("{}/jmap/upload/{account}/", self.base))
             .set("Authorization", &self.auth)
             .set("Content-Type", content_type)
             .send_bytes(bytes)
@@ -45,7 +73,7 @@ impl Stalwart {
 
     /// WebDAV request against `/dav/...`; returns the status code.
     pub fn dav(&self, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<u16> {
-        let req = ureq::request(method, &format!("{}{path}", self.base))
+        let req = self.agent.request(method, &format!("{}{path}", self.base))
             .set("Authorization", &self.auth)
             .set("Content-Type", content_type);
         match req.send_bytes(body) {
@@ -62,7 +90,7 @@ impl Stalwart {
                       "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": calls,
         });
-        let resp: Value = ureq::post(&self.api)
+        let resp: Value = self.agent.post(&self.api)
             .set("Authorization", &self.auth)
             .send_json(body)
             .map_err(|e| format!("JMAP request failed: {e}"))?
@@ -120,6 +148,19 @@ impl Stalwart {
         match resp[0]["notDestroyed"].get(id) {
             None => Ok(()),
             Some(err) => Err(format!("x:{object}/set destroy {id} refused: {err}")),
+        }
+    }
+
+    /// Leaves bootstrap mode with the given settings and returns the
+    /// administrator Stalwart created. Only valid in bootstrap mode.
+    pub fn bootstrap(&self, settings: &registry::schema::structs::Bootstrap) -> Result<AdminCredential> {
+        let mut value = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        strip_server_set(&mut value);
+        let resp = self.call(json!([["x:Bootstrap/set", {"update": {"singleton": value}}, "0"]]))?;
+        let made = &resp[0]["updated"]["singleton"];
+        match (made["username"].as_str(), made["secret"].as_str()) {
+            (Some(username), Some(secret)) => Ok(AdminCredential { username: username.into(), secret: secret.into() }),
+            _ => Err(format!("x:Bootstrap/set refused: {}", resp[0]["notUpdated"])),
         }
     }
 
