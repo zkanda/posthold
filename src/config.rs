@@ -175,7 +175,13 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::PublicIpv4;
+    use super::{Config, PublicIpv4};
+
+    #[test]
+    fn example_config_is_valid() {
+        let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        cfg.validate().unwrap();
+    }
 
     #[test]
     fn public_ipv4() {
