@@ -33,6 +33,7 @@ pub fn install() -> Result<()> {
     reverse_dns(&cfg);
     delegate_now(&cfg)?;
 
+    install_self()?;
     step("Installing Debian packages");
     packages()?;
     step("Generating secrets");
@@ -165,7 +166,7 @@ fn ask() -> Result<Config> {
         }
         println!("  {hostname} must be inside {d}: Posthold serves ns1.{hostname} and ns2.{hostname} from that zone");
     };
-    let admin_email: Email = ask_typed("Admin email for failure reports, best outside this server", None)?;
+    let admin_email: Email = ask_typed("Admin email: postmaster@ and reports forward here; best outside this server", None)?;
     let detected = detect_ipv4();
     let ip_default = detected.and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok()).map(|ip| ip.to_string());
     if let (Some(ip), None) = (detected, &ip_default) {
@@ -227,6 +228,21 @@ fn secrets() -> Result<()> {
     if !Path::new(paths::TSIG_KEY).exists() {
         system::write_file(paths::TSIG_KEY, &format!("{}\n", system::random_base64(32)?), 0o600, ROOT)?;
     }
+    Ok(())
+}
+
+/// Copies the running binary to /usr/local/bin, so `posthold` is on the PATH.
+fn install_self() -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the running binary: {e}"))?;
+    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    if std::fs::read(paths::POSTHOLD_BIN).ok().as_deref() == Some(bytes.as_slice()) {
+        return Ok(());
+    }
+    let staged = format!("{}.posthold-new", paths::POSTHOLD_BIN);
+    std::fs::write(&staged, &bytes).map_err(|e| format!("{staged}: {e}"))?;
+    system::run("chmod", &["0755", &staged])?;
+    std::fs::rename(&staged, paths::POSTHOLD_BIN).map_err(|e| format!("{}: {e}", paths::POSTHOLD_BIN))?;
+    println!("posthold: installed at {}", paths::POSTHOLD_BIN);
     Ok(())
 }
 
@@ -377,9 +393,16 @@ fn handoff(cfg: &Config) -> Result<()> {
         }
     }
 
+    // Stalwart activates DKIM keys once it sees their DNS records: seconds when
+    // the delegation is already visible, hours when resolvers cache old records.
+    let signed = system::wait_for("an active DKIM key", 60, || {
+        if apply::dkim_unsigned(cfg, &s)? { Err("keys pending".to_string()) } else { Ok(()) }
+    });
     println!("\nBefore sending mail:");
-    println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");
-    println!("    DNS record is visible; `posthold check` shows each key's stage.");
+    if signed.is_err() {
+        println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");
+        println!("    DNS record is visible; `posthold check` shows each key's stage.");
+    }
     println!("  - The Let's Encrypt certificate arrives once the nameserver change is visible.");
     println!("    Stalwart retries on its own; until then it serves a self-signed certificate.");
 

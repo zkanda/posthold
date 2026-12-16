@@ -26,8 +26,8 @@ curl -fsSL --remote-name-all \
   https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux \
   https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux.sha256
 sha256sum -c posthold-x86_64-linux.sha256
-install -m 0755 posthold-x86_64-linux /usr/local/bin/posthold
-posthold install
+chmod +x posthold-x86_64-linux
+./posthold-x86_64-linux install    # copies itself to /usr/local/bin/posthold
 ```
 
 While the repository is private, these URLs need a GitHub token; download
@@ -42,7 +42,8 @@ the files from the release page instead and copy them to the server.
    Prints the glue records and nameservers to set at the registrar right away,
    and waits for Enter: delegating later leaves the registrar's placeholder
    records in resolver caches, which delays DKIM and Let's Encrypt.
-3. Installs Debian packages: knot, nftables, unattended-upgrades.
+3. Copies itself to `/usr/local/bin/posthold`, then installs Debian packages:
+   knot, nftables, unattended-upgrades.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.0 and verifies its pinned SHA-256.
 6. Writes the nftables ruleset (25, 53, 443, 465, 993 and sshd's ports),
@@ -51,12 +52,16 @@ the files from the release page instead and copy them to the server.
    creates each zone with SOA, NS and A records through Knot's control socket.
 8. Starts Stalwart in bootstrap mode on loopback and completes setup with one
    `x:Bootstrap/set` call built from Stalwart's own types.
-9. Publishes every record type Stalwart offers (CAA included), sends mail over
-   IPv4 only, installs Bulwark at `/webmail`, removes the POP3 and ManageSieve
-   listeners, binds HTTP to loopback, restarts Stalwart.
+9. Publishes Stalwart's default record types (CAA included; TLSA and the
+   DKIM2 policy are not), makes `postmaster@` each domain a list forwarding to
+   the admin email, sends mail over IPv4 only, installs Bulwark at
+   `/webmail`, removes the POP3 and ManageSieve listeners and stops advertising
+   them (SRV records, autoconfig), binds HTTP to loopback, restarts Stalwart,
+   and deletes SRV records from Knot that Stalwart no longer generates.
 10. Writes `/etc/posthold/posthold.toml`, repeats the delegation steps, prints
     the DS record with when to add it (24 to 48 hours after the nameserver
-    change), and runs `check`.
+    change), waits up to a minute for a DKIM key to become active, and runs
+    `check`.
 
 Every step is idempotent: a failed install can be run again.
 
@@ -83,14 +88,10 @@ Every step is idempotent: a failed install can be run again.
 
 Builds with Rust 1.98 or newer (required by Stalwart's crates).
 
-## Known issues
+## Known limitations
 
-- **Stalwart publishes a POP3S SRV record for a service Posthold disables.**
-  Stalwart 1.3.0 turns all SRV records on or off with one switch
-  (`publishRecords.srv` on the domain). With it on, Stalwart publishes
-  `_pop3s._tcp.<domain>. SRV 0 1 995 <hostname>.` although Posthold removes the
-  POP3 listener and the firewall drops port 995. Posthold keeps SRV on because
-  `_caldavs._tcp` and `_carddavs._tcp` let calendar and contact apps configure
-  themselves. Upstream fix to ask for: publish SRV only for protocols with an
-  enabled listener, or one switch per protocol. Seen on a real server
-  (mail.posthold.org), 2026-12-16.
+- **Mail forwarded from `postmaster@` fails SPF at the admin's mailbox.**
+  Stalwart 1.3.0 does not rewrite the envelope sender (SRS), so a forwarded
+  message arrives only if its sender signed it with DKIM, as Gmail's and
+  Microsoft's DMARC reports are. Spam sent to `postmaster@` is forwarded too,
+  from this server's IP.
