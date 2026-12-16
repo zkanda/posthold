@@ -156,7 +156,7 @@ fn ask() -> Result<Config> {
     println!("Posthold will turn this server into a mail host. Four questions:\n");
     let host_default = system::run("hostname", &["-f"]).ok().map(|h| h.trim().to_string()).filter(|h| h.matches('.').count() >= 2);
     let hostname: Fqdn = ask_typed("Server hostname, e.g. mail.example.com", host_default.as_deref())?;
-    let domain_default = hostname.as_str().split_once('.').map(|(_, d)| d.to_string());
+    let domain_default = domain_default(&hostname).map(String::from);
     let domain: Fqdn = loop {
         let d: Fqdn = ask_typed("Primary mail domain", domain_default.as_deref())?;
         if hostname.is_in(&d) {
@@ -174,6 +174,13 @@ fn ask() -> Result<Config> {
     let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain] };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// The hostname minus its first label, if that is still a domain name:
+/// `mail.example.com` suggests `example.com`; `example.com` suggests nothing.
+fn domain_default(hostname: &Fqdn) -> Option<Fqdn> {
+    let (_, rest) = hostname.as_str().split_once('.')?;
+    Fqdn::try_from(rest.to_string()).ok()
 }
 
 /// The source address of the default route.
@@ -366,4 +373,24 @@ fn handoff(cfg: &Config) -> Result<()> {
     println!("Administrator credentials: {}\n", paths::STALWART_ADMIN);
     println!("Checking the installation:");
     apply::check(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fqdn, domain_default};
+
+    fn suggested(host: &str) -> Option<String> {
+        domain_default(&Fqdn::try_from(host.to_string()).unwrap()).map(String::from)
+    }
+
+    #[test]
+    fn domain_default_drops_first_label() {
+        assert_eq!(suggested("mail.posthold.org").as_deref(), Some("posthold.org"));
+        assert_eq!(suggested("mx.mail.example.com").as_deref(), Some("mail.example.com"));
+    }
+
+    #[test]
+    fn domain_default_never_suggests_a_tld() {
+        assert_eq!(suggested("posthold.org"), None);
+    }
 }

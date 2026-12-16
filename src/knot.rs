@@ -6,7 +6,13 @@
 //! that does not exist yet fails with SERVFAIL.
 
 use crate::{config::Fqdn, paths, system};
-use std::{collections::BTreeSet, fmt::Write as _, net::Ipv4Addr, process::Command};
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    process::Command,
+    time::Duration,
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -28,6 +34,27 @@ pub struct KnotConf {
 /// `true` if this kernel has IPv6 enabled.
 pub fn host_has_ipv6() -> bool {
     std::path::Path::new("/proc/net/if_inet6").exists()
+}
+
+/// Where this host's Knot answers locally: loopback on each address family it listens on.
+pub fn local_addrs(ipv6: bool) -> Vec<SocketAddr> {
+    let mut addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 53))];
+    if ipv6 {
+        addrs.push(SocketAddr::from((Ipv6Addr::LOCALHOST, 53)));
+    }
+    addrs
+}
+
+/// The settings in a knot.conf's `server:` block, which Knot applies only on
+/// restart: a reload does not open or close listening sockets.
+fn server_section(conf: &str) -> Vec<&str> {
+    conf.lines()
+        .skip_while(|l| l.trim_end() != "server:")
+        .skip(1)
+        .take_while(|l| l.starts_with([' ', '\t']) || l.trim().is_empty())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
 }
 
 /// Record types Stalwart may write; everything else is refused by Knot.
@@ -117,7 +144,10 @@ impl Knot {
     pub fn write_conf(&self, conf: &KnotConf) -> Result<bool> {
         let new = conf.render();
         let staged = format!("{}.posthold-check", paths::KNOT_CONF);
-        let changed = std::fs::read_to_string(paths::KNOT_CONF).map(|old| old != new).unwrap_or(true);
+        let old = std::fs::read_to_string(paths::KNOT_CONF).ok();
+        let changed = old.as_deref() != Some(new.as_str());
+        // The Debian package starts Knot with its own default config, which listens nowhere.
+        let server_changed = old.as_deref().map(server_section) != Some(server_section(&new));
         if changed {
             system::write_file(&staged, &new, 0o640, system::Owner("root", "knot"))?;
             let check = system::run("knotc", &["-c", &staged, "conf-check"]);
@@ -125,12 +155,23 @@ impl Knot {
             check.map_err(|e| format!("generated knot.conf rejected: {e}"))?;
         }
         system::write_file(paths::KNOT_CONF, &new, 0o640, system::Owner("root", "knot"))?;
-        if system::run("systemctl", &["is-active", "--quiet", "knot"]).is_err() {
+        let active = system::run("systemctl", &["is-active", "--quiet", "knot"]).is_ok();
+        if !active {
             system::systemctl(&["enable", "--now", "knot"])?;
+        } else if server_changed {
+            system::systemctl(&["restart", "knot"])?;
         } else if changed {
             self.knotc(&["reload"])?;
         }
         system::wait_for("Knot's control socket", 30, || self.knotc(&["status"]))?;
+        if !active || server_changed {
+            system::wait_for("Knot on port 53", 30, || listening(conf.ipv6))?;
+        } else if let Err(e) = listening(conf.ipv6) {
+            // A Knot only ever reloaded since the package started it.
+            println!("knot: {e}; restarting");
+            system::systemctl(&["restart", "knot"])?;
+            system::wait_for("Knot on port 53", 30, || listening(conf.ipv6))?;
+        }
         Ok(changed)
     }
 
@@ -209,5 +250,27 @@ impl Knot {
     /// `+journal` is required: without a zone file, the default backup omits the records.
     pub fn backup(&self, zone: &Fqdn, dir: &str) -> Result<()> {
         self.knotc(&["zone-backup", zone.as_str(), "+backupdir", dir, "+journal"]).map(|_| ())
+    }
+}
+
+/// Whether Knot accepts TCP on port 53 at each local address, where Stalwart sends its updates.
+fn listening(ipv6: bool) -> Result<()> {
+    for addr in local_addrs(ipv6) {
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|e| format!("not listening on {addr}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_section_ignores_comments_and_other_blocks() {
+        let debian = "# Debian default\nserver:\n    rundir: \"/run/knot\"\n    user: knot:knot\n#    listen: [ 127.0.0.1@53 ]\n\nlog:\n  - target: syslog\n";
+        assert_eq!(server_section(debian), vec!["rundir: \"/run/knot\"", "user: knot:knot"]);
+        let ours = KnotConf { stalwart_key: TsigKey { id: "stalwart", secret: "x".into() }, zones: vec![], ipv6: true }.render();
+        assert!(server_section(&ours).contains(&"listen: [ 0.0.0.0@53, ::@53 ]"));
+        assert_ne!(server_section(debian), server_section(&ours));
     }
 }

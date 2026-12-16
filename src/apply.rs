@@ -8,6 +8,7 @@ use crate::{
     config::{Config, Fqdn},
     firewall::Ruleset,
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
+    dns::{self, Transport},
     paths, release,
     stalwart::Stalwart,
     system,
@@ -274,12 +275,31 @@ pub fn check(cfg: &Config) -> Result<()> {
     // DNS: every record Stalwart intends is served by Knot, plus Posthold's own.
     for (name, missing, total) in dns_status(cfg, &s)? {
         report(missing.is_empty(), format!("dns: {name}: {} of {total} RRsets Stalwart intends are served{}", total - missing.len(), if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) }));
+        let mut seen = Vec::new();
         for r in own_records(cfg, &name).iter().filter(|r| !matches!(r.rdata, Rdata::Soa { .. })) {
+            let key = (r.owner.clone(), r.rdata.rtype());
+            if seen.contains(&key) {
+                continue; // one line per RRset, not per record
+            }
+            seen.push(key);
             report(!Knot.rrset(&name, &r.owner, r.rdata.rtype()).is_empty(), format!("dns: {} {} served", r.owner, r.rdata.rtype()));
         }
         match Knot.ds(&name) {
             Some(ds) => println!("info {name}: DS for the registrar: {ds}"),
             None => report(false, format!("dnssec: {name} has no CDS record")),
+        }
+    }
+
+    // Knot answers on port 53 itself: the reads above go through its control socket.
+    for addr in knot::local_addrs(knot::host_has_ipv6()) {
+        for transport in [Transport::Udp, Transport::Tcp] {
+            let answer = dns::count_at(addr, transport, cfg.primary().as_str(), dns::SOA);
+            let detail = match &answer {
+                Ok(1) => String::new(),
+                Ok(n) => format!(" ({n} SOA records)"),
+                Err(e) => format!(" ({e})"),
+            };
+            report(matches!(answer, Ok(1)), format!("dns: Knot answers on {addr} over {transport}{detail}"));
         }
     }
 
