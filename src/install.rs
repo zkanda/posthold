@@ -166,7 +166,7 @@ fn ask() -> Result<Config> {
         }
         println!("  {hostname} must be inside {d}: Posthold serves ns1.{hostname} and ns2.{hostname} from that zone");
     };
-    let admin_email: Email = ask_typed("Admin email for failure reports, best outside this server", None)?;
+    let admin_email: Email = ask_typed("Admin email: postmaster@ and reports forward here; best outside this server", None)?;
     let detected = detect_ipv4();
     let ip_default = detected.and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok()).map(|ip| ip.to_string());
     if let (Some(ip), None) = (detected, &ip_default) {

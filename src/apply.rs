@@ -16,7 +16,7 @@ use crate::{
 use registry::schema::{
     enums::{DnsRecordType, NetworkListenerProtocol, ServiceProtocol},
     enums::{DkimRotationStage, MtaIpStrategy},
-    structs::{Application, DkimSignature, DnsManagement, DnsManagementProperties, DnsServer, Domain, MtaRoute, NetworkListener},
+    structs::{Application, DkimSignature, DnsManagement, DnsManagementProperties, DnsServer, Domain, MailingList, MtaRoute, NetworkListener},
 };
 use serde_json::json;
 use std::net::SocketAddr;
@@ -39,6 +39,7 @@ const LISTENERS: [(&str, NetworkListenerProtocol, &str); 5] = [
 const ENTERPRISE_FIELDS: [&str; 3] = ["memberTenantId", "directoryId", "allowScimProvisioning"];
 
 const WEBMAIL_PREFIX: &str = "/webmail";
+const POSTMASTER: &str = "postmaster";
 
 /// Services Stalwart advertises (SRV records, autoconfig) that Posthold does not
 /// serve: their listeners are removed and the firewall drops their ports.
@@ -324,6 +325,30 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
         }
     }
 
+    // postmaster@ each domain: required by RFC 5321, and where DMARC, TLS-RPT
+    // and CAA reports go. A list forwarding to admin_email. Stalwart 1.3.0 does
+    // not rewrite the envelope sender (no SRS), so forwarded mail fails SPF at
+    // the admin's mailbox and arrives only if its sender signed it with DKIM.
+    let domains = s.get::<Domain>("Domain")?;
+    let lists = s.get::<MailingList>("MailingList")?;
+    for zone in &cfg.domains {
+        let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
+        let domain_id: registry::schema::prelude::Id = serde_json::from_str(&json!(domain.id).to_string()).map_err(|e| e.to_string())?;
+        let want: registry::schema::prelude::Map<String> = registry::schema::prelude::Map::new(vec![cfg.admin_email.to_string()]);
+        match lists.iter().find(|l| l.value.name == POSTMASTER && l.value.domain_id == domain_id) {
+            None => {
+                let list = MailingList { name: POSTMASTER.into(), domain_id, recipients: want, ..Default::default() };
+                s.create("MailingList", &list)?;
+                println!("stalwart: postmaster@{zone} forwards to {}", cfg.admin_email);
+            }
+            Some(l) if l.value.recipients != want => {
+                s.update("MailingList", &l.id, json!({ "recipients": { cfg.admin_email.to_string(): true } }))?;
+                println!("stalwart: postmaster@{zone} forwards to {}", cfg.admin_email);
+            }
+            Some(_) => {}
+        }
+    }
+
     // Outbound mail over IPv4 only: Posthold publishes no AAAA record, no IPv6
     // reverse DNS and no IPv6 in SPF, so mail sent over IPv6 would fail checks.
     for route in s.get::<MtaRoute>("MtaRoute")? {
@@ -420,11 +445,12 @@ pub fn check(cfg: &Config) -> Result<()> {
         ("Application", s.get::<Application>("Application")?.into_iter().flat_map(|o| o.unknown).collect()),
         ("MtaRoute", s.get::<MtaRoute>("MtaRoute")?.into_iter().flat_map(|o| o.unknown).collect()),
         ("DkimSignature", s.get::<DkimSignature>("DkimSignature")?.into_iter().flat_map(|o| o.unknown).collect()),
+        ("MailingList", s.get::<MailingList>("MailingList")?.into_iter().flat_map(|o| o.unknown).collect()),
     ] {
         let mut u = unknown;
         u.sort();
         u.dedup();
-        u.retain(|k| k != "dnsZoneFile" && k != "publicKey"); // computed, read-only
+        u.retain(|k| !["dnsZoneFile", "publicKey", "emailAddress"].contains(&k.as_str())); // computed, read-only
         let enterprise: Vec<String> = u.iter().filter(|k| ENTERPRISE_FIELDS.contains(&k.as_str())).cloned().collect();
         u.retain(|k| !ENTERPRISE_FIELDS.contains(&k.as_str()));
         if !enterprise.is_empty() {
@@ -462,6 +488,17 @@ pub fn check(cfg: &Config) -> Result<()> {
             };
             report(matches!(answer, Ok(1)), format!("dns: Knot answers on {addr} over {transport}{detail}"));
         }
+    }
+
+    // postmaster@ each domain forwards to admin_email.
+    let domains = s.get::<Domain>("Domain")?;
+    let lists = s.get::<MailingList>("MailingList")?;
+    for zone in &cfg.domains {
+        let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
+        let ok = lists.iter().any(|l| {
+            l.value.name == POSTMASTER && serde_json::to_value(&l.value.domain_id).ok() == Some(json!(domain.id)) && l.value.recipients.contains(&cfg.admin_email.to_string())
+        });
+        report(ok, format!("stalwart: postmaster@{zone} forwards to {}", cfg.admin_email));
     }
 
     // Advertised services match what is served.

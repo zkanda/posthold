@@ -53,7 +53,8 @@ the files from the release page instead and copy them to the server.
 8. Starts Stalwart in bootstrap mode on loopback and completes setup with one
    `x:Bootstrap/set` call built from Stalwart's own types.
 9. Publishes Stalwart's default record types (CAA included; TLSA and the
-   DKIM2 policy are not), sends mail over IPv4 only, installs Bulwark at
+   DKIM2 policy are not), makes `postmaster@` each domain a list forwarding to
+   the admin email, sends mail over IPv4 only, installs Bulwark at
    `/webmail`, removes the POP3 and ManageSieve listeners and stops advertising
    them (SRV records, autoconfig), binds HTTP to loopback, restarts Stalwart,
    and deletes SRV records from Knot that Stalwart no longer generates.
@@ -86,3 +87,11 @@ Every step is idempotent: a failed install can be run again.
 - `tests/make_miab_fixture.py`: builds a synthetic Mail-in-a-Box data directory
 
 Builds with Rust 1.98 or newer (required by Stalwart's crates).
+
+## Known limitations
+
+- **Mail forwarded from `postmaster@` fails SPF at the admin's mailbox.**
+  Stalwart 1.3.0 does not rewrite the envelope sender (SRS), so a forwarded
+  message arrives only if its sender signed it with DKIM, as Gmail's and
+  Microsoft's DMARC reports are. Spam sent to `postmaster@` is forwarded too,
+  from this server's IP.

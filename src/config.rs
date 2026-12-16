@@ -78,6 +78,12 @@ impl From<Email> for String {
     }
 }
 
+impl Email {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Display for Email {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -159,6 +165,10 @@ impl Config {
         if !self.domains.iter().any(|d| self.hostname.is_in(d)) {
             return Err(format!("hostname {} must be inside one of the hosted domains", self.hostname));
         }
+        // postmaster@ of each hosted domain forwards to admin_email.
+        if self.domains.iter().any(|d| self.admin_email.as_str().eq_ignore_ascii_case(&format!("postmaster@{d}"))) {
+            return Err(format!("admin_email {} would forward to itself: postmaster@ of a hosted domain forwards to admin_email", self.admin_email));
+        }
         Ok(())
     }
 
@@ -176,6 +186,13 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::{Config, PublicIpv4};
+
+    #[test]
+    fn admin_email_cannot_be_a_hosted_postmaster() {
+        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        cfg.admin_email = super::Email::try_from(format!("PostMaster@{}", cfg.domains[0])).unwrap();
+        assert!(cfg.validate().unwrap_err().contains("forward to itself"));
+    }
 
     #[test]
     fn example_config_is_valid() {
