@@ -14,6 +14,24 @@ posthold check                report drift, DNS and firewall status
 posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 ```
 
+## Download
+
+Each tag `vX.Y.Z` publishes a release with the binary and its SHA-256
+(`.github/workflows/release.yml`). On the server, as root:
+
+```
+cd /tmp
+curl -fsSL --remote-name-all \
+  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux \
+  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux.sha256
+sha256sum -c posthold-x86_64-linux.sha256
+install -m 0755 posthold-x86_64-linux /usr/local/bin/posthold
+posthold install
+```
+
+While the repository is private, these URLs need a GitHub token; download
+the files from the release page instead and copy them to the server.
+
 ## What `install` does
 
 1. Checks: root, Debian 13, x86_64, systemd, not installed yet, and outbound
