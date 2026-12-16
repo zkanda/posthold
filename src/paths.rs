@@ -29,3 +29,4 @@ pub const AUTO_UPGRADES: &str = "/etc/apt/apt.conf.d/20auto-upgrades";
 /// Present only where cloud-init runs; keeps it from resetting the hostname at boot.
 pub const CLOUD_INIT_DIR: &str = "/etc/cloud/cloud.cfg.d";
 pub const CLOUD_INIT_HOSTNAME: &str = "/etc/cloud/cloud.cfg.d/99-posthold-hostname.cfg";
+pub const ETC_HOSTS: &str = "/etc/hosts";

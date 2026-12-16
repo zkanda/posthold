@@ -181,7 +181,7 @@ impl Knot {
     }
 
     /// The rdata texts of one RRset, as Knot serves them.
-    pub fn rrset(&self, zone: &Fqdn, owner: &Fqdn, rtype: &str) -> BTreeSet<String> {
+    pub fn rrset(&self, zone: &Fqdn, owner: &str, rtype: &str) -> BTreeSet<String> {
         let Ok(out) = self.knotc(&["zone-read", zone.as_str(), &format!("{owner}."), rtype]) else { return BTreeSet::new() };
         out.lines()
             .filter_map(|l| {
@@ -208,7 +208,7 @@ impl Knot {
         let mut plan = Vec::new();
         for ((owner, rtype), want) in &groups {
             let want_set: BTreeSet<String> = want.iter().map(|r| r.rdata.text()).collect();
-            if !fresh && self.rrset(zone, owner, rtype) == want_set {
+            if !fresh && self.rrset(zone, owner.as_str(), rtype) == want_set {
                 continue;
             }
             changes.push(format!("{owner} {rtype} -> {}", want_set.iter().cloned().collect::<Vec<_>>().join(", ")));
@@ -243,7 +243,7 @@ impl Knot {
 
     /// The DS record the registrar needs, derived from Knot's CDS record.
     pub fn ds(&self, zone: &Fqdn) -> Option<String> {
-        self.rrset(zone, zone, "CDS").into_iter().next()
+        self.rrset(zone, zone.as_str(), "CDS").into_iter().next()
     }
 
     /// Full backup of one zone: zone contents (journal), signing keys and timers.
