@@ -77,3 +77,15 @@ Every step is idempotent: a failed install can be run again.
 - `tests/make_miab_fixture.py`: builds a synthetic Mail-in-a-Box data directory
 
 Builds with Rust 1.98 or newer (required by Stalwart's crates).
+
+## Known issues
+
+- **Stalwart publishes a POP3S SRV record for a service Posthold disables.**
+  Stalwart 1.3.0 turns all SRV records on or off with one switch
+  (`publishRecords.srv` on the domain). With it on, Stalwart publishes
+  `_pop3s._tcp.<domain>. SRV 0 1 995 <hostname>.` although Posthold removes the
+  POP3 listener and the firewall drops port 995. Posthold keeps SRV on because
+  `_caldavs._tcp` and `_carddavs._tcp` let calendar and contact apps configure
+  themselves. Upstream fix to ask for: publish SRV only for protocols with an
+  enabled listener, or one switch per protocol. Seen on a real server
+  (mail.posthold.org), 2026-12-16.

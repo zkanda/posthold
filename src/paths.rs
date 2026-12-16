@@ -26,3 +26,6 @@ pub const STALWART_URL: &str = "http://127.0.0.1:8080";
 
 pub const NFTABLES_CONF: &str = "/etc/nftables.conf";
 pub const AUTO_UPGRADES: &str = "/etc/apt/apt.conf.d/20auto-upgrades";
+/// Present only where cloud-init runs; keeps it from resetting the hostname at boot.
+pub const CLOUD_INIT_DIR: &str = "/etc/cloud/cloud.cfg.d";
+pub const CLOUD_INIT_HOSTNAME: &str = "/etc/cloud/cloud.cfg.d/99-posthold-hostname.cfg";
