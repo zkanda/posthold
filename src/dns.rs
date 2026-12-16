@@ -1,14 +1,17 @@
-//! A minimal stub resolver for install's network checks, which run before any
-//! package is installed: PTR and MX lookups over UDP through /etc/resolv.conf.
+//! A minimal DNS client. Install's network checks run before any package is
+//! installed: PTR and MX lookups over UDP through /etc/resolv.conf. `check`
+//! asks Knot directly over UDP and TCP.
 
 use std::{
-    io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    fmt,
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     time::Duration,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
 
+pub const SOA: u16 = 6;
 const PTR: u16 = 12;
 const MX: u16 = 15;
 
@@ -23,6 +26,49 @@ pub fn mx(domain: &str) -> Result<Vec<String>> {
     let mut answers = query(domain, MX)?;
     answers.sort();
     Ok(answers.into_iter().map(|(_, n)| n).collect())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Transport {
+    Udp,
+    Tcp,
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Transport::Udp => "UDP",
+            Transport::Tcp => "TCP",
+        })
+    }
+}
+
+/// How many `qtype` records `server` answers for `name`, asked directly over `transport`.
+pub fn count_at(server: SocketAddr, transport: Transport, name: &str, qtype: u16) -> Result<usize> {
+    let id = random_id()?;
+    let packet = encode(id, name, qtype);
+    let reply = match transport {
+        Transport::Udp => ask(&server, &packet),
+        Transport::Tcp => ask_tcp(&server, &packet),
+    }
+    .map_err(|e| describe(&e))?;
+    if reply.get(..2) != Some(&id.to_be_bytes()[..]) {
+        return Err("mismatched reply".into());
+    }
+    Ok(parse(&reply, qtype)?.len())
+}
+
+fn random_id() -> Result<u16> {
+    let mut id = [0u8; 2];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut id)).map_err(|e| e.to_string())?;
+    Ok(u16::from_be_bytes(id))
+}
+
+fn describe(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "timed out".into(),
+        _ => e.to_string(),
+    }
 }
 
 fn nameservers() -> Vec<SocketAddr> {
@@ -42,19 +88,15 @@ fn query(name: &str, qtype: u16) -> Result<Vec<(u16, String)>> {
     if servers.is_empty() {
         return Err("no nameserver in /etc/resolv.conf".into());
     }
-    let mut id = [0u8; 2];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut id)).map_err(|e| e.to_string())?;
-    let packet = encode(u16::from_be_bytes(id), name, qtype);
+    let id = random_id()?;
+    let packet = encode(id, name, qtype);
     let mut last = String::new();
     for server in &servers {
         for _ in 0..2 {
             match ask(server, &packet) {
-                Ok(reply) if reply.get(..2) == Some(&id[..]) => return parse(&reply, qtype),
+                Ok(reply) if reply.get(..2) == Some(&id.to_be_bytes()[..]) => return parse(&reply, qtype),
                 Ok(_) => last = format!("{server}: mismatched reply"),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    last = format!("{server}: timed out")
-                }
-                Err(e) => last = format!("{server}: {e}"),
+                Err(e) => last = format!("{server}: {}", describe(&e)),
             }
         }
     }
@@ -69,6 +111,20 @@ fn ask(server: &SocketAddr, packet: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; 1500];
     let n = socket.recv(&mut buf)?;
     buf.truncate(n);
+    Ok(buf)
+}
+
+/// DNS over TCP: each message is preceded by its two-byte length.
+fn ask_tcp(server: &SocketAddr, packet: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut conn = TcpStream::connect_timeout(server, Duration::from_secs(3))?;
+    conn.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut msg = (packet.len() as u16).to_be_bytes().to_vec();
+    msg.extend(packet);
+    conn.write_all(&msg)?;
+    let mut len = [0u8; 2];
+    conn.read_exact(&mut len)?;
+    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+    conn.read_exact(&mut buf)?;
     Ok(buf)
 }
 
