@@ -135,8 +135,89 @@ impl fmt::Display for PublicIpv4 {
     }
 }
 
+/// An S3 endpoint URL. HTTPS, except plain HTTP to a private IPv4 address
+/// (a storage server on the same network): credentials never cross the
+/// internet unencrypted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct S3Endpoint(String);
+
+impl TryFrom<String> for S3Endpoint {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        let s = s.trim().trim_end_matches('/').to_string();
+        let host_port = |rest: &str| rest.split('/').next().unwrap_or_default().to_string();
+        if let Some(rest) = s.strip_prefix("https://") {
+            let host = host_port(rest);
+            let name = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h).to_string();
+            if Fqdn::try_from(name.clone()).is_ok() || name.parse::<Ipv4Addr>().is_ok() {
+                return Ok(S3Endpoint(s));
+            }
+        } else if let Some(rest) = s.strip_prefix("http://") {
+            let host = host_port(rest);
+            let ip = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h);
+            if ip.parse::<Ipv4Addr>().is_ok() && PublicIpv4::try_from(ip.to_string()).is_err() {
+                return Ok(S3Endpoint(s));
+            }
+            return Err(format!("{s}: use https://, plain http:// is allowed only to a private IPv4 address"));
+        }
+        Err(format!("invalid S3 endpoint {s:?}, e.g. https://fsn1.your-objectstorage.com"))
+    }
+}
+
+impl From<S3Endpoint> for String {
+    fn from(e: S3Endpoint) -> String {
+        e.0
+    }
+}
+
+impl fmt::Display for S3Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// An S3 bucket name: 3 to 63 lowercase letters, digits, dots and hyphens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Bucket(String);
+
+impl TryFrom<String> for Bucket {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        let s = s.trim().to_string();
+        let ok = (3..=63).contains(&s.len())
+            && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric();
+        if ok { Ok(Bucket(s)) } else { Err(format!("invalid bucket name {s:?}")) }
+    }
+}
+
+impl From<Bucket> for String {
+    fn from(b: Bucket) -> String {
+        b.0
+    }
+}
+
+impl fmt::Display for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Where the nightly backup goes. The keys and the repository password are
+/// secrets and live in `/etc/posthold/backup.toml`, not here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupTarget {
+    pub endpoint: S3Endpoint,
+    pub region: String,
+    pub bucket: Bucket,
+}
+
 /// `/etc/posthold/posthold.toml`. Everything else Posthold manages derives from it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The server's own name; `ns1` and `ns2` live under it.
@@ -147,6 +228,9 @@ pub struct Config {
     pub admin_email: Email,
     /// Hosted domains. The first is the primary one.
     pub domains: Vec<Fqdn>,
+    /// Nightly backup. Set by `posthold backup setup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupTarget>,
 }
 
 impl Config {
@@ -185,7 +269,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, PublicIpv4};
+    use super::{Bucket, Config, PublicIpv4, S3Endpoint};
 
     #[test]
     fn admin_email_cannot_be_a_hosted_postmaster() {
@@ -198,6 +282,20 @@ mod tests {
     fn example_config_is_valid() {
         let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn s3_endpoint() {
+        for ok in ["https://fsn1.your-objectstorage.com", "https://s3.eu-central-1.amazonaws.com/", "http://10.0.0.5:9000", "https://minio.lan:9000"] {
+            assert!(S3Endpoint::try_from(ok.to_string()).is_ok(), "{ok}");
+        }
+        for bad in ["http://s3.amazonaws.com", "http://45.10.20.30:9000", "s3.amazonaws.com", "ftp://x.example.com", "https://"] {
+            assert!(S3Endpoint::try_from(bad.to_string()).is_err(), "{bad}");
+        }
+        assert!(Bucket::try_from("posthold-backups".to_string()).is_ok());
+        for bad in ["ab", "Upper", "-x-y", "under_score"] {
+            assert!(Bucket::try_from(bad.to_string()).is_err(), "{bad}");
+        }
     }
 
     #[test]
