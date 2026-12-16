@@ -46,7 +46,7 @@ the files from the release page instead and copy them to the server.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.0 and verifies its pinned SHA-256.
 6. Writes the nftables ruleset (25, 53, 443, 465, 993 and sshd's ports),
-   daily security upgrades, and `stalwart.service`; sets the system hostname.
+   daily security upgrades, and `stalwart.service`; sets the system hostname and its `127.0.1.1` line in `/etc/hosts`, and tells cloud-init to keep both.
 7. Renders `knot.conf`, restarting Knot when its listen settings change, and
    creates each zone with SOA, NS and A records through Knot's control socket.
 8. Starts Stalwart in bootstrap mode on loopback and completes setup with one
