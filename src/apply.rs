@@ -5,7 +5,7 @@
 //! system files, Knot, then Stalwart. Each part only writes differences.
 
 use crate::{
-    backup,
+    backup, s3,
     config::{Config, Fqdn},
     firewall::Ruleset,
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
@@ -157,8 +157,9 @@ pub fn system_files(cfg: &Config) -> Result<()> {
         println!("system: unattended security upgrades enabled");
     }
 
-    // Nightly backup timer, only when a bucket is configured.
-    if cfg.backup.is_some() {
+    // Nightly backup: to this server unless `local = false`, and to the bucket once configured.
+    backup::ensure_secrets()?;
+    if !cfg.backup.is_off() {
         let a = system::write_file(paths::BACKUP_SERVICE, BACKUP_SERVICE_UNIT, 0o644, system::ROOT)?;
         let b = system::write_file(paths::BACKUP_TIMER, BACKUP_TIMER_UNIT, 0o644, system::ROOT)?;
         if a || b {
@@ -173,7 +174,7 @@ pub fn system_files(cfg: &Config) -> Result<()> {
         system::remove_file(paths::BACKUP_TIMER)?;
         system::remove_file(paths::BACKUP_SERVICE)?;
         system::systemctl(&["daemon-reload"])?;
-        println!("system: nightly backup timer removed");
+        println!("system: nightly backup timer removed (local = false and no bucket)");
     }
 
     // Stalwart's unit; the hostname comes from posthold.toml.
@@ -586,26 +587,53 @@ pub fn check(cfg: &Config) -> Result<()> {
     let hosts = std::fs::read_to_string(paths::ETC_HOSTS).unwrap_or_default();
     report(hosts_file(&hosts, &cfg.hostname) == hosts, format!("system: /etc/hosts names {} at 127.0.1.1", cfg.hostname));
 
-    // Backups: a snapshot from the last night.
-    match &cfg.backup {
-        None => println!("warn backup: not configured; run `posthold backup setup`"),
-        Some(_) => {
-            report(
-                system::run("systemctl", &["is-enabled", "--quiet", "posthold-backup.timer"]).is_ok(),
-                "backup: nightly timer enabled".into(),
-            );
-            match backup::newest_age_hours(cfg) {
-                Ok(Some(h)) => report(h < backup::MAX_AGE_HOURS, format!("backup: newest snapshot is {h} h old (limit {} h)", backup::MAX_AGE_HOURS)),
-                Ok(None) => report(false, "backup: the repository holds no snapshot".into()),
-                Err(e) => report(false, format!("backup: {e}")),
-            }
-        }
+    // Backups: a snapshot from the last night, here and in the bucket.
+    if cfg.backup.is_off() {
+        println!("warn backup: off; set `local = true` under [backup] or run `posthold backup setup`");
+    } else {
+        check_backups(cfg, &mut report);
     }
 
     // Firewall loaded.
     report(system::run("nft", &["list", "table", "inet", "posthold"]).is_ok(), "firewall: posthold ruleset loaded".into());
 
     if fails == 0 { Ok(()) } else { Err(format!("{fails} check(s) failed")) }
+}
+
+/// Both copies: a snapshot from the last night, and the bucket's lock.
+fn check_backups(cfg: &Config, report: &mut impl FnMut(bool, String)) {
+    report(system::run("systemctl", &["is-enabled", "--quiet", "posthold-backup.timer"]).is_ok(), "backup: nightly timer enabled".into());
+    let fresh = |store: backup::Store, what: &str| match backup::newest_age_hours(&store) {
+        Ok(Some(h)) => (h < backup::MAX_AGE_HOURS, format!("backup: {what}: newest snapshot is {h} h old (limit {} h)", backup::MAX_AGE_HOURS)),
+        Ok(None) => (false, format!("backup: {what}: no snapshot yet")),
+        Err(e) => (false, format!("backup: {what}: {e}")),
+    };
+    if cfg.backup.local {
+        let (ok, line) = fresh(backup::Store::Local(paths::LOCAL_REPO), "local");
+        report(ok, line);
+    } else {
+        println!("info backup: no copy on this server (local = false)");
+    }
+    match &cfg.backup.s3 {
+        None => println!("warn backup: no off-site copy; run `posthold backup setup`"),
+        Some(target) => {
+            let (ok, line) = fresh(backup::Store::S3(target), "S3");
+            report(ok, line);
+            match backup::bucket_lock(target) {
+                Ok(s3::LockState::Default(l)) => report(
+                    l.days >= 30,
+                    format!("backup: bucket {} locks new objects for {} days ({}{})", target.bucket, l.days, l.mode.to_lowercase(),
+                        if l.mode == "GOVERNANCE" { "; a key allowed to bypass governance can still delete" } else { "" }),
+                ),
+                Ok(_) => report(false, format!("backup: bucket {} does not lock new objects", target.bucket)),
+                Err(e) => report(false, format!("backup: bucket {}: {e}", target.bucket)),
+            }
+            match backup::bucket_lifecycle(target) {
+                Ok(ok) => report(ok, format!("backup: bucket {} removes unused data once unlocked (lifecycle rule)", target.bucket)),
+                Err(e) => report(false, format!("backup: bucket {} lifecycle: {e}", target.bucket)),
+            }
+        }
+    }
 }
 
 /// For each hosted domain: the RRsets Stalwart publishes that Knot does not serve, and the total.

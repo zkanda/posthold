@@ -12,6 +12,7 @@
 
 mod apply;
 mod backup;
+mod s3;
 mod config;
 mod dns;
 mod firewall;
