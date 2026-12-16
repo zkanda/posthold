@@ -1,0 +1,12 @@
+hostname = "box.example.test"
+ipv4 = "192.0.2.10"
+admin_email = "admin@example.test"
+domains = ["example.test", "example.org"]
+
+[stalwart]
+url = "http://127.0.0.1:8080"
+admin = "admin@example.test"
+password_file = "/opt/proto/admin.pass"
+
+[knot]
+config = "/opt/proto/knot/knot.conf"
