@@ -241,6 +241,32 @@ impl Knot {
         Ok(changes)
     }
 
+    /// Owners of every `rtype` RRset in `zone`, without the trailing dot.
+    pub fn owners(&self, zone: &Fqdn, rtype: &str) -> BTreeSet<String> {
+        let Ok(out) = self.knotc(&["zone-read", zone.as_str()]) else { return BTreeSet::new() };
+        out.lines()
+            .filter_map(|l| {
+                // [zone.] owner. ttl TYPE rdata...
+                let mut it = l.split(' ');
+                let (_, owner, _, t) = (it.next()?, it.next()?, it.next()?, it.next()?);
+                (t == rtype).then(|| owner.trim_end_matches('.').to_ascii_lowercase())
+            })
+            .collect()
+    }
+
+    /// Deletes one RRset, in its own transaction.
+    pub fn remove(&self, zone: &Fqdn, owner: &str, rtype: &str) -> Result<()> {
+        self.knotc(&["zone-begin", zone.as_str()])?;
+        let result = self
+            .knotc(&["zone-unset", zone.as_str(), &format!("{owner}."), rtype])
+            .and_then(|_| self.knotc(&["zone-commit", zone.as_str()]));
+        if let Err(e) = result {
+            let _ = self.knotc(&["zone-abort", zone.as_str()]);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// The DS record the registrar needs, derived from Knot's CDS record.
     pub fn ds(&self, zone: &Fqdn) -> Option<String> {
         self.rrset(zone, zone.as_str(), "CDS").into_iter().next()

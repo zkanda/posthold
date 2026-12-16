@@ -16,6 +16,7 @@ pub const KNOT_STORAGE: &str = "/var/lib/knot";
 pub const KNOT_RUNDIR: &str = "/run/knot";
 
 pub const STALWART_BIN: &str = "/usr/local/bin/stalwart";
+pub const POSTHOLD_BIN: &str = "/usr/local/bin/posthold";
 pub const STALWART_UNIT: &str = "/etc/systemd/system/stalwart.service";
 /// Written by Stalwart's bootstrap; holds only the data store location.
 pub const STALWART_CONF: &str = "/etc/stalwart/config.json";

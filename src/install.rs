@@ -33,6 +33,7 @@ pub fn install() -> Result<()> {
     reverse_dns(&cfg);
     delegate_now(&cfg)?;
 
+    install_self()?;
     step("Installing Debian packages");
     packages()?;
     step("Generating secrets");
@@ -230,6 +231,21 @@ fn secrets() -> Result<()> {
     Ok(())
 }
 
+/// Copies the running binary to /usr/local/bin, so `posthold` is on the PATH.
+fn install_self() -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the running binary: {e}"))?;
+    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    if std::fs::read(paths::POSTHOLD_BIN).ok().as_deref() == Some(bytes.as_slice()) {
+        return Ok(());
+    }
+    let staged = format!("{}.posthold-new", paths::POSTHOLD_BIN);
+    std::fs::write(&staged, &bytes).map_err(|e| format!("{staged}: {e}"))?;
+    system::run("chmod", &["0755", &staged])?;
+    std::fs::rename(&staged, paths::POSTHOLD_BIN).map_err(|e| format!("{}: {e}", paths::POSTHOLD_BIN))?;
+    println!("posthold: installed at {}", paths::POSTHOLD_BIN);
+    Ok(())
+}
+
 fn stalwart_binary() -> Result<()> {
     let installed = system::run(paths::STALWART_BIN, &["--version"]).unwrap_or_default();
     if installed.trim() == release::STALWART_VERSION {
@@ -377,9 +393,16 @@ fn handoff(cfg: &Config) -> Result<()> {
         }
     }
 
+    // Stalwart activates DKIM keys once it sees their DNS records: seconds when
+    // the delegation is already visible, hours when resolvers cache old records.
+    let signed = system::wait_for("an active DKIM key", 60, || {
+        if apply::dkim_unsigned(cfg, &s)? { Err("keys pending".to_string()) } else { Ok(()) }
+    });
     println!("\nBefore sending mail:");
-    println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");
-    println!("    DNS record is visible; `posthold check` shows each key's stage.");
+    if signed.is_err() {
+        println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");
+        println!("    DNS record is visible; `posthold check` shows each key's stage.");
+    }
     println!("  - The Let's Encrypt certificate arrives once the nameserver change is visible.");
     println!("    Stalwart retries on its own; until then it serves a self-signed certificate.");
 

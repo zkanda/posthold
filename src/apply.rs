@@ -14,7 +14,7 @@ use crate::{
     system,
 };
 use registry::schema::{
-    enums::{DnsRecordType, NetworkListenerProtocol},
+    enums::{DnsRecordType, NetworkListenerProtocol, ServiceProtocol},
     enums::{DkimRotationStage, MtaIpStrategy},
     structs::{Application, DkimSignature, DnsManagement, DnsManagementProperties, DnsServer, Domain, MtaRoute, NetworkListener},
 };
@@ -39,6 +39,44 @@ const LISTENERS: [(&str, NetworkListenerProtocol, &str); 5] = [
 const ENTERPRISE_FIELDS: [&str; 3] = ["memberTenantId", "directoryId", "allowScimProvisioning"];
 
 const WEBMAIL_PREFIX: &str = "/webmail";
+
+/// Services Stalwart advertises (SRV records, autoconfig) that Posthold does not
+/// serve: their listeners are removed and the firewall drops their ports.
+const UNSERVED: [ServiceProtocol; 2] = [ServiceProtocol::Pop3, ServiceProtocol::Managesieve];
+
+fn service_name(p: ServiceProtocol) -> String {
+    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// Advertised services Posthold does not serve.
+fn unserved_services(s: &Stalwart) -> Result<Vec<String>> {
+    let settings = s.singleton("SystemSettings", &["services"])?;
+    Ok(UNSERVED.iter().map(|p| service_name(*p)).filter(|n| settings["services"].get(n).is_some()).collect())
+}
+
+/// SRV records in Knot that Stalwart no longer intends. Stalwart rewrites the
+/// RRsets it generates but never deletes one it stopped generating.
+fn stale_srv(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, String)>> {
+    let wire = s.call(json!([["x:Domain/get", {"properties": ["name", "dnsZoneFile"]}, "0"]]))?;
+    let mut out = Vec::new();
+    for d in wire[0]["list"].as_array().into_iter().flatten() {
+        let name: Fqdn = d["name"].as_str().unwrap_or_default().to_string().try_into()?;
+        if !cfg.domains.contains(&name) {
+            continue;
+        }
+        let intended: Vec<String> = intended_rrsets(d["dnsZoneFile"].as_str().unwrap_or_default())
+            .into_iter()
+            .filter(|(_, t)| t == "SRV")
+            .map(|(o, _)| o)
+            .collect();
+        for owner in Knot.owners(&name, "SRV") {
+            if !intended.contains(&owner) {
+                out.push((name.clone(), owner));
+            }
+        }
+    }
+    Ok(out)
+}
 
 pub fn apply(cfg: &Config) -> Result<()> {
     system_files(cfg)?;
@@ -130,6 +168,36 @@ fn hosts_file(old: &str, host: &Fqdn) -> String {
         out.insert(at, line);
     }
     out.join("\n") + "\n"
+}
+
+/// Each hosted domain's DKIM keys: (selector, stage).
+fn dkim_keys(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<(String, DkimRotationStage)>)>> {
+    let domains = s.get::<Domain>("Domain")?;
+    let keys = s.get::<DkimSignature>("DkimSignature")?;
+    let mut out = Vec::new();
+    for zone in &cfg.domains {
+        let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
+        let domain_id = json!(domain.id);
+        let mut mine = Vec::new();
+        for key in &keys {
+            let (id, selector, stage) = match &key.value {
+                DkimSignature::Dkim1Ed25519Sha256(k) | DkimSignature::Dkim1RsaSha256(k) => (&k.domain_id, &k.selector, k.stage),
+                DkimSignature::Dkim2Ed25519Sha256(k) | DkimSignature::Dkim2RsaSha256(k) | DkimSignature::Dkim2MlDsa44(k) => {
+                    (&k.domain_id, &k.selector, k.stage)
+                }
+            };
+            if serde_json::to_value(id).ok() == Some(domain_id.clone()) {
+                mine.push((selector.clone(), stage));
+            }
+        }
+        out.push((zone.clone(), mine));
+    }
+    Ok(out)
+}
+
+/// `true` while some hosted domain has no active DKIM key: its mail goes out unsigned.
+pub fn dkim_unsigned(cfg: &Config, s: &Stalwart) -> Result<bool> {
+    Ok(dkim_keys(cfg, s)?.iter().any(|(_, keys)| !keys.iter().any(|(_, st)| *st == DkimRotationStage::Active)))
 }
 
 fn system_hostname() -> Option<String> {
@@ -290,8 +358,18 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
         Some(_) => {}
     }
 
-    // Listeners: exactly the five Posthold allows.
+    // Advertised services: only those Posthold serves. Stalwart reads this
+    // list at start, so a change needs the restart below.
     let mut restart = false;
+    let unserved = unserved_services(&s)?;
+    if !unserved.is_empty() {
+        let patch: serde_json::Map<String, serde_json::Value> = unserved.iter().map(|n| (format!("services/{n}"), serde_json::Value::Null)).collect();
+        s.update("SystemSettings", "singleton", serde_json::Value::Object(patch))?;
+        println!("stalwart: stopped advertising {}", unserved.join(", "));
+        restart = true;
+    }
+
+    // Listeners: exactly the five Posthold allows.
     for l in s.get::<NetworkListener>("NetworkListener")? {
         match LISTENERS.iter().find(|(name, _, _)| *name == l.value.name) {
             None => {
@@ -313,7 +391,11 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
     if restart {
         system::systemctl(&["restart", "stalwart"])?;
         s.wait_ready(60)?;
-        println!("stalwart: restarted to apply listener changes");
+        println!("stalwart: restarted to apply listener and service changes");
+    }
+    for (zone, owner) in stale_srv(cfg, &s)? {
+        Knot.remove(&zone, &owner, "SRV")?;
+        println!("knot: removed {owner} SRV, which Stalwart no longer advertises");
     }
     Ok(())
 }
@@ -382,24 +464,17 @@ pub fn check(cfg: &Config) -> Result<()> {
         }
     }
 
+    // Advertised services match what is served.
+    let unserved = unserved_services(&s)?;
+    report(unserved.is_empty(), format!("stalwart: advertises only services Posthold serves{}", if unserved.is_empty() { String::new() } else { format!(" (also: {})", unserved.join(", ")) }));
+    let stale = stale_srv(cfg, &s)?;
+    report(stale.is_empty(), format!("dns: no SRV records Stalwart no longer intends{}", if stale.is_empty() { String::new() } else { format!(" (stale: {})", stale.iter().map(|(_, o)| o.as_str()).collect::<Vec<_>>().join(", ")) }));
+
     // DKIM: until a key is active, outbound mail is unsigned. Stalwart activates
     // a key once it sees the key's DNS record through its resolver.
-    let domains = s.get::<Domain>("Domain")?;
-    let keys = s.get::<DkimSignature>("DkimSignature")?;
-    for zone in &cfg.domains {
-        let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
-        let domain_id = json!(domain.id);
+    for (zone, keys) in dkim_keys(cfg, &s)? {
         let (mut active, mut pending) = (0, 0);
-        for key in &keys {
-            let (id, selector, stage) = match &key.value {
-                DkimSignature::Dkim1Ed25519Sha256(k) | DkimSignature::Dkim1RsaSha256(k) => (&k.domain_id, &k.selector, k.stage),
-                DkimSignature::Dkim2Ed25519Sha256(k) | DkimSignature::Dkim2RsaSha256(k) | DkimSignature::Dkim2MlDsa44(k) => {
-                    (&k.domain_id, &k.selector, k.stage)
-                }
-            };
-            if serde_json::to_value(id).ok() != Some(domain_id.clone()) {
-                continue;
-            }
+        for (selector, stage) in keys {
             match stage {
                 DkimRotationStage::Active => {
                     active += 1;
@@ -519,6 +594,12 @@ mod tests {
 
     fn id(s: &str) -> registry::schema::prelude::Id {
         serde_json::from_str(&format!("{s:?}")).unwrap()
+    }
+
+    #[test]
+    fn unserved_service_names_match_stalwart() {
+        // The names `x:SystemSettings` uses as keys of `services`.
+        assert_eq!(UNSERVED.map(service_name), ["pop3".to_string(), "managesieve".to_string()]);
     }
 
     #[test]

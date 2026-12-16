@@ -131,6 +131,12 @@ impl Stalwart {
             .collect()
     }
 
+    /// `properties` of a singleton object, such as `SystemSettings`, as JSON.
+    pub fn singleton(&self, object: &str, properties: &[&str]) -> Result<Value> {
+        let resp = self.call(json!([[format!("x:{object}/get"), {"ids": ["singleton"], "properties": properties}, "0"]]))?;
+        resp[0]["list"][0].as_object().map(|o| Value::Object(o.clone())).ok_or_else(|| format!("x:{object}/get: no singleton"))
+    }
+
     pub fn create<T: Serialize>(&self, object: &str, value: &T) -> Result<String> {
         let mut value = serde_json::to_value(value).map_err(|e| e.to_string())?;
         strip_server_set(&mut value);
