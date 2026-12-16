@@ -31,6 +31,7 @@ pub fn install() -> Result<()> {
     preflight()?;
     let cfg = ask()?;
     reverse_dns(&cfg);
+    delegate_now(&cfg)?;
 
     step("Installing Debian packages");
     packages()?;
@@ -362,24 +363,58 @@ fn handoff(cfg: &Config) -> Result<()> {
         println!("{e}\nThe check below shows which records are missing.");
     }
 
-    println!("\nAt your registrar, for each domain:");
-    let ns1 = cfg.hostname.child("ns1");
-    let ns2 = cfg.hostname.child("ns2");
+    println!("\nAt your registrar, if not done yet:");
+    print_delegation(cfg);
+
+    println!("\nLater, at your registrar: the DS record, which turns on DNSSEC.");
+    println!("  Add it 24 to 48 hours after the nameserver change, once `posthold check` passes.");
+    println!("  Sooner, resolvers still using the old nameservers would reject the domain.");
+    println!("  Keep {}: its keys must match the DS record.", paths::KNOT_STORAGE);
     for zone in &cfg.domains {
-        println!("\n  {zone}");
-        println!("    nameservers: {ns1}, {ns2}");
-        if ns1.is_in(zone) {
-            println!("    glue records: {ns1} -> {ip}, {ns2} -> {ip}", ip = cfg.ipv4);
-        }
         match Knot.ds(zone) {
-            Some(ds) => println!("    DS record: {ds}"),
-            None => println!("    DS record: not ready yet; `posthold check` prints it"),
+            Some(ds) => println!("    {zone}: {ds}"),
+            None => println!("    {zone}: not ready yet; `posthold check` prints it"),
         }
     }
+
+    println!("\nBefore sending mail:");
+    println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");
+    println!("    DNS record is visible; `posthold check` shows each key's stage.");
+    println!("  - The Let's Encrypt certificate arrives once the nameserver change is visible.");
+    println!("    Stalwart retries on its own; until then it serves a self-signed certificate.");
+
     println!("\nStalwart admin and webmail: https://{}/admin and https://{}/webmail", cfg.hostname, cfg.hostname);
     println!("Administrator credentials: {}\n", paths::STALWART_ADMIN);
     println!("Checking the installation:");
     apply::check(cfg)
+}
+
+/// Nameservers, and glue when they live inside the domain itself.
+fn print_delegation(cfg: &Config) {
+    let ns1 = cfg.hostname.child("ns1");
+    let ns2 = cfg.hostname.child("ns2");
+    for zone in &cfg.domains {
+        println!("  {zone}");
+        if ns1.is_in(zone) {
+            println!("    glue records: {ns1} -> {ip}, {ns2} -> {ip}", ip = cfg.ipv4);
+        }
+        println!("    nameservers:  {ns1}, {ns2}");
+    }
+}
+
+/// Delegation needs only the hostname and address, so it can start now.
+/// Set later, resolvers keep the registrar's placeholder records cached for
+/// hours, which delays DKIM activation and the Let's Encrypt certificate.
+fn delegate_now(cfg: &Config) -> Result<()> {
+    println!("\nAt your registrar, now, while install runs (glue records first):");
+    print_delegation(cfg);
+    println!("  The domain stops resolving until this server's DNS starts, in a few minutes.");
+    println!("  Leave the DS record for later; install prints it at the end.");
+    print!("\nPress Enter to continue: ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

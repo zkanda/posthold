@@ -39,19 +39,24 @@ the files from the release page instead and copy them to the server.
    port 25 (it greets Gmail's or Outlook's mail server). Refuses otherwise.
 2. Asks: hostname, primary domain, admin email, public IPv4 (a private,
    shared or reserved address is refused). Reports a missing or wrong PTR record.
+   Prints the glue records and nameservers to set at the registrar right away,
+   and waits for Enter: delegating later leaves the registrar's placeholder
+   records in resolver caches, which delays DKIM and Let's Encrypt.
 3. Installs Debian packages: knot, nftables, unattended-upgrades.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.0 and verifies its pinned SHA-256.
 6. Writes the nftables ruleset (25, 53, 443, 465, 993 and sshd's ports),
-   daily security upgrades, and `stalwart.service`.
-7. Renders `knot.conf` and creates each zone with SOA, NS and A records
-   through Knot's control socket.
+   daily security upgrades, and `stalwart.service`; sets the system hostname.
+7. Renders `knot.conf`, restarting Knot when its listen settings change, and
+   creates each zone with SOA, NS and A records through Knot's control socket.
 8. Starts Stalwart in bootstrap mode on loopback and completes setup with one
    `x:Bootstrap/set` call built from Stalwart's own types.
-9. Installs Bulwark at `/webmail`, removes the POP3 and ManageSieve listeners,
-   binds HTTP to loopback, restarts Stalwart.
-10. Writes `/etc/posthold/posthold.toml`, prints the registrar steps (NS, glue,
-    DS) and runs `check`.
+9. Publishes every record type Stalwart offers (CAA included), sends mail over
+   IPv4 only, installs Bulwark at `/webmail`, removes the POP3 and ManageSieve
+   listeners, binds HTTP to loopback, restarts Stalwart.
+10. Writes `/etc/posthold/posthold.toml`, repeats the delegation steps, prints
+    the DS record with when to add it (24 to 48 hours after the nameserver
+    change), and runs `check`.
 
 Every step is idempotent: a failed install can be run again.
 
