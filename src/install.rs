@@ -173,7 +173,7 @@ fn ask() -> Result<Config> {
         println!("  This server's own address, {ip}, is not public. Enter the public address your provider assigned.");
     }
     let ipv4: PublicIpv4 = ask_typed("Public IPv4 address", ip_default.as_deref())?;
-    let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain], backup: None };
+    let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain], backup: Default::default() };
     cfg.validate()?;
     Ok(cfg)
 }

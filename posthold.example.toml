@@ -6,8 +6,12 @@ ipv4 = "1.2.3.4"
 admin_email = "postmaster@example.net"
 domains = ["example.com", "example.org"]
 
-# Optional: written by `posthold backup setup`. Keys live in /etc/posthold/backup.toml.
+# Nightly backups. `local = false` stops the copy in /var/backups/posthold.
 [backup]
+local = true
+
+# Optional: written by `posthold backup setup`. Keys live in /etc/posthold/backup.toml.
+[backup.s3]
 endpoint = "https://fsn1.your-objectstorage.com"
 region = "fsn1"
 bucket = "example-posthold-backups"

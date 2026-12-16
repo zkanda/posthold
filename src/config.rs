@@ -206,7 +206,37 @@ impl fmt::Display for Bucket {
     }
 }
 
-/// Where the nightly backup goes. The keys and the repository password are
+/// The nightly backup: a copy on this server, unless `local = false`, and
+/// one in an S3 bucket once `posthold backup setup` has run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    /// Keep a copy in /var/backups/posthold. On by default.
+    #[serde(default = "Backup::on")]
+    pub local: bool,
+    /// The off-site copy. Set by `posthold backup setup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<BackupTarget>,
+}
+
+impl Default for Backup {
+    fn default() -> Self {
+        Backup { local: true, s3: None }
+    }
+}
+
+impl Backup {
+    fn on() -> bool {
+        true
+    }
+
+    /// Neither copy: no backup is taken.
+    pub fn is_off(&self) -> bool {
+        !self.local && self.s3.is_none()
+    }
+}
+
+/// Where the off-site backup goes. The keys and the repository password are
 /// secrets and live in `/etc/posthold/backup.toml`, not here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -228,9 +258,9 @@ pub struct Config {
     pub admin_email: Email,
     /// Hosted domains. The first is the primary one.
     pub domains: Vec<Fqdn>,
-    /// Nightly backup. Set by `posthold backup setup`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup: Option<BackupTarget>,
+    /// Nightly backup. Local only by default.
+    #[serde(default)]
+    pub backup: Backup,
 }
 
 impl Config {
@@ -269,7 +299,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bucket, Config, PublicIpv4, S3Endpoint};
+    use super::{Backup, Bucket, Config, PublicIpv4, S3Endpoint};
 
     #[test]
     fn admin_email_cannot_be_a_hosted_postmaster() {
@@ -282,6 +312,20 @@ mod tests {
     fn example_config_is_valid() {
         let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn backup_defaults_to_local() {
+        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        assert!(cfg.backup.local && cfg.backup.s3.is_some());
+        cfg.backup = Backup::default();
+        let text = toml::to_string(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.backup, Backup { local: true, s3: None });
+        // Written before the section existed: local on, no bucket.
+        let without = text.split("[backup]").next().unwrap();
+        assert_eq!(toml::from_str::<Config>(without).unwrap().backup, Backup::default());
+        assert!(Backup { local: false, s3: None }.is_off());
     }
 
     #[test]

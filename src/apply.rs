@@ -157,16 +157,24 @@ pub fn system_files(cfg: &Config) -> Result<()> {
         println!("system: unattended security upgrades enabled");
     }
 
-    // Nightly backup: always to this server, and to the bucket once configured.
+    // Nightly backup: to this server unless `local = false`, and to the bucket once configured.
     backup::ensure_secrets()?;
-    let a = system::write_file(paths::BACKUP_SERVICE, BACKUP_SERVICE_UNIT, 0o644, system::ROOT)?;
-    let b = system::write_file(paths::BACKUP_TIMER, BACKUP_TIMER_UNIT, 0o644, system::ROOT)?;
-    if a || b {
+    if !cfg.backup.is_off() {
+        let a = system::write_file(paths::BACKUP_SERVICE, BACKUP_SERVICE_UNIT, 0o644, system::ROOT)?;
+        let b = system::write_file(paths::BACKUP_TIMER, BACKUP_TIMER_UNIT, 0o644, system::ROOT)?;
+        if a || b {
+            system::systemctl(&["daemon-reload"])?;
+        }
+        if system::run("systemctl", &["is-enabled", "--quiet", "posthold-backup.timer"]).is_err() || a || b {
+            system::systemctl(&["enable", "--now", "posthold-backup.timer"])?;
+            println!("system: nightly backup timer enabled");
+        }
+    } else if std::path::Path::new(paths::BACKUP_TIMER).exists() {
+        let _ = system::systemctl(&["disable", "--now", "posthold-backup.timer"]);
+        system::remove_file(paths::BACKUP_TIMER)?;
+        system::remove_file(paths::BACKUP_SERVICE)?;
         system::systemctl(&["daemon-reload"])?;
-    }
-    if system::run("systemctl", &["is-enabled", "--quiet", "posthold-backup.timer"]).is_err() || a || b {
-        system::systemctl(&["enable", "--now", "posthold-backup.timer"])?;
-        println!("system: nightly backup timer enabled");
+        println!("system: nightly backup timer removed (local = false and no bucket)");
     }
 
     // Stalwart's unit; the hostname comes from posthold.toml.
@@ -580,15 +588,33 @@ pub fn check(cfg: &Config) -> Result<()> {
     report(hosts_file(&hosts, &cfg.hostname) == hosts, format!("system: /etc/hosts names {} at 127.0.1.1", cfg.hostname));
 
     // Backups: a snapshot from the last night, here and in the bucket.
+    if cfg.backup.is_off() {
+        println!("warn backup: off; set `local = true` under [backup] or run `posthold backup setup`");
+    } else {
+        check_backups(cfg, &mut report);
+    }
+
+    // Firewall loaded.
+    report(system::run("nft", &["list", "table", "inet", "posthold"]).is_ok(), "firewall: posthold ruleset loaded".into());
+
+    if fails == 0 { Ok(()) } else { Err(format!("{fails} check(s) failed")) }
+}
+
+/// Both copies: a snapshot from the last night, and the bucket's lock.
+fn check_backups(cfg: &Config, report: &mut impl FnMut(bool, String)) {
     report(system::run("systemctl", &["is-enabled", "--quiet", "posthold-backup.timer"]).is_ok(), "backup: nightly timer enabled".into());
     let fresh = |store: backup::Store, what: &str| match backup::newest_age_hours(&store) {
         Ok(Some(h)) => (h < backup::MAX_AGE_HOURS, format!("backup: {what}: newest snapshot is {h} h old (limit {} h)", backup::MAX_AGE_HOURS)),
         Ok(None) => (false, format!("backup: {what}: no snapshot yet")),
         Err(e) => (false, format!("backup: {what}: {e}")),
     };
-    let (ok, line) = fresh(backup::Store::Local(paths::LOCAL_REPO), "local");
-    report(ok, line);
-    match &cfg.backup {
+    if cfg.backup.local {
+        let (ok, line) = fresh(backup::Store::Local(paths::LOCAL_REPO), "local");
+        report(ok, line);
+    } else {
+        println!("info backup: no copy on this server (local = false)");
+    }
+    match &cfg.backup.s3 {
         None => println!("warn backup: no off-site copy; run `posthold backup setup`"),
         Some(target) => {
             let (ok, line) = fresh(backup::Store::S3(target), "S3");
@@ -608,11 +634,6 @@ pub fn check(cfg: &Config) -> Result<()> {
             }
         }
     }
-
-    // Firewall loaded.
-    report(system::run("nft", &["list", "table", "inet", "posthold"]).is_ok(), "firewall: posthold ruleset loaded".into());
-
-    if fails == 0 { Ok(()) } else { Err(format!("{fails} check(s) failed")) }
 }
 
 /// For each hosted domain: the RRsets Stalwart publishes that Knot does not serve, and the total.

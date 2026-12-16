@@ -1,6 +1,7 @@
 //! `posthold backup` and `posthold restore`: one encrypted snapshot a night,
-//! in the restic repository format, kept on this server and, once
-//! `posthold backup setup` has run, in one S3 bucket.
+//! in the restic repository format, kept on this server (unless
+//! `local = false` under [backup]) and, once `posthold backup setup` has
+//! run, in one S3 bucket.
 //!
 //! Each program writes its own part to a local staging directory, then the
 //! directory goes into each repository as one snapshot:
@@ -20,7 +21,7 @@
 
 use crate::{
     apply::{self, Result},
-    config::{BackupTarget, Bucket, Config, PublicIpv4, S3Endpoint},
+    config::{Backup, BackupTarget, Bucket, Config, PublicIpv4, S3Endpoint},
     install,
     knot::{self, Knot, KnotConf, TsigKey},
     paths,
@@ -192,13 +193,14 @@ fn open_or_init(store: &Store, secrets: &BackupSecrets) -> Result<Repository<Ope
 /// already there) and takes a backup.
 pub fn setup(cfg: &Config) -> Result<()> {
     println!("Off-site backups go to an S3-compatible bucket with object lock, encrypted, once a night.\n");
-    let endpoint: S3Endpoint = install::ask_typed("S3 endpoint, e.g. https://fsn1.your-objectstorage.com", cfg.backup.as_ref().map(|t| t.endpoint.to_string()).as_deref())?;
-    let (target, (access, secret)) = ask_target(endpoint, cfg.backup.as_ref())?;
+    let old = cfg.backup.s3.as_ref();
+    let endpoint: S3Endpoint = install::ask_typed("S3 endpoint, e.g. https://fsn1.your-objectstorage.com", old.map(|t| t.endpoint.to_string()).as_deref())?;
+    let (target, (access, secret)) = ask_target(endpoint, old)?;
     let secrets = BackupSecrets { access_key_id: Some(access), secret_access_key: Some(secret), ..BackupSecrets::load()? };
     lock_bucket(&target, &secrets)?;
     open_or_init(&Store::S3(&target), &secrets)?;
     secrets.save()?;
-    let cfg = Config { backup: Some(target), ..cfg.clone() };
+    let cfg = Config { backup: Backup { s3: Some(target), ..cfg.backup.clone() }, ..cfg.clone() };
     cfg.save()?;
     apply::system_files(&cfg)?;
     println!("\nKeep the bucket's keys with the repository password, outside this server: a restore needs both.\n");
@@ -249,12 +251,16 @@ fn ask_target(endpoint: S3Endpoint, old: Option<&BackupTarget>) -> Result<(Backu
 /// `posthold backup`: one snapshot now, into the local repository and the
 /// bucket, then the retention policy. The nightly timer runs this.
 pub fn run(cfg: &Config) -> Result<()> {
+    if cfg.backup.is_off() {
+        println!("backup: off (local = false under [backup], and no bucket)");
+        return Ok(());
+    }
     ensure_secrets()?;
     let secrets = BackupSecrets::load()?;
     let result = stage(cfg).and_then(|()| {
         // Both copies are attempted; either failing fails the run.
-        let local = upload(cfg, &Store::Local(paths::LOCAL_REPO), &secrets);
-        let remote = match &cfg.backup {
+        let local = if cfg.backup.local { upload(cfg, &Store::Local(paths::LOCAL_REPO), &secrets) } else { Ok(()) };
+        let remote = match &cfg.backup.s3 {
             Some(target) => upload(cfg, &Store::S3(target), &secrets).and_then(|()| extend_locks(target, &secrets)),
             None => Ok(()),
         };
@@ -531,7 +537,7 @@ pub fn restore() -> Result<()> {
     let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("posthold.toml in the backup: {e}"))?;
     // From a directory, the bucket's keys are unknown: off-site backups stay
     // off until `posthold backup setup`.
-    cfg.backup = target.clone();
+    cfg.backup.s3 = target.clone();
     let old_ip = cfg.ipv4;
     let detected = install::detect_ipv4().and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok());
     cfg.ipv4 = install::ask_typed("This server's public IPv4 address", Some(&detected.unwrap_or(old_ip).to_string()))?;
@@ -583,7 +589,7 @@ pub fn restore() -> Result<()> {
         install::print_delegation(&cfg);
         println!("The DS record stays as it is: the DNSSEC keys came back with the backup.\n");
     }
-    if cfg.backup.is_none() {
+    if cfg.backup.s3.is_none() {
         println!("Off-site backups are off: run `posthold backup setup` to choose the bucket.\n");
     }
     println!("First backup of this server:");

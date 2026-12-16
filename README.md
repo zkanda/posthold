@@ -71,8 +71,8 @@ Every step is idempotent: a failed install can be run again.
 ## Backups
 
 Every night, one encrypted [restic](https://restic.net) snapshot, written by
-rustic's library, into two repositories: one on this server, and one in an
-S3 bucket once `posthold backup setup` has run. A snapshot holds mail,
+rustic's library, into two repositories: one on this server (on by default),
+and one in an S3 bucket once `posthold backup setup` has run. A snapshot holds mail,
 calendars, contacts, accounts and settings (Stalwart's own backup), the
 signed zones and DNSSEC keys (Knot's zone backup), and `/etc/posthold`.
 
@@ -92,7 +92,22 @@ backup. **Store the password outside this server**: without it the backups
 cannot be read. It stays in `/etc/posthold/backup.toml` (root only).
 
 The local copy is on the same disk as the mail: it helps when data is lost or
-damaged, not when the server is. Off-site:
+damaged, not when the server is. It costs about one more copy of the mail in
+disk space; to stop it, set `local = false` under `[backup]` in
+`posthold.toml` and run `apply`. The copy already made stays until you delete
+it. With neither copy, backups are off and `check` warns.
+
+```
+[backup]
+local = true          # the default
+
+[backup.s3]           # written by `posthold backup setup`
+endpoint = "https://fsn1.your-objectstorage.com"
+region = "fsn1"
+bucket = "example-posthold-backups"
+```
+
+Off-site:
 
 `posthold backup setup` asks for the endpoint, region, bucket and access key.
 The bucket must have **object lock**, which most providers only offer when
