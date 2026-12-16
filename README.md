@@ -12,6 +12,7 @@ posthold install              set up this server; asks four questions
 posthold apply                make the system match /etc/posthold/posthold.toml
 posthold check                report drift, DNS and firewall status
 posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
+posthold --version            print the version and the pinned Stalwart version
 ```
 
 ## Download
