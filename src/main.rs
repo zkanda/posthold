@@ -5,6 +5,7 @@
 //!   posthold apply                make the system match /etc/posthold/posthold.toml
 //!   posthold check                report drift, DNS and firewall status
 //!   posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
+//!   posthold --version            print Posthold's version and the Stalwart it pins
 
 mod apply;
 mod config;
@@ -22,7 +23,7 @@ use config::Config;
 use stalwart::Stalwart;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: posthold install | apply | check | migrate <mail-in-a-box user-data dir>";
+const USAGE: &str = "usage: posthold install | apply | check | migrate <mail-in-a-box user-data dir> | --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,6 +32,10 @@ fn main() -> ExitCode {
         ["install"] => install::install(),
         ["apply"] => Config::load().and_then(|c| apply::apply(&c)),
         ["check"] => Config::load().and_then(|c| apply::check(&c)),
+        ["--version"] => {
+            println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
+            Ok(())
+        }
         ["migrate", dir] => Config::load().and_then(|c| miab::migrate(&c, &Stalwart::local()?, dir)),
         _ => Err(USAGE.into()),
     };
