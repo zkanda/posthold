@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.13] - 2026-12-17
+
 ### Added
 - `posthold upgrade`: backs up, installs the newest release and runs `apply`.
 - A home page for posthold.org.
@@ -116,7 +118,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.12...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.13...HEAD
+[0.0.13]: https://github.com/zkanda/posthold/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/zkanda/posthold/compare/v0.0.11...v0.0.12
 [0.0.11]: https://github.com/zkanda/posthold/compare/v0.0.10...v0.0.11
 [0.0.10]: https://github.com/zkanda/posthold/compare/v0.0.9...v0.0.10
