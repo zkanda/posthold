@@ -567,7 +567,7 @@ pub fn restore() -> Result<()> {
     secrets.save()?;
 
     install::step("Installing Stalwart");
-    install::stalwart_binary()?;
+    install::stalwart_binary_step()?;
     install::step("Firewall, security updates and services");
     apply::system_files(&cfg)?;
 

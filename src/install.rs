@@ -39,7 +39,7 @@ pub fn install() -> Result<()> {
     step("Generating secrets");
     secrets()?;
     step("Installing Stalwart");
-    stalwart_binary()?;
+    stalwart_binary_step()?;
     step("Firewall, security updates and services");
     apply::system_files(&cfg)?;
     step("Configuring Knot DNS");
@@ -249,25 +249,38 @@ pub(crate) fn install_self() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stalwart_binary() -> Result<()> {
-    let installed = system::run(paths::STALWART_BIN, &["--version"]).unwrap_or_default();
-    if installed.trim() == release::STALWART_VERSION {
-        println!("stalwart {} already installed", release::STALWART_VERSION);
-        return Ok(());
-    }
-    println!("downloading {}", release::STALWART_URL);
+/// Downloads `url` whole, with timeouts.
+pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
         .build()
-        .get(release::STALWART_URL)
+        .get(url)
         .call()
         .map_err(|e| format!("download failed: {e}"))?
         .into_reader()
         .read_to_end(&mut bytes)
         .map_err(|e| format!("download failed: {e}"))?;
-    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    Ok(bytes)
+}
+
+/// Lowercase hex SHA-256.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Installs the pinned Stalwart unless it is already there; says nothing then.
+/// Returns whether it installed. A running Stalwart is restarted onto the new
+/// binary; `install` and `restore` start it themselves, later.
+pub(crate) fn stalwart_binary() -> Result<bool> {
+    let installed = system::run(paths::STALWART_BIN, &["--version"]).unwrap_or_default();
+    if installed.trim() == release::STALWART_VERSION {
+        return Ok(false);
+    }
+    println!("downloading {}", release::STALWART_URL);
+    let bytes = download(release::STALWART_URL)?;
+    let digest = sha256_hex(&bytes);
     if digest != release::STALWART_SHA256 {
         return Err(format!("stalwart archive checksum mismatch: got {digest}, pinned {}", release::STALWART_SHA256));
     }
@@ -293,6 +306,18 @@ pub(crate) fn stalwart_binary() -> Result<()> {
         return Err(format!("installed stalwart reports version {:?}", version.trim()));
     }
     println!("stalwart {} installed at {} (sha256 verified)", release::STALWART_VERSION, paths::STALWART_BIN);
+    if system::run("systemctl", &["is-active", "--quiet", "stalwart"]).is_ok() {
+        system::systemctl(&["restart", "stalwart"])?;
+        println!("stalwart: restarted on {}", release::STALWART_VERSION);
+    }
+    Ok(true)
+}
+
+/// For `install` and `restore`, which announce each step.
+pub(crate) fn stalwart_binary_step() -> Result<()> {
+    if !stalwart_binary()? {
+        println!("stalwart {} already installed", release::STALWART_VERSION);
+    }
     Ok(())
 }
 

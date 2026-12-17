@@ -25,6 +25,7 @@ posthold backup               back up now (the nightly timer runs this)
 posthold restore              rebuild a fresh server from its newest backup
 posthold serve                the web server on ports 443 and 80 (run by systemd)
 posthold renew                order due certificates (the hourly timer runs this)
+posthold upgrade              back up, install the newest release, then apply
 posthold --version            print the version and the pinned Stalwart version
 ```
 

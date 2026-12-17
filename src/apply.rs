@@ -10,6 +10,7 @@ use crate::{
     dns::{self, Transport},
     findings::{Fix, Level, Report},
     firewall::Ruleset,
+    install,
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
     panel, paths, release, s3, serve,
     stalwart::{self, Stalwart},
@@ -194,6 +195,8 @@ fn stale_srv(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, String)>> {
 }
 
 pub fn apply(cfg: &Config) -> Result<()> {
+    // The Stalwart this release pins; an upgrade may bring a new one.
+    install::stalwart_binary()?;
     system_files(cfg)?;
     knot(cfg)?;
     stalwart(cfg)?;
