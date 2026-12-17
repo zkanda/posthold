@@ -56,13 +56,13 @@ async fn serve_site(State(site): State<Arc<Site>>, req: Request) -> Response {
     if hidden(req.uri().path()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let mut res = if site.dir.is_dir() {
+    let mut res = if req.uri().path() == "/" && !site.dir.join("index.html").is_file() {
+        default_page(&site.domain).into_response()
+    } else {
         match ServeDir::new(&site.dir).append_index_html_on_directories(true).oneshot(req).await {
             Ok(r) => r.map(Body::new),
             Err(never) => match never {},
         }
-    } else {
-        default_page(&site.domain).into_response()
     };
     res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
@@ -77,7 +77,7 @@ fn path_and_query(uri: &Uri) -> &str {
     uri.path_and_query().map_or("/", |p| p.as_str())
 }
 
-/// Shown until the admin uploads a site.
+/// Shown at `/` until the admin uploads an `index.html`.
 fn default_page(domain: &Fqdn) -> Html<String> {
     Html(format!(
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
@@ -129,9 +129,14 @@ mod tests {
         let post = Request::post("/").body(Body::empty()).unwrap();
         assert_eq!(app.oneshot(post).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
 
-        let none = https(&Route::Site(name("example.net")), www.to_str().unwrap());
-        let (status, _, body) = get(none, "/", "example.net").await;
-        assert!(status == StatusCode::OK && body.contains("<h1>example.net</h1>"));
+        // No directory, or one without index.html: the placeholder at /, 404 elsewhere.
+        std::fs::create_dir_all(www.join("example.com")).unwrap();
+        for domain in ["example.net", "example.com"] {
+            let none = https(&Route::Site(name(domain)), www.to_str().unwrap());
+            let (status, _, body) = get(none.clone(), "/", domain).await;
+            assert!(status == StatusCode::OK && body.contains(&format!("<h1>{domain}</h1>")), "{domain}");
+            assert_eq!(get(none, "/x.html", domain).await.0, StatusCode::NOT_FOUND);
+        }
         std::fs::remove_dir_all(&www).unwrap();
     }
 
