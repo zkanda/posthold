@@ -1,0 +1,123 @@
+# Changelog
+
+What changes on a server with each release, for the person running it.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Each pull request adds its lines under Unreleased; the version-bump pull
+request renames that section to the new version.
+
+## [Unreleased]
+
+### Added
+- `posthold upgrade`: backs up, installs the newest release and runs `apply`.
+- A home page for posthold.org.
+
+### Changed
+- `apply` installs the Stalwart version the release pins, and restarts Stalwart when it replaces it. Before, only `install` did.
+- A repeat `posthold migrate` skips what an earlier run imported: users, lists, and messages already in the same mailbox.
+- `migrate` leaves out Nextcloud's system address book, which held no one's contacts.
+- `backup setup` restarts `posthold serve` itself after saving `posthold.toml`.
+- The README is for newcomers; the operator's detail moved to `docs/guide.md`.
+
+## [0.0.12] - 2026-12-17
+
+### Fixed
+- `backup setup` works with Backblaze B2: the bucket's lifecycle rule no longer asks for delete-marker cleanup, which B2 refused.
+
+## [0.0.11] - 2026-12-17
+
+### Changed
+- The panel's Status page is redesigned.
+- The panel remembers Stalwart's consent and logs refused sign-ins.
+- Errors about the backup bucket are in plain words.
+
+### Fixed
+- A domain inside another listed domain (`box.example.org` next to `example.org`) is served from its parent's zone. Before, it got a zone of its own that no resolver asked.
+- `apply` restarts `posthold serve` when `serve` is reading an old `posthold.toml`, so a new domain's website answers without a manual restart. `check` reports it.
+
+### Security
+- rusqlite 0.41, for RUSTSEC-2026-0459 in the bundled SQLite that `migrate` uses.
+
+## [0.0.10] - 2026-12-17
+
+### Added
+- The panel at `admin.<primary domain>`: sign-in through Stalwart, and a status page.
+- Custom DNS records under `[[record]]` in `posthold.toml`.
+- `check` asks DNS blocklists, at their own nameservers, whether the server is listed.
+
+### Fixed
+- `apply` registers Stalwart's ACME provider when install's bootstrap could not.
+
+## [0.0.9] - 2026-12-17
+
+### Added
+- `posthold report`: mails `check`'s problems to `admin_email` each night, when they changed.
+
+## [0.0.8] - 2026-12-17
+
+### Changed
+- `check` tests Stalwart's certificate as mail clients see it.
+
+### Fixed
+- `check`'s CAA line is accurate.
+
+## [0.0.7] - 2026-12-17
+
+### Changed
+- Posthold owns the CAA record, pinning Stalwart's ACME account and its own.
+
+## [0.0.6] - 2026-12-17
+
+### Changed
+- Off-site backups use an S3 backend built into the binary.
+
+## [0.0.5] - 2026-12-17
+
+### Added
+- `posthold serve`: websites for each domain, in front of Stalwart on ports 443 and 80.
+- `posthold backup` and `posthold restore`, with a local copy by default and an optional S3 bucket with object lock.
+
+### Changed
+- `postmaster@` is forwarded to the admin; POP3 is no longer advertised.
+- `install` puts `posthold` on the PATH.
+
+## [0.0.4] - 2026-12-16
+
+### Changed
+- `install` asks for the registrar's delegation before it runs, and says when to add the DS record.
+- `check` tests every published record.
+
+### Fixed
+- The host's name is in `/etc/hosts`.
+
+## [0.0.3] - 2026-12-16
+
+### Added
+- `posthold --version`.
+
+### Fixed
+- Fixes from the mail.posthold.org field test.
+- `install` says what it waits for; HTTP calls have time limits.
+
+## [0.0.2] - 2026-12-16
+
+### Fixed
+- Fixes from the first install on a real server.
+
+## [0.0.1] - 2026-12-16
+
+### Added
+- `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
+
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.12...HEAD
+[0.0.12]: https://github.com/zkanda/posthold/compare/v0.0.11...v0.0.12
+[0.0.11]: https://github.com/zkanda/posthold/compare/v0.0.10...v0.0.11
+[0.0.10]: https://github.com/zkanda/posthold/compare/v0.0.9...v0.0.10
+[0.0.9]: https://github.com/zkanda/posthold/compare/v0.0.8...v0.0.9
+[0.0.8]: https://github.com/zkanda/posthold/compare/v0.0.7...v0.0.8
+[0.0.7]: https://github.com/zkanda/posthold/compare/v0.0.6...v0.0.7
+[0.0.6]: https://github.com/zkanda/posthold/compare/v0.0.5...v0.0.6
+[0.0.5]: https://github.com/zkanda/posthold/compare/v0.0.4...v0.0.5
+[0.0.4]: https://github.com/zkanda/posthold/compare/v0.0.3...v0.0.4
+[0.0.3]: https://github.com/zkanda/posthold/compare/v0.0.2...v0.0.3
+[0.0.2]: https://github.com/zkanda/posthold/compare/v0.0.1...v0.0.2
+[0.0.1]: https://github.com/zkanda/posthold/releases/tag/v0.0.1
