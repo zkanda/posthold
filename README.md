@@ -113,6 +113,43 @@ a site does not answer with its stored certificate.
 certificates; Stalwart's and Knot's data are hidden from it. `systemctl reload
 posthold-serve` rereads the configuration and certificates.
 
+## Custom DNS records
+
+Records of your own, such as a CNAME for a blog hosted elsewhere or a TXT
+record a service asks for to verify the domain, go in `posthold.toml` as
+`[[record]]` tables. `apply` publishes them; `check` fails while one is not
+served.
+
+```
+[[record]]
+name = "blog.example.org"
+type = "CNAME"
+value = "example.github.io"
+
+[[record]]
+name = "example.org"
+type = "TXT"
+value = "google-site-verification=..."
+
+[[record]]
+name = "_sip._tcp.example.org"
+type = "SRV"
+priority = 10
+weight = 5
+port = 5060
+value = "sip.example.org"
+ttl = 300             # seconds; 3600 when left out
+```
+
+Types: `A`, `AAAA`, `CNAME`, `TXT`, `MX` (with `priority`) and `SRV` (with
+`priority`, `weight` and `port`). The name must be inside a hosted domain.
+`apply` refuses a record that would collide with one Posthold or Stalwart
+publishes: the A records of each domain, its `www`, the hostname, `ns1` and
+`ns2`; the mail records (MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, SRV,
+autoconfig); and a CNAME beside other records. A TXT record next to
+Stalwart's SPF at a domain is fine, unless it is a second SPF record.
+Removing a table and running `apply` removes the record.
+
 ## Backups
 
 Every night, one encrypted [restic](https://restic.net) snapshot, written by

@@ -57,6 +57,9 @@ pub const REPORT_SERVICE: &str = "/etc/systemd/system/posthold-report.service";
 pub const REPORT_TIMER: &str = "/etc/systemd/system/posthold-report.timer";
 pub const REPORT_STATE: &str = "/var/lib/posthold/last-report";
 
+/// The custom record values Posthold added to Knot, to withdraw once they leave the config.
+pub const RECORDS_STATE: &str = "/var/lib/posthold/custom-records.json";
+
 /// Websites: one directory per hosted domain, uploaded over SFTP.
 pub const WWW_DIR: &str = "/var/lib/posthold/www";
 /// The websites' certificates: `<domain>.crt` (chain) and `<domain>.key`, root only.

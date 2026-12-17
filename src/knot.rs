@@ -5,7 +5,7 @@
 //! way to create a zone that has no zone file: an RFC 2136 update to a zone
 //! that does not exist yet fails with SERVFAIL.
 
-use crate::{config::Fqdn, paths, system};
+use crate::{config::{Fqdn, TxtValue}, paths, system};
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
@@ -92,11 +92,18 @@ impl KnotConf {
 
 // ---------- records ----------
 
+/// Every record type Posthold writes, its own and the `[[record]]` tables'.
+/// The one place rdata becomes `knotc` arguments and Knot's text.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rdata {
     Soa { mname: Fqdn, rname: Fqdn },
     Ns(Fqdn),
     A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    Cname(Fqdn),
+    Txt(TxtValue),
+    Mx { priority: u16, exchange: Fqdn },
+    Srv { priority: u16, weight: u16, port: u16, target: Fqdn },
     /// `0 <tag> "<value>"`. The value holds no spaces, so it passes through
     /// `knotc` as one argument and reads back as written.
     Caa { tag: &'static str, value: String },
@@ -108,17 +115,37 @@ impl Rdata {
             Rdata::Soa { .. } => "SOA",
             Rdata::Ns(_) => "NS",
             Rdata::A(_) => "A",
+            Rdata::Aaaa(_) => "AAAA",
+            Rdata::Cname(_) => "CNAME",
+            Rdata::Txt(_) => "TXT",
+            Rdata::Mx { .. } => "MX",
+            Rdata::Srv { .. } => "SRV",
             Rdata::Caa { .. } => "CAA",
         }
     }
-    pub fn text(&self) -> String {
+
+    /// The rdata as `knotc` takes it, one argument per field.
+    fn args(&self) -> Vec<String> {
         match self {
             // Serial 1 on creation only; Knot increments it from then on.
-            Rdata::Soa { mname, rname } => format!("{mname}. {rname}. 1 14400 3600 1209600 300"),
-            Rdata::Ns(n) => format!("{n}."),
-            Rdata::A(ip) => ip.to_string(),
-            Rdata::Caa { tag, value } => format!("0 {tag} \"{value}\""),
+            Rdata::Soa { mname, rname } => {
+                [format!("{mname}."), format!("{rname}."), "1".into(), "14400".into(), "3600".into(), "1209600".into(), "300".into()].into()
+            }
+            Rdata::Ns(n) | Rdata::Cname(n) => vec![format!("{n}.")],
+            Rdata::A(ip) => vec![ip.to_string()],
+            Rdata::Aaaa(ip) => vec![ip.to_string()],
+            Rdata::Txt(t) => t.quoted(),
+            Rdata::Mx { priority, exchange } => vec![priority.to_string(), format!("{exchange}.")],
+            Rdata::Srv { priority, weight, port, target } => {
+                vec![priority.to_string(), weight.to_string(), port.to_string(), format!("{target}.")]
+            }
+            Rdata::Caa { tag, value } => vec!["0".into(), tag.to_string(), format!("\"{value}\"")],
         }
+    }
+
+    /// The rdata as Knot prints it, to compare with what it serves.
+    pub fn text(&self) -> String {
+        self.args().join(" ")
     }
 }
 
@@ -130,6 +157,37 @@ pub struct Record {
 }
 
 // ---------- control socket ----------
+
+/// An open zone transaction; see `Knot::edit`. Owners are names without the
+/// trailing dot, and may have `_` labels.
+pub struct Txn<'a> {
+    zone: &'a Fqdn,
+}
+
+impl Txn<'_> {
+    /// Adds one value to the RRset at `owner`.
+    pub fn set(&self, owner: &str, ttl: u32, rdata: &Rdata) -> Result<()> {
+        let (o, ttl) = (format!("{owner}."), ttl.to_string());
+        let mut args = vec!["zone-set", self.zone.as_str(), &o, &ttl, rdata.rtype()];
+        let values = rdata.args();
+        args.extend(values.iter().map(String::as_str));
+        Knot.knotc(&args).map(|_| ())
+    }
+
+    /// Removes one value from the RRset at `owner`.
+    pub fn unset_value(&self, owner: &str, rdata: &Rdata) -> Result<()> {
+        let o = format!("{owner}.");
+        let mut args = vec!["zone-unset", self.zone.as_str(), &o, rdata.rtype()];
+        let values = rdata.args();
+        args.extend(values.iter().map(String::as_str));
+        Knot.knotc(&args).map(|_| ())
+    }
+
+    /// Removes the whole `rtype` RRset at `owner`.
+    pub fn unset(&self, owner: &str, rtype: &str) -> Result<()> {
+        Knot.knotc(&["zone-unset", self.zone.as_str(), &format!("{owner}."), rtype]).map(|_| ())
+    }
+}
 
 pub struct Knot;
 
@@ -223,27 +281,17 @@ impl Knot {
         if plan.is_empty() {
             return Ok(changes);
         }
-        self.knotc(&["zone-begin", zone.as_str()])?;
-        let result = (|| {
+        self.edit(zone, |t| {
             for (owner, rtype, want) in &plan {
-                let o = format!("{owner}.");
                 if !fresh {
-                    let _ = self.knotc(&["zone-unset", zone.as_str(), &o, rtype]);
+                    let _ = t.unset(owner.as_str(), rtype);
                 }
                 for r in want {
-                    let ttl = r.ttl.to_string();
-                    let mut args = vec!["zone-set", zone.as_str(), &o, &ttl, rtype];
-                    let text = r.rdata.text();
-                    args.extend(text.split(' '));
-                    self.knotc(&args)?;
+                    t.set(owner.as_str(), r.ttl, &r.rdata)?;
                 }
             }
-            self.knotc(&["zone-commit", zone.as_str()]).map(|_| ())
-        })();
-        if let Err(e) = result {
-            let _ = self.knotc(&["zone-abort", zone.as_str()]);
-            return Err(e);
-        }
+            Ok(())
+        })?;
         Ok(changes)
     }
 
@@ -263,30 +311,27 @@ impl Knot {
     /// Sets one TXT RRset to `value`, replacing it, in its own transaction.
     /// Takes owners `Fqdn` rejects, such as `_acme-challenge.` names.
     pub fn set_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
-        let (o, ttl, quoted) = (format!("{owner}."), ttl.to_string(), format!("\"{value}\""));
-        self.knotc(&["zone-begin", zone.as_str()])?;
-        let _ = self.knotc(&["zone-unset", zone.as_str(), &o, "TXT"]);
-        let result = self
-            .knotc(&["zone-set", zone.as_str(), &o, &ttl, "TXT", &quoted])
-            .and_then(|_| self.knotc(&["zone-commit", zone.as_str()]));
-        if let Err(e) = result {
-            let _ = self.knotc(&["zone-abort", zone.as_str()]);
-            return Err(e);
-        }
-        Ok(())
+        let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
+        self.edit(zone, |t| {
+            let _ = t.unset(owner, "TXT");
+            t.set(owner, ttl, &rdata)
+        })
     }
 
     /// Deletes one RRset, in its own transaction.
     pub fn remove(&self, zone: &Fqdn, owner: &str, rtype: &str) -> Result<()> {
+        self.edit(zone, |t| t.unset(owner, rtype))
+    }
+
+    /// One transaction on `zone`: committed when `f` succeeds, aborted when it
+    /// fails. Every change Posthold makes to a zone goes through here.
+    pub fn edit(&self, zone: &Fqdn, f: impl FnOnce(&Txn) -> Result<()>) -> Result<()> {
         self.knotc(&["zone-begin", zone.as_str()])?;
-        let result = self
-            .knotc(&["zone-unset", zone.as_str(), &format!("{owner}."), rtype])
-            .and_then(|_| self.knotc(&["zone-commit", zone.as_str()]));
-        if let Err(e) = result {
+        let result = f(&Txn { zone }).and_then(|_| self.knotc(&["zone-commit", zone.as_str()]).map(|_| ()));
+        if result.is_err() {
             let _ = self.knotc(&["zone-abort", zone.as_str()]);
-            return Err(e);
         }
-        Ok(())
+        result
     }
 
     /// The DS record the registrar needs, derived from Knot's CDS record.

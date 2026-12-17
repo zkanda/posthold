@@ -110,23 +110,54 @@ fn unserved_services(s: &Stalwart) -> Result<Vec<String>> {
     Ok(UNSERVED.iter().map(|p| service_name(*p)).filter(|n| settings["services"].get(n).is_some()).collect())
 }
 
-/// SRV records in Knot that Stalwart no longer intends. Stalwart rewrites the
-/// RRsets it generates but never deletes one it stopped generating.
-fn stale_srv(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, String)>> {
+/// The (owner, type) pairs Stalwart publishes in each hosted domain: its
+/// computed zone file, which lists every type, narrowed to the domain's
+/// `publishRecords` and to names inside the zone. The one place that reads it.
+pub fn stalwart_intended(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<(String, String)>)>> {
     let wire = s.call(json!([["x:Domain/get", {"properties": ["name", "dnsZoneFile"]}, "0"]]))?;
+    let domains = s.get::<Domain>("Domain")?;
     let mut out = Vec::new();
     for d in wire[0]["list"].as_array().into_iter().flatten() {
         let name: Fqdn = d["name"].as_str().unwrap_or_default().to_string().try_into()?;
         if !cfg.domains.contains(&name) {
             continue;
         }
-        let intended: Vec<String> = intended_rrsets(d["dnsZoneFile"].as_str().unwrap_or_default())
+        let published = domains.iter().find(|o| o.value.name == name.as_str()).and_then(|o| match &o.value.dns_management {
+            DnsManagement::Automatic(p) => Some(p.publish_records.clone()),
+            _ => None,
+        });
+        let intended = intended_rrsets(d["dnsZoneFile"].as_str().unwrap_or_default())
+            .into_iter()
+            .filter(|(owner, rtype)| {
+                in_zone(owner, name.as_str())
+                    && match (&published, record_type(name.as_str(), owner, rtype)) {
+                        (Some(p), Some(t)) => p.contains(&t),
+                        _ => true,
+                    }
+            })
+            .collect();
+        out.push((name, intended));
+    }
+    Ok(out)
+}
+
+/// SRV records in Knot that Stalwart no longer intends and no `[[record]]`
+/// table holds. Stalwart rewrites the RRsets it generates but never deletes
+/// one it stopped generating.
+fn stale_srv(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, String)>> {
+    let mut out = Vec::new();
+    for (name, intended) in stalwart_intended(cfg, s)? {
+        let intended: Vec<String> = intended
             .into_iter()
             .filter(|(_, t)| t == "SRV")
             .map(|(o, _)| o)
             .collect();
+        // SRV records from `[[record]]` tables are the operator's, not stale.
+        let mut custom: std::collections::BTreeSet<String> =
+            cfg.records.iter().filter(|r| r.data.rtype() == "SRV").map(|r| r.name.to_string()).collect();
+        custom.extend(crate::records::added_owners("SRV"));
         for owner in Knot.owners(&name, "SRV") {
-            if !intended.contains(&owner) {
+            if !intended.contains(&owner) && !custom.contains(&owner) {
                 out.push((name.clone(), owner));
             }
         }
@@ -138,6 +169,7 @@ pub fn apply(cfg: &Config) -> Result<()> {
     system_files(cfg)?;
     knot(cfg)?;
     stalwart(cfg)?;
+    custom_records(cfg)?;
     web(cfg)?;
     println!("apply: done");
     Ok(())
@@ -959,6 +991,13 @@ pub fn check(cfg: &Config) -> Result<()> {
     }
 
     // DNS: every record Stalwart intends is served by Knot, plus Posthold's own.
+    for conflict in record_conflicts(cfg, &s)? {
+        report(false, format!("dns: {conflict}"));
+    }
+    for (zone, total, missing) in crate::records::status(cfg) {
+        let note = if missing.is_empty() { String::new() } else { format!(" (missing: {}); run `posthold apply`", missing.join(", ")) };
+        report(missing.is_empty(), format!("dns: {zone}: {} of {total} custom records served{note}", total - missing.len()));
+    }
     for (name, missing, total) in dns_status(cfg, &s)? {
         report(missing.is_empty(), format!("dns: {name}: {} of {total} RRsets Stalwart intends are served{}", total - missing.len(), if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) }));
         let mut seen = Vec::new();
@@ -1127,37 +1166,43 @@ fn check_backups(cfg: &Config, report: &mut impl FnMut(bool, String)) {
     }
 }
 
+/// The `[[record]]` tables that collide with an RRset Stalwart publishes, with why.
+fn record_conflicts(cfg: &Config, s: &Stalwart) -> Result<Vec<String>> {
+    if cfg.records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (zone, intended) in stalwart_intended(cfg, s)? {
+        let owns_txt = |owner: &str| record_type(zone.as_str(), owner, "TXT") != Some(DnsRecordType::Spf);
+        for r in cfg.records.iter().filter(|r| crate::records::zone_of(cfg, &r.name) == Some(&zone)) {
+            if let Some(why) = crate::records::stalwart_conflict(r, &intended, owns_txt) {
+                out.push(format!("record {r}: {why}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The `[[record]]` tables, once none collides with Stalwart's records.
+fn custom_records(cfg: &Config) -> Result<()> {
+    let conflicts = record_conflicts(cfg, &Stalwart::local()?)?;
+    if !conflicts.is_empty() {
+        return Err(format!("custom DNS records not published:\n  {}", conflicts.join("\n  ")));
+    }
+    crate::records::apply(cfg)
+}
+
 /// For each hosted domain: the RRsets Stalwart publishes that Knot does not serve, and the total.
 /// Stalwart's zone file lists every record type; only those in `publishRecords` count.
 pub fn dns_status(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<String>, usize)>> {
-    let wire = s.call(json!([["x:Domain/get", {"properties": ["name", "dnsZoneFile"]}, "0"]]))?;
-    let domains = s.get::<Domain>("Domain")?;
     let mut out = Vec::new();
-    for d in wire[0]["list"].as_array().into_iter().flatten() {
-        let name: Fqdn = d["name"].as_str().unwrap_or_default().to_string().try_into()?;
-        if !cfg.domains.contains(&name) {
-            continue;
-        }
-        let published = domains.iter().find(|o| o.value.name == name.as_str()).and_then(|o| match &o.value.dns_management {
-            DnsManagement::Automatic(p) => Some(p.publish_records.clone()),
-            _ => None,
-        });
-        let mut missing = Vec::new();
-        let mut total = 0;
-        for (owner, rtype) in intended_rrsets(d["dnsZoneFile"].as_str().unwrap_or_default()) {
-            if !in_zone(&owner, name.as_str()) {
-                continue;
-            }
-            if let (Some(p), Some(t)) = (&published, record_type(name.as_str(), &owner, &rtype)) {
-                if !p.contains(&t) {
-                    continue;
-                }
-            }
-            total += 1;
-            if Knot.rrset(&name, &owner, &rtype).is_empty() {
-                missing.push(format!("{owner} {rtype}"));
-            }
-        }
+    for (name, intended) in stalwart_intended(cfg, s)? {
+        let total = intended.len();
+        let missing = intended
+            .into_iter()
+            .filter(|(owner, rtype)| Knot.rrset(&name, owner, rtype).is_empty())
+            .map(|(owner, rtype)| format!("{owner} {rtype}"))
+            .collect();
         out.push((name, missing, total));
     }
     Ok(out)

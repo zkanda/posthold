@@ -157,6 +157,7 @@ Knot is authoritative for every hosted domain, and no one edits zone files. Post
 | Writer | Channel | Record types | Records |
 | --- | --- | --- | --- |
 | Posthold | Control socket | SOA, NS, A, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname; CAA; `_acme-challenge` TXT while a website certificate is ordered |
+| Posthold, from `[[record]]` | Control socket, one value at a time | A, AAAA, CNAME, TXT, MX, SRV | The operator's custom records; see below |
 | Stalwart | RFC 2136, TSIG key `stalwart` | MX, TXT, CNAME, SRV, TLSA | MX, SPF, DKIM (RSA and Ed25519), DMARC, TLS-RPT, MTA-STS, `autoconfig`, `autodiscover`, client-setup TXT, SRV, TLSA |
 | Knot | Itself | DNSKEY, RRSIG, NSEC3, CDS, CDNSKEY | DNSSEC |
 
@@ -198,6 +199,8 @@ DNSSEC decisions:
 - **No scheduled key rollover** (`ksk-lifetime: 0`). Rolling a key means changing the DS record at the registrar. With no rollover, that happens once, at install.
 - **CDS and CDNSKEY always published**, so registries that read them can pick up the DS record without the admin.
 - **The zone lives in Knot's journal** (`journal-content: all`, `zonefile-sync: -1`). Every change arrives as an update, so a zone file would be a second copy that can drift.
+
+**Custom records.** Mail-in-a-Box's `custom.yaml` becomes `[[record]]` tables in `posthold.toml`: a typed name (labels may start with `_`, the first may be `*`), a TTL, and per-type data (`A`, `AAAA`, `CNAME`, `TXT`, `MX`, `SRV`). Config validation refuses names outside the hosted domains and the A records Posthold publishes; `apply` refuses, from Stalwart's computed zone, any (owner, type) Stalwart owns, except TXT at a name it does not own, where Stalwart keeps other values beside its SPF (`crates/services/src/task_manager/tasks/dns.rs`). Because of that, Posthold never replaces an RRset for a custom record: it adds and removes single values with `zone-set` and `zone-unset`, and keeps the values it added in `/var/lib/posthold/custom-records.json`, so it removes only those once they leave the config.
 
 Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. Both names are one machine, so when it is down every hosted domain stops resolving, and senders eventually bounce mail instead of queueing it. An external secondary is planned; see the next section.
 
@@ -408,7 +411,6 @@ A prototype answered all six open questions on 2026-12-16. It ran Stalwart 1.3.0
 
 Still open:
 
-- [ ] How should custom DNS records (Mail-in-a-Box's `custom.yaml`) be modelled in `posthold.toml`? Posthold would write them through the control socket.
 - [ ] Can a repeat `posthold migrate` skip messages already imported, matching on Message-ID per mailbox? Today a second run imports duplicates.
 - [ ] How well does the restic format deduplicate Stalwart's nightly full backups with compression off?
 - [ ] How do RAM and disk grow with real mailbox sizes? The prototype only measured a few megabytes of mail.
