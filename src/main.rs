@@ -21,6 +21,8 @@ mod rustic_s3;
 mod s3;
 mod config;
 mod dns;
+mod findings;
+mod panel;
 mod firewall;
 mod install;
 mod knot;
@@ -38,7 +40,7 @@ use config::Config;
 use stalwart::Stalwart;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | report | migrate <mail-in-a-box user-data dir> | --version";
+const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | report | queue | migrate <mail-in-a-box user-data dir> | --version";
 
 fn main() -> ExitCode {
     // Other crates also compile in ring; every TLS client and server here uses aws-lc-rs.
@@ -55,6 +57,8 @@ fn main() -> ExitCode {
         ["serve"] => serve::run(),
         ["renew"] => Config::load().and_then(|c| apply::renew(&c)),
         ["report"] => Config::load().and_then(|c| report::run(&c)),
+        // Loads posthold.toml itself, after taking the requests.
+        ["queue"] => panel::run_queue(),
         ["--version"] => {
             println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
             Ok(())

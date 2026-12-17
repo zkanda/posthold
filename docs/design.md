@@ -321,7 +321,7 @@ A `posthold serve` daemon owns ports 443 and 80. It reads the hostname a client 
 ```
                       ┌─ mail hostname, autoconfig, autodiscover, ─▶ Stalwart 127.0.0.1:8443
  port 443 ──SNI──▶    │  mta-sts, no SNI                              (still encrypted, PROXY v2)
- posthold serve ──────┼─ panel.<primary domain> ─────────────────▶ Posthold panel
+ posthold serve ──────┼─ admin.<primary domain> ─────────────────▶ Posthold panel
                       └─ <domain>, www.<domain> ─────────────────▶ static site (www redirects)
  port 80 ────────────────────────────────────────────────────────▶ redirect to https
 ```
@@ -333,7 +333,7 @@ Only the daemon is new. Stalwart keeps its listeners and certificates; its https
 | The server hostname (`mail.example.org`) | Stalwart, passed through: webmail, JMAP, `/admin`, `/account` | Stalwart’s, DNS-01 through Knot |
 | Every other name Stalwart publishes (autoconfig, autodiscover, mta-sts) | Stalwart, passed through | Stalwart’s |
 | No SNI | Stalwart, passed through, so mail clients behave as today | Stalwart’s |
-| `panel.<primary domain>` | The daemon: Posthold panel | The daemon’s, DNS-01 through Knot |
+| `admin.<primary domain>` | The daemon: Posthold panel, and redirects to Stalwart’s web apps | The daemon’s, DNS-01 through Knot |
 | `<domain>` and `www.<domain>` for each mail domain | The daemon: static site; www redirects to the bare domain | The daemon’s: Let’s Encrypt, one per domain for it and www, DNS-01 through Knot; self-signed until issued |
 
 `apply` generates this table from `posthold.toml`. Port 80 only redirects to https; the firewall opens it.
@@ -345,7 +345,47 @@ Only the daemon is new. Stalwart keeps its listeners and certificates; its https
 - **Client IPs survive.** Stalwart’s https listener moves to `127.0.0.1:8443` and trusts PROXY protocol v2 from `127.0.0.1`. The daemon sends that header before the passed-through bytes.
 - **Our daemon, not HAProxy or nginx.** Debian 13’s HAProxy 3.0.11 and nginx 1.26.3 can route by SNI. But the panel needs a daemon anyway: one new service instead of two.
 - **Not Stalwart alone.** Stalwart serves bundled apps by a single path segment (`/admin`, `/webmail`) only. It has no per-hostname sites and no reverse proxy (`crates/common/src/manager/application.rs`).
-- **The panel gets its own hostname.** Putting it under a path on the mail hostname, as Mail-in-a-Box does with `/admin`, would mean decrypting and proxying all of Stalwart’s traffic.
+- **The panel gets its own hostname, for now.** Putting it under a path on the mail hostname, as Mail-in-a-Box does with `/admin`, means decrypting and proxying all of Stalwart’s web traffic. See "Where the panel lives" below for the options and the plan.
+
+### Where the panel lives
+
+Decided on 17 December 2026. TLS hides the path, so without decrypting, `serve` can route by hostname (SNI) only.
+
+| Option | Admin's URLs | Verdict |
+| --- | --- | --- |
+| A. Its own hostname, routed by SNI | `admin.example.org`, `mail.example.org/webmail` | Chosen first. Simple; `serve` sees no mail traffic |
+| A, plus redirects | `admin.example.org/webmail`, `/users`, `/account` redirect to Stalwart’s apps | Part of A: one name to remember, at no cost, since `serve` already decrypts the panel’s hostname. The address bar ends on `mail.example.org` |
+| B. One hostname: `serve` decrypts the mail hostname and proxies to Stalwart | `mail.example.org/posthold`, `/webmail`, `/admin`, as in Mail-in-a-Box | Planned as a separate step after the panel ships, built on a proven proxy, not on our own |
+| C. The panel as a Stalwart app, like webmail | `mail.example.org/posthold` | Not viable: Stalwart serves only static files for apps, so it needs a JavaScript build and a backend on another hostname anyway |
+| D. A path on the mail hostname without decrypting | n/a | Impossible: the path is encrypted |
+
+**Single sign-on is not available either way.** Stalwart’s HTTP code sets no cookies, so it keeps no browser session: webmail, `/admin`, `/account` and the panel each ask for the password. They share the same credentials, so a password manager fills them.
+
+**Mail-in-a-Box decrypts all of its web traffic.** nginx owns port 443 for the box’s hostname and serves `/admin` (its Python panel on localhost), `/mail` (Roundcube), `/cloud` (Nextcloud, also CalDAV and CardDAV) and ActiveSync. IMAP and SMTP never pass through nginx. Decrypting at the front proxy is the usual design, not a risk in itself. What makes B costly here:
+
+1. **Who decrypts.** B needs a full reverse proxy: HTTP/2, WebSockets, EventSource, WebDAV methods and large uploads.
+2. **Stalwart is its own HTTPS server.** B decrypts and re-encrypts on the same machine. Today’s passthrough runs Stalwart as its authors do.
+3. **Blast radius.** A proxy bug in B breaks webmail, calendar sync and JMAP clients; in A it breaks only the panel and the websites.
+
+**B, done with a proxy we reuse.** Candidates:
+
+| Proxy | Fit |
+| --- | --- |
+| hyper, already in the tree (1.13) | Best fit: the HTTP library under axum handles HTTP/2, streaming and upgrades; Posthold writes only the forwarding. No new dependency, same runtime as `serve` |
+| Pingora (Cloudflare) | Built for this and proven at scale, but it brings its own server model beside axum and is heavy; its rustls support is newer than its OpenSSL backend |
+| nginx or Caddy as a second service | Mail-in-a-Box’s approach and robust, but a second daemon whose configuration Posthold generates |
+
+With hyper: `serve` decrypts only the mail hostname on 443, with its own Let’s Encrypt certificate by DNS-01 (Stalwart keeps its own for IMAP and SMTP); it forwards to Stalwart’s loopback listener with the PROXY header, so Stalwart still logs real client addresses without `X-Forwarded-For`; `/posthold` is the panel. The bed tests webmail, JMAP push, CalDAV and uploads through it before it ships.
+
+**Stalwart as a library, in one binary: not now.** It is within reach: Stalwart’s `main.rs` is 175 lines, Posthold already pins its crates, and Posthold’s AGPL-3.0-only license allows linking, built without Stalwart’s `enterprise` feature (licensed differently). The costs:
+
+- The binary grows from 26 MB to about 170 MB (Stalwart’s own size), and release builds include RocksDB’s C++ build.
+- Posthold would depend on Stalwart’s internal crate APIs, which change between releases; the JMAP registry is meant for outside clients.
+- One process: a panel bug can stop mail, and `serve`’s sandbox goes away.
+- Every Stalwart security fix needs a Posthold release, and operators cannot follow Stalwart’s upgrade notes.
+- It does not solve routing: Stalwart’s HTTP server has no hook for outside routes, so serving the panel inside it means maintaining a fork.
+
+**Plan.** 1. The panel, at `admin.<primary domain>` with the redirects; its code does not depend on where it is served. 2. B with hyper, as its own change, tested in the bed and dropped if it proves fragile.
 
 ### Panel
 
@@ -354,6 +394,16 @@ The panel covers only what Stalwart’s WebUI lacks: status checks, custom DNS r
 Admins sign in through Stalwart, which is an OAuth/OpenID Connect provider; the panel is its OAuth client. Posthold stores no passwords, and Stalwart’s two-factor sign-in covers the panel.
 
 The panel edits `posthold.toml` and runs `apply`, with the same parsing and checks as the CLI. Editing by hand and editing in the panel change the same file. The binary renders the pages as HTML, so a release stays one static file with no Node or Python build.
+
+**Built so far: sign-in and the status page.** Custom DNS records come next, then websites and backups.
+
+- **Sign-in.** `apply` registers the panel in Stalwart's registry as OAuth client `posthold-panel`: a public client (PKCE, no secret), redirect `https://admin.<primary domain>/signin/done`, scopes `full`, grant type authorization code. Stalwart's own login page asks for the password, the second factor and, the first time, consent. The panel redeems the code at Stalwart's loopback listener, then asks for `x:SystemSettings/get` with the user's token. Only administrators may read it, and only with the `full` scope, which Stalwart grants only to registered clients. Then the panel revokes the token. Stalwart's userinfo carries no role, so this call is the admin check.
+- **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
+- **Sessions.** A cookie signed with HMAC-SHA256, holding the username and an expiry 12 hours on: `HttpOnly`, `Secure`, `SameSite=Lax` (Lax, so it survives the return from Stalwart when the mail hostname is on another site). The key is `/var/lib/posthold/panel/session.key`, made by `apply`, not backed up; a new key signs everyone out. Form posts carry a CSRF token (an HMAC of the session cookie), and a browser `Origin` must be the panel's or `null`. Pages forbid framing, caching and any outside resource. The referrer policy is `same-origin`: with `no-referrer`, browsers send `Origin: null` on every form post. Sign-out ends the cookie in that browser only; a copied cookie stays valid until it expires (server-side sessions are a later step).
+- **Queue.** `serve` has no privileges, so it writes requests (`{"action":"check"}`) into `/var/lib/posthold/panel/queue`, its only writable path. `posthold-queue.path` starts `posthold queue` as root whenever a request waits. It first takes every request (renamed `.taken`, which the path unit ignores), then loads `posthold.toml`, runs them, saves the result and removes them. Nothing that can fail comes before the taking, so a broken `posthold.toml` shows as the check's error on the status page instead of a request that restarts the service until systemd stops it. Several clicks are one check. `check` fails when the path unit is not active, and `apply` resets and starts it.
+- **Status.** `check` builds a typed `findings::Report`. The CLI prints it, the nightly report mails its problems, and both the nightly report and the queue save it to `/var/lib/posthold/panel/check.json`. The status page shows problems first, then waiting items, then every check, with "Run check now".
+- **Redirects.** `/webmail`, `/users` and `/account` go to Stalwart's webmail, `/admin` and `/account` on the mail hostname.
+- **Checks.** `check` reports the client registration, the cookie key, the queue's path unit, and that `https://admin.<primary domain>/` answers 303 (to the sign-in).
 
 ### Websites
 

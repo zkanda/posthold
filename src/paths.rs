@@ -72,3 +72,15 @@ pub const SERVE_UNIT: &str = "/etc/systemd/system/posthold-serve.service";
 pub const RENEW_SERVICE: &str = "/etc/systemd/system/posthold-renew.service";
 pub const RENEW_TIMER: &str = "/etc/systemd/system/posthold-renew.timer";
 pub const STAGED_WWW: &str = "/var/lib/posthold/staging/posthold/www";
+
+/// The panel: what `posthold serve` reads (the session key, the latest check)
+/// and the one directory it writes, the queue of requests for root.
+pub const PANEL_DIR: &str = "/var/lib/posthold/panel";
+/// The key the panel signs its cookies with.
+pub const PANEL_KEY: &str = "/var/lib/posthold/panel/session.key";
+/// The latest check, from the nightly report or the panel's "Run check now".
+pub const PANEL_STATUS: &str = "/var/lib/posthold/panel/check.json";
+/// Requests from the panel, one JSON file each; `posthold queue` runs them as root.
+pub const PANEL_QUEUE: &str = "/var/lib/posthold/panel/queue";
+pub const QUEUE_PATH: &str = "/etc/systemd/system/posthold-queue.path";
+pub const QUEUE_SERVICE: &str = "/etc/systemd/system/posthold-queue.service";

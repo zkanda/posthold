@@ -33,9 +33,8 @@ Read `docs/design.md` before changing behavior. The README is for operators.
   - `apply::stalwart_intended`: the records Stalwart publishes
 - **Typed state files.** Files Posthold keeps for itself hold serde values,
   not tuples of strings.
-- **Known gap:**
-  - `report.rs` re-parses the lines `check` prints. `check` should return
-    typed results, which the panel's status page needs too.
+- **Typed results.** `check` builds a `findings::Report`. The CLI prints it,
+  the nightly mail and the panel read it; nothing parses printed lines.
 
 ### One way of doing things
 
@@ -43,6 +42,8 @@ Read `docs/design.md` before changing behavior. The README is for operators.
   - Every zone change goes through one `Knot::edit` transaction.
   - Every Stalwart call goes through `stalwart.rs`.
   - Every certificate order goes through `acme.rs`.
+  - Everything the panel changes goes through the queue (`panel.rs`), which
+    root runs; `posthold serve` itself holds no privileges.
 - **One writer per DNS record.** The table in `docs/design.md` says who owns
   which records. Posthold never replaces an RRset that another writer shares:
   custom records are added and removed one value at a time.

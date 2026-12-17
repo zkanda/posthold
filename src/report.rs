@@ -1,22 +1,31 @@
-//! `posthold report`, nightly: runs `posthold check` and mails `admin_email`
-//! when its problems (`FAIL`, `warn` and `error:` lines) differ from the last
+//! `posthold report`, nightly: runs the checks and mails `admin_email`
+//! when their problems (`FAIL` and `warn` findings, or why `check` stopped) differ from the last
 //! report mailed, including an all-clear once they are gone. Unchanged days
 //! send nothing, as with Mail-in-a-Box's status mail.
 //!
 //! The mail goes through Stalwart as Posthold's administrator, over JMAP, so
 //! it is DKIM-signed like any other mail from this server.
 
-use crate::{config::Config, paths, stalwart::Stalwart, system};
+use crate::{
+    apply,
+    config::Config,
+    findings::Report,
+    panel,
+    paths,
+    stalwart::Stalwart,
+    system,
+};
 use serde_json::{Value, json};
-use std::process::Command;
 
 pub type Result<T> = std::result::Result<T, String>;
 
 pub fn run(cfg: &Config) -> Result<()> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the running binary: {e}"))?;
-    let out = Command::new(exe).arg("check").output().map_err(|e| format!("posthold check: {e}"))?;
-    let output = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    let found = problems(&output);
+    let report = apply::check_report(cfg, Report::default());
+    let found = problems(&report);
+    // The panel's status page shows the night's check until someone runs a newer one.
+    if let Err(e) = panel::save_status(report) {
+        println!("report: status page not updated: {e}");
+    }
     let state = fingerprint(&found);
     let last = std::fs::read_to_string(paths::REPORT_STATE).unwrap_or_default();
     if state == last {
@@ -39,14 +48,10 @@ pub fn run(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// The lines that need the admin: failures, warnings and errors, but not the
-/// closing count, which only repeats them.
-fn problems(output: &str) -> Vec<String> {
-    output
-        .lines()
-        .filter(|l| l.starts_with("FAIL") || l.starts_with("warn") || (l.starts_with("error:") && !l.ends_with("check(s) failed")))
-        .map(str::to_string)
-        .collect()
+/// What needs the admin, as `check` prints it: failures and warnings, and
+/// why the checks stopped, if they did.
+fn problems(report: &Report) -> Vec<String> {
+    report.problems().map(ToString::to_string).chain(report.error.iter().map(|e| format!("error: {e}"))).collect()
 }
 
 /// The problems with every number replaced, so "30 h old" becoming "31 h old"
@@ -118,28 +123,33 @@ fn find(list: &Value, pred: impl Fn(&Value) -> bool) -> Option<&Value> {
 mod tests {
     use super::*;
 
-    const OUTPUT: &str = "ok   dns: example.org NS served\n\
-FAIL web: example.org: certificate for example.org, 3 days left; renewal is failing\n\
-wait web: other.org: the certificate waits\n\
-warn backup: no off-site copy; run `posthold backup setup`\n\
-info example.org: DS for the registrar: 1 13 2 AB\n\
-error: 1 check(s) failed\n";
+    use crate::findings::Level;
+
+    fn report(days: &str, backup: Level) -> Report {
+        let mut r = Report::default();
+        r.check(true, "dns", "example.org NS served");
+        r.check(false, "web", format!("example.org: certificate for example.org, {days} days left; renewal is failing"));
+        r.push(Level::Wait, "web", "other.org: the certificate waits");
+        r.push(backup, "backup", "no off-site copy; run `posthold backup setup`");
+        r.push(Level::Info, "example.org", "DS for the registrar: 1 13 2 AB");
+        r
+    }
 
     #[test]
-    fn problems_are_fail_warn_and_errors_but_not_the_count() {
-        let p = problems(OUTPUT);
-        assert_eq!(p.len(), 2);
-        assert!(p[0].starts_with("FAIL web") && p[1].starts_with("warn backup"));
-        assert_eq!(problems("error: JMAP request failed: connection refused\n").len(), 1);
-        assert!(problems("ok   all good\n").is_empty());
+    fn problems_are_failures_warnings_and_why_check_stopped() {
+        let p = problems(&report("3", Level::Warn));
+        assert_eq!(p, ["FAIL web: example.org: certificate for example.org, 3 days left; renewal is failing", "warn backup: no off-site copy; run `posthold backup setup`"]);
+        let mut stopped = Report::default();
+        stopped.error = Some("JMAP request failed: connection refused".into());
+        assert_eq!(problems(&stopped), ["error: JMAP request failed: connection refused"]);
+        assert!(problems(&Report::default()).is_empty());
     }
 
     #[test]
     fn numbers_do_not_count_as_a_change() {
-        let a = fingerprint(&problems(OUTPUT));
-        let b = fingerprint(&problems(&OUTPUT.replace("3 days", "2 days")));
-        assert_eq!(a, b);
-        assert_ne!(a, fingerprint(&problems(&OUTPUT.replace("warn backup", "FAIL backup"))));
+        let a = fingerprint(&problems(&report("3", Level::Warn)));
+        assert_eq!(a, fingerprint(&problems(&report("2", Level::Warn))));
+        assert_ne!(a, fingerprint(&problems(&report("3", Level::Fail))));
         assert_eq!(fingerprint(&[]), "");
     }
 }

@@ -1,0 +1,78 @@
+{% extends "panel/layout.html" %}
+{% block head %}{% if running %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block title %}Status{% endblock %}
+{% block nav %}
+<nav>
+  <a href="/webmail">Webmail</a>
+  <a href="/users">Users</a>
+  <a href="/account">Account</a>
+  <form method="post" action="/signout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Sign out {{ user }}</button></form>
+</nav>
+{% endblock %}
+{% block main %}
+<h1>Status</h1>
+<p class="muted">
+  {% match checked %}
+  {% when Some with (when) %}Checked {{ when }}.
+  {% when None %}Not checked yet.
+  {% endmatch %}
+</p>
+
+<div class="summary">
+  {% if running %}
+  <span class="pill">A check is running…</span>
+  {% else %}
+    {% if checked.is_some() %}
+      {% if problems.is_empty() && error.is_none() %}
+      <span class="pill good">All checks pass</span>
+      {% else %}
+      <span class="pill bad">{{ problems.len() }} problem{% if problems.len() != 1 %}s{% endif %}</span>
+      {% endif %}
+    {% endif %}
+  {% endif %}
+  <form method="post" action="/check">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="button"{% if running %} disabled{% endif %}>Run check now</button>
+  </form>
+</div>
+
+{% if let Some(error) = error %}
+<p class="error">The check stopped early: {{ error }}</p>
+{% endif %}
+
+{% if !problems.is_empty() %}
+<h2>Needs attention</h2>
+<ul class="findings">
+  {% for f in problems %}
+  <li class="{{ f.class }}"><span class="level">{{ f.level }}</span><span><span class="component">{{ f.component }}:</span> {{ f.message }}</span></li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{% if !waiting.is_empty() %}
+<h2>Waiting</h2>
+<ul class="findings">
+  {% for f in waiting %}
+  <li class="{{ f.class }}"><span class="level">{{ f.level }}</span><span><span class="component">{{ f.component }}:</span> {{ f.message }}</span></li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+<h2>Apps</h2>
+<div class="apps">
+  <a href="/webmail"><b>Webmail</b><span class="muted">Read and send mail</span></a>
+  <a href="/users"><b>Users and aliases</b><span class="muted">Stalwart's administration</span></a>
+  <a href="/account"><b>Your account</b><span class="muted">Password and two-factor sign-in</span></a>
+</div>
+
+{% if !all.is_empty() %}
+<details>
+  <summary>Every check ({{ all.len() }})</summary>
+  <ul class="findings">
+    {% for f in all %}
+    <li class="{{ f.class }}"><span class="level">{{ f.level }}</span><span><span class="component">{{ f.component }}:</span> {{ f.message }}</span></li>
+    {% endfor %}
+  </ul>
+</details>
+{% endif %}
+{% endblock %}

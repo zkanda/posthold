@@ -109,10 +109,15 @@ server() {
     cp /root/pebble.minica.pem /usr/local/share/ca-certificates/pebble-minica.crt &&
     curl -fsS --cacert /root/pebble.minica.pem https://pebble:15000/roots/0 > /usr/local/share/ca-certificates/pebble-root.crt &&
     update-ca-certificates >/dev/null'
-  # The hourly renewal orders from Pebble too, once install writes its unit.
-  local dropin=/etc/systemd/system/posthold-renew.service.d
-  podman exec "$name" mkdir -p $dropin
-  printf '[Service]\nEnvironment=%s %s\n' "${acme_env[@]}" | podman exec -i "$name" tee $dropin/pebble.conf >/dev/null
+  # Posthold's services use Pebble too, once install writes their units: the
+  # hourly renewal orders from it, and the checks the report and the panel's
+  # queue run expect its account in the CAA records.
+  local unit dropin
+  for unit in posthold-renew posthold-report posthold-queue; do
+    dropin=/etc/systemd/system/$unit.service.d
+    podman exec "$name" mkdir -p $dropin
+    printf '[Service]\nEnvironment=%s %s\n' "${acme_env[@]}" | podman exec -i "$name" tee $dropin/pebble.conf >/dev/null
+  done
 
   cat <<EOF
 

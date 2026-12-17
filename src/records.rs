@@ -178,26 +178,58 @@ fn served(zone: &Fqdn, name: &RecordName, data: &RecordData) -> bool {
     Knot.rrset(zone, name.as_str(), data.rtype()).contains(&data.rdata().text())
 }
 
-/// Publishes the config's records and withdraws the ones Posthold added that
-/// left it. Values already served are left alone, so a value Stalwart also
-/// publishes is never removed by mistake: only values in the state are.
+/// The values `[[record]]` asks for, each with its zone.
+fn wanted(cfg: &Config) -> Result<BTreeSet<Added>> {
+    cfg.records
+        .iter()
+        .map(|r| {
+            let zone = zone_of(cfg, &r.name).ok_or_else(|| format!("record {r}: not inside a hosted domain"))?;
+            Ok(Added { zone: zone.clone(), name: r.name.clone(), data: r.data.clone() })
+        })
+        .collect()
+}
+
+/// Removes the values Posthold added that `posthold.toml` no longer asks
+/// for. `apply` runs it before writing Posthold's own records, which may take
+/// their place: a custom CNAME leaving makes room for the panel's A record.
+pub fn withdraw(cfg: &Config) -> Result<()> {
+    let state = load_state();
+    let wanted = wanted(cfg)?;
+    let mut by_zone: BTreeMap<&Fqdn, Vec<&Added>> = BTreeMap::new();
+    for a in state.difference(&wanted) {
+        if let Some(zone) = cfg.domains.iter().find(|d| **d == a.zone) {
+            by_zone.entry(zone).or_default().push(a);
+        }
+    }
+    for (zone, remove) in by_zone {
+        let plan: Vec<&Added> = remove.into_iter().filter(|a| served(zone, &a.name, &a.data)).collect();
+        if plan.is_empty() {
+            continue;
+        }
+        Knot.edit(zone, |t| plan.iter().try_for_each(|a| t.unset_value(a.name.as_str(), &a.data.rdata())))?;
+        for a in &plan {
+            println!("knot: {zone}: custom record removed {} {} {}", a.name, a.data.rtype(), a.data.rdata().text());
+        }
+    }
+    // Withdrawn, or already gone, or in a zone no longer hosted: forgotten either way.
+    let kept: BTreeSet<Added> = state.intersection(&wanted).cloned().collect();
+    save_state(&kept)
+}
+
+/// Adds the values `[[record]]` asks for that Knot does not serve yet.
+/// Values already served are left alone, so a value Stalwart also publishes
+/// is never removed by mistake: only values in the state are. Removals
+/// happen earlier, in [`withdraw`].
 pub fn apply(cfg: &Config) -> Result<()> {
     let state = load_state();
     let mut kept = BTreeSet::new();
-    let mut by_zone: BTreeMap<&Fqdn, (Vec<&DnsRecord>, Vec<&Added>)> = BTreeMap::new();
-    let mut wanted = BTreeSet::new();
+    let mut by_zone: BTreeMap<&Fqdn, Vec<&DnsRecord>> = BTreeMap::new();
     for r in &cfg.records {
         let zone = zone_of(cfg, &r.name).ok_or_else(|| format!("record {r}: not inside a hosted domain"))?;
-        by_zone.entry(zone).or_default().0.push(r);
-        wanted.insert(Added { zone: zone.clone(), name: r.name.clone(), data: r.data.clone() });
+        by_zone.entry(zone).or_default().push(r);
     }
-    for a in state.difference(&wanted) {
-        if let Some(zone) = cfg.domains.iter().find(|d| **d == a.zone) {
-            by_zone.entry(zone).or_default().1.push(a);
-        }
-    }
-    for (zone, (add, remove)) in by_zone {
-        let mut plan_add = Vec::new();
+    for (zone, add) in by_zone {
+        let mut plan = Vec::new();
         for r in add {
             let key = Added { zone: zone.clone(), name: r.name.clone(), data: r.data.clone() };
             if served(zone, &r.name, &r.data) {
@@ -207,26 +239,14 @@ pub fn apply(cfg: &Config) -> Result<()> {
                 }
                 continue;
             }
-            plan_add.push(r);
+            plan.push(r);
             kept.insert(key);
         }
-        let plan_remove: Vec<&Added> = remove.into_iter().filter(|a| served(zone, &a.name, &a.data)).collect();
-        if plan_add.is_empty() && plan_remove.is_empty() {
+        if plan.is_empty() {
             continue;
         }
-        Knot.edit(zone, |t| {
-            for a in &plan_remove {
-                t.unset_value(a.name.as_str(), &a.data.rdata())?;
-            }
-            for r in &plan_add {
-                t.set(r.name.as_str(), r.ttl, &r.data.rdata())?;
-            }
-            Ok(())
-        })?;
-        for a in &plan_remove {
-            println!("knot: {zone}: custom record removed {} {} {}", a.name, a.data.rtype(), a.data.rdata().text());
-        }
-        for r in &plan_add {
+        Knot.edit(zone, |t| plan.iter().try_for_each(|r| t.set(r.name.as_str(), r.ttl, &r.data.rdata())))?;
+        for r in &plan {
             println!("knot: {zone}: custom record added {r}");
         }
     }

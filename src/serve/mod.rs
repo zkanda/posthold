@@ -8,6 +8,7 @@
 //! previous ones.
 
 mod hello;
+mod panel;
 mod probe;
 mod proxy;
 mod site;
@@ -220,7 +221,17 @@ fn load(provider: &Arc<CryptoProvider>) -> Result<Loaded> {
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(Certs(by_name)));
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let apps = routes.iter().filter(|(_, r)| **r != Route::Stalwart).map(|(n, r)| (n.clone(), site::https(r, paths::WWW_DIR))).collect();
+    let apps = routes
+        .iter()
+        .filter(|(_, r)| **r != Route::Stalwart)
+        .map(|(n, r)| {
+            let app = match r {
+                Route::Panel(_) => panel::router(&cfg.hostname, n),
+                r => site::https(r, paths::WWW_DIR),
+            };
+            (n.clone(), app)
+        })
+        .collect();
     Ok(Loaded { routes: Arc::new(routes), tls: Arc::new(tls), apps })
 }
 
