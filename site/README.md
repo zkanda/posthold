@@ -28,7 +28,7 @@ Then open `/tmp/site/index.html` in a browser.
 
 ## Deploy
 
-Websites are uploaded over SFTP (see the README's Websites section). From the
+Websites are uploaded over SFTP (see [Websites](../docs/guide.md#websites) in the guide). From the
 repository root:
 
 ```bash

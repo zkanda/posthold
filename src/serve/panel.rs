@@ -618,7 +618,7 @@ mod tests {
         use crate::findings::{Fix, Report};
         let mut r = Report::default();
         r.check(true, "dns", "posthold.org NS served");
-        r.check(true, "dns", "Knot answers on 5.222.127.119 over UDP");
+        r.check(true, "dns", "Knot answers on 203.0.113.10 over UDP");
         r.ds("posthold.org", "23131 13 2 ABCDEF");
         r.check(true, "stalwart", "certificate for mail.posthold.org, 74 days left");
         r.check(true, "dkim", "posthold.org: key 202612r active");
@@ -635,8 +635,8 @@ mod tests {
         r.check(false, "backup", "S3: newest snapshot is 61 h old (limit 26 h)")
             .help("The off-site copy is 61 hours old", "The nightly backup should keep it under 26 hours. Its log says why it didn't.")
             .fix(Fix::run("journalctl -u posthold-backup"));
-        r.push(Level::Warn, "blocklist", "5.222.127.119 is listed on PSBL; ask for removal at https://psbl.org/")
-            .help("5.222.127.119 is on the PSBL blocklist", "Some receivers reject mail from listed addresses.")
+        r.push(Level::Warn, "blocklist", "203.0.113.10 is listed on PSBL; ask for removal at https://psbl.org/")
+            .help("203.0.113.10 is on the PSBL blocklist", "Some receivers reject mail from listed addresses.")
             .fix(Fix::Open { url: "https://psbl.org/".into() });
         r.check(false, "firewall", "posthold ruleset loaded");
         r.push(Level::Info, "blocklist", "could not check URIBL: timed out");
@@ -658,7 +658,7 @@ mod tests {
         // Failures before warnings; without help, the raw line is the title.
         assert_eq!(
             titles,
-            ["The off-site copy is 61 hours old", "firewall: posthold ruleset loaded", "5.222.127.119 is on the PSBL blocklist"]
+            ["The off-site copy is 61 hours old", "firewall: posthold ruleset loaded", "203.0.113.10 is on the PSBL blocklist"]
         );
         assert_eq!(p.problems[0].command.as_deref(), Some("journalctl -u posthold-backup"));
         assert!(p.problems[0].show_raw && !p.problems[1].show_raw);
