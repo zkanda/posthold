@@ -286,8 +286,9 @@ fn stage(cfg: &Config) -> Result<()> {
     // creates the directory itself, as the knot user, inside a directory it can enter.
     std::fs::create_dir_all(paths::STAGED_KNOT_PARENT).map_err(|e| e.to_string())?;
     system::run("chown", &["knot:knot", paths::STAGED_KNOT_PARENT])?;
-    Knot.backup(&cfg.domains, paths::STAGED_KNOT)?;
-    println!("backup: knot zones {}", cfg.domains.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", "));
+    let zones: Vec<_> = cfg.zones().cloned().collect();
+    Knot.backup(&zones, paths::STAGED_KNOT)?;
+    println!("backup: knot zones {}", zones.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", "));
 
     // Posthold's own files, and the one file Stalwart's bootstrap wrote.
     for file in [paths::CONFIG, paths::TSIG_KEY, paths::STALWART_ADMIN, paths::STALWART_CONF] {
@@ -572,13 +573,13 @@ pub fn restore() -> Result<()> {
     install::step("Restoring Knot DNS");
     let conf = KnotConf {
         stalwart_key: TsigKey { id: "stalwart", secret: apply::tsig_secret()? },
-        zones: cfg.domains.clone(),
+        zones: cfg.zones().cloned().collect(),
         ipv6: knot::host_has_ipv6(),
     };
     Knot.write_conf(&conf)?;
     let zones_dir = format!("{}/knot/zones", paths::BACKUP_RESTORE);
     system::run("chown", &["-R", "knot:knot", &format!("{}/knot", paths::BACKUP_RESTORE)])?;
-    Knot.restore(&cfg.domains, &zones_dir)?;
+    Knot.restore(&conf.zones, &zones_dir)?;
     apply::knot(&cfg)?;
 
     install::step("Restoring Stalwart");

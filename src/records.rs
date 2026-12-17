@@ -78,9 +78,9 @@ impl fmt::Display for DnsRecord {
     }
 }
 
-/// The hosted domain a record belongs to: the longest one containing it.
+/// The zone a record goes into: the hosted zone containing it (see [`Config::zones`]).
 pub fn zone_of<'a>(cfg: &'a Config, name: &RecordName) -> Option<&'a Fqdn> {
-    cfg.domains.iter().filter(|d| name.is_in(d)).max_by_key(|d| d.as_str().len())
+    cfg.zones().find(|z| name.is_in(z))
 }
 
 /// What the config alone can refuse: a record outside the hosted domains,
@@ -88,7 +88,7 @@ pub fn zone_of<'a>(cfg: &'a Config, name: &RecordName) -> Option<&'a Fqdn> {
 /// them), a CNAME beside other data, a bad TTL.
 pub fn validate(cfg: &Config) -> Result<()> {
     let ours: BTreeSet<(String, &str)> =
-        cfg.domains.iter().flat_map(|z| crate::apply::own_records(cfg, z)).map(|r| (r.owner.to_string(), r.rdata.rtype())).collect();
+        cfg.zones().flat_map(|z| crate::apply::own_records(cfg, z)).map(|r| (r.owner.to_string(), r.rdata.rtype())).collect();
     for r in &cfg.records {
         let name = r.name.as_str();
         if zone_of(cfg, &r.name).is_none() {
@@ -193,7 +193,7 @@ pub fn withdraw(cfg: &Config) -> Result<()> {
     let wanted = wanted(cfg)?;
     let mut by_zone: BTreeMap<&Fqdn, Vec<&Added>> = BTreeMap::new();
     for a in state.difference(&wanted) {
-        if let Some(zone) = cfg.domains.iter().find(|d| **d == a.zone) {
+        if let Some(zone) = cfg.zones().find(|z| **z == a.zone) {
             by_zone.entry(zone).or_default().push(a);
         }
     }
@@ -252,7 +252,7 @@ pub fn apply(cfg: &Config) -> Result<()> {
 /// For `check`: per zone with custom records, the ones Knot does not serve.
 pub fn status(cfg: &Config) -> Vec<(Fqdn, usize, Vec<String>)> {
     let mut out = Vec::new();
-    for zone in &cfg.domains {
+    for zone in cfg.zones() {
         let mine: Vec<&DnsRecord> = cfg.records.iter().filter(|r| zone_of(cfg, &r.name) == Some(zone)).collect();
         if mine.is_empty() {
             continue;

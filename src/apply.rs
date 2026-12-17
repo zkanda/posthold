@@ -134,18 +134,20 @@ fn unserved_services(s: &Stalwart) -> Result<Vec<String>> {
 /// without the final dot.
 pub type Rrset = (String, String);
 
-/// The RRsets Stalwart publishes in each hosted domain: its computed zone
-/// file, which lists every type, narrowed to the domain's `publishRecords`
-/// and to names inside the zone. The one place that reads it.
+/// The RRsets Stalwart publishes in each zone: each hosted domain's computed
+/// zone file, which lists every type, narrowed to the domain's
+/// `publishRecords` and to names inside the domain, and gathered by the zone
+/// that serves the domain. The one place that reads it.
 pub fn stalwart_intended(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<Rrset>)>> {
     let wire = s.call(json!([["x:Domain/get", {"properties": ["name", "dnsZoneFile"]}, "0"]]))?;
     let domains = s.get::<Domain>("Domain")?;
-    let mut out = Vec::new();
+    let mut out: Vec<(Fqdn, Vec<Rrset>)> = cfg.zones().map(|z| (z.clone(), Vec::new())).collect();
     for d in wire[0]["list"].as_array().into_iter().flatten() {
         let name: Fqdn = d["name"].as_str().unwrap_or_default().to_string().try_into()?;
         if !cfg.domains.contains(&name) {
             continue;
         }
+        let Some(zone) = cfg.zone_of(&name) else { continue };
         let published = domains.iter().find(|o| o.value.name == name.as_str()).and_then(|o| match &o.value.dns_management {
             DnsManagement::Automatic(p) => Some(p.publish_records.clone()),
             _ => None,
@@ -159,8 +161,14 @@ pub fn stalwart_intended(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<Rr
                         _ => true,
                     }
             })
-            .collect();
-        out.push((name, intended));
+            .collect::<Vec<Rrset>>();
+        if let Some((_, all)) = out.iter_mut().find(|(z, _)| z == zone) {
+            all.extend(intended);
+        }
+    }
+    for (_, all) in &mut out {
+        all.sort();
+        all.dedup();
     }
     Ok(out)
 }
@@ -352,10 +360,12 @@ fn system_hostname() -> Option<String> {
     system::run("hostname", &[]).ok().map(|h| h.trim().to_string())
 }
 
-/// The records Stalwart publishes for every domain: its own default set
-/// without CAA, which Posthold writes (see [`caa_records`]).
-fn wanted_dns(dns_server_id: registry::schema::prelude::Id) -> DnsManagement {
-    let mut p = DnsManagementProperties { dns_server_id, ..Default::default() };
+/// The records Stalwart publishes for a domain: its own default set without
+/// CAA, which Posthold writes (see [`caa_records`]). `origin` is the zone
+/// they go into when the domain is inside another hosted domain; Stalwart
+/// otherwise uses the domain itself.
+fn wanted_dns(dns_server_id: registry::schema::prelude::Id, origin: Option<&Fqdn>) -> DnsManagement {
+    let mut p = DnsManagementProperties { dns_server_id, origin: origin.map(|z| z.to_string()), ..Default::default() };
     p.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Caa);
     DnsManagement::Automatic(p)
 }
@@ -364,6 +374,7 @@ fn same_dns(have: &DnsManagement, want: &DnsManagement) -> bool {
     match (have, want) {
         (DnsManagement::Automatic(h), DnsManagement::Automatic(w)) => {
             h.dns_server_id == w.dns_server_id
+                && h.origin == w.origin
                 && h.publish_records.len() == w.publish_records.len()
                 && w.publish_records.iter().all(|r| h.publish_records.contains(r))
         }
@@ -436,7 +447,7 @@ pub fn tsig_secret() -> Result<String> {
 pub fn knot(cfg: &Config) -> Result<()> {
     let conf = KnotConf {
         stalwart_key: TsigKey { id: "stalwart", secret: tsig_secret()? },
-        zones: cfg.domains.clone(),
+        zones: cfg.zones().cloned().collect(),
         ipv6: knot::host_has_ipv6(),
     };
     if Knot.write_conf(&conf)? {
@@ -444,7 +455,7 @@ pub fn knot(cfg: &Config) -> Result<()> {
     }
     // Before Posthold's own records, which may take a withdrawn record's place.
     crate::records::withdraw(cfg)?;
-    for zone in &cfg.domains {
+    for zone in cfg.zones() {
         for change in Knot.ensure(zone, &own_records(cfg, zone))? {
             println!("knot: {zone}: {change}");
         }
@@ -457,8 +468,8 @@ pub fn knot(cfg: &Config) -> Result<()> {
 /// can take its place. Only that one value, and not when the custom record
 /// asks for the same value.
 fn withdraw_panel_record(cfg: &Config) -> Result<()> {
-    let zone = cfg.primary();
-    let name = zone.child(web::PANEL_LABEL);
+    let name = cfg.primary().child(web::PANEL_LABEL);
+    let zone = cfg.zone_of(cfg.primary()).unwrap_or(cfg.primary());
     let mine = Rdata::A(cfg.ipv4.addr());
     let still_mine = own_records(cfg, zone).iter().any(|r| r.owner == name);
     let asked = cfg.records.iter().any(|r| r.name.as_str() == name.as_str() && r.data.rdata().text() == mine.text());
@@ -533,7 +544,7 @@ pub fn caa(cfg: &Config) -> Result<()> {
     let stalwart = stalwart_acme(&Stalwart::local()?)?;
     let needs_posthold = !web::routes(cfg).certs().is_empty();
     let posthold = if needs_posthold { Some(acme::ensure_account()?) } else { None };
-    for zone in &cfg.domains {
+    for zone in cfg.zones() {
         let accounts = zone_accounts(cfg, zone, &stalwart, posthold.as_ref());
         let records = caa_records(zone, &accounts);
         for change in Knot.ensure(zone, &records)? {
@@ -674,7 +685,8 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
     let dns_id_typed = stalwart::id(&dns_id)?;
     let domains = s.get::<Domain>("Domain")?;
     for want in &cfg.domains {
-        let automatic = wanted_dns(dns_id_typed);
+        let origin = cfg.zone_of(want).filter(|z| *z != want);
+        let automatic = wanted_dns(dns_id_typed, origin);
         match domains.iter().find(|d| d.value.name == want.as_str()) {
             None => {
                 let d = Domain { name: want.to_string(), dns_management: automatic, ..Default::default() };
@@ -683,7 +695,10 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
             }
             Some(d) if !same_dns(&d.value.dns_management, &automatic) => {
                 s.update("Domain", &d.id, json!({ "dnsManagement": automatic }))?;
-                println!("stalwart: {want}: DNS records published automatically via Knot; CAA is Posthold's");
+                match origin {
+                    Some(zone) => println!("stalwart: {want}: DNS records published in the {zone} zone via Knot; CAA is Posthold's"),
+                    None => println!("stalwart: {want}: DNS records published automatically via Knot; CAA is Posthold's"),
+                }
             }
             Some(_) => {}
         }
@@ -1025,8 +1040,8 @@ fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, r: &mut Report) {
         Ok((_, Err(e))) | Err(e) => e,
     };
     let no_provider = stalwart_acme(s).is_ok_and(|a| a.is_empty());
-    let zone = cfg.domains.iter().find(|d| host.is_in(d)).unwrap_or(host);
-    let delegated = dns::ns(zone.as_str()).is_ok_and(|ns| ns.contains(&host.child("ns1").to_string()));
+    let zone = cfg.zone_of(host).unwrap_or(host);
+    let delegated = acme::delegated(cfg, host);
     if no_provider {
         r.check(
             false,
@@ -1100,8 +1115,8 @@ fn check_web(cfg: &Config, r: &mut Report) {
                 .fix(Fix::run("journalctl -u posthold-renew"));
                 served.push(plan);
             }
-            Ok(None) => match dns::ns(plan.domain.as_str()) {
-                Ok(ns) if ns.contains(&cfg.hostname.child("ns1").to_string()) => {
+            Ok(None) => match acme::delegated(cfg, &plan.domain) {
+                true => {
                     r.check(false, "web", format!("{}: no certificate yet; see `journalctl -u posthold-renew`", plan.domain))
                         .help(
                             format!("{} has no certificate", plan.domain),
@@ -1109,7 +1124,7 @@ fn check_web(cfg: &Config, r: &mut Report) {
                         )
                         .fix(Fix::run("journalctl -u posthold-renew"));
                 }
-                _ => {
+                false => {
                     r.push(Level::Wait, "web", format!("{}: the certificate waits until resolvers see this server's nameservers", plan.domain))
                         .help(format!("{}'s certificate waits for its nameservers", plan.domain), format!("Resolvers don't see this server as {}'s nameserver yet. Until they do, the site uses a self-signed certificate. That can take up to a day after changing nameservers at the registrar.", plan.domain));
                 }
@@ -1282,7 +1297,7 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
     // Knot answers on port 53 itself: the reads above go through its control socket.
     for addr in knot::local_addrs(knot::host_has_ipv6()) {
         for transport in [Transport::Udp, Transport::Tcp] {
-            let answer = dns::count_at(addr, transport, cfg.primary().as_str(), dns::SOA);
+            let answer = dns::count_at(addr, transport, cfg.zone_of(cfg.primary()).unwrap_or(cfg.primary()).as_str(), dns::SOA);
             let detail = match &answer {
                 Ok(1) => String::new(),
                 Ok(n) => format!(" ({n} SOA records)"),
@@ -1785,7 +1800,7 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
 
     #[test]
     fn wanted_dns_leaves_caa_to_posthold() {
-        let DnsManagement::Automatic(p) = wanted_dns(id("b")) else { panic!("not automatic") };
+        let DnsManagement::Automatic(p) = wanted_dns(id("b"), None) else { panic!("not automatic") };
         assert!(!p.publish_records.contains(&DnsRecordType::Caa));
         assert!(p.publish_records.contains(&DnsRecordType::Mx));
         assert!(!knot::STALWART_TYPES.contains(&"CAA"));
@@ -1821,7 +1836,7 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
 
     #[test]
     fn same_dns_ignores_order_but_not_missing_records() {
-        let want = wanted_dns(id("b"));
+        let want = wanted_dns(id("b"), None);
         let DnsManagement::Automatic(p) = &want else { unreachable!() };
         let mut reversed = p.clone();
         reversed.publish_records.inner_mut().reverse();
@@ -1834,5 +1849,10 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
         let mut other_server = p.clone();
         other_server.dns_server_id = id("c");
         assert!(!same_dns(&DnsManagement::Automatic(other_server), &want));
+
+        // A subdomain moving into its parent's zone, or out of it.
+        let parent: Fqdn = "example.org".to_string().try_into().unwrap();
+        assert!(!same_dns(&wanted_dns(id("b"), Some(&parent)), &want));
+        assert!(!same_dns(&want, &wanted_dns(id("b"), Some(&parent))));
     }
 }
