@@ -110,13 +110,17 @@ impl<'a> Bucket<'a> {
     }
 
     /// Under `prefix`: removes versions a day after they stop being current
-    /// (S3 keeps locked ones until their lock ends), and delete markers
-    /// nothing is left behind. Replaces the bucket's lifecycle rules.
+    /// (S3 keeps locked ones until their lock ends), and uploads left
+    /// unfinished. Replaces the bucket's lifecycle rules.
+    ///
+    /// No `ExpiredObjectDeleteMarker`: Backblaze B2 refuses it unless an
+    /// `Expiration` by days pairs it, which would hide current backup data
+    /// (HTTP 400 MalformedXML). B2 removes orphan delete markers itself;
+    /// elsewhere they stay, hold no data, and restic never lists them.
     pub fn set_lifecycle(&self, prefix: &str) -> Result<()> {
         let body = format!(
             "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ID>posthold</ID><Filter><Prefix>{prefix}</Prefix></Filter>\
-             <Status>Enabled</Status><Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>\
-             <NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>\
+             <Status>Enabled</Status><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>\
              <AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>"
         );
         self.call("PUT", "", "lifecycle", Some(&body)).map(|_| ())
