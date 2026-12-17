@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Changed
+- The install commands download from posthold.org/releases, as `posthold upgrade` does, instead of GitHub.
+
 ## [0.0.13] - 2026-12-17
 
 ### Added
@@ -21,7 +24,7 @@ request renames that section to the new version.
 - `migrate` leaves out Nextcloud's system address book, which held no one's contacts.
 - `backup setup` restarts `posthold serve` itself after saving `posthold.toml`.
 - Saving `posthold.toml` (`backup setup`, `restore`, the panel) keeps your comments and changes only what differs. Before, it rewrote the whole file.
-- The Status page says what the panel is running, such as "Backing up…", not only a check.
+- The Status page says what the panel is running, such as "Backing up...", not only a check.
 - `check` saves the records Posthold and Stalwart keep, for the DNS records page.
 - The README is for newcomers; the operator's detail moved to `docs/guide.md`.
 
@@ -117,18 +120,3 @@ request renames that section to the new version.
 
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
-
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.13...HEAD
-[0.0.13]: https://github.com/zkanda/posthold/compare/v0.0.12...v0.0.13
-[0.0.12]: https://github.com/zkanda/posthold/compare/v0.0.11...v0.0.12
-[0.0.11]: https://github.com/zkanda/posthold/compare/v0.0.10...v0.0.11
-[0.0.10]: https://github.com/zkanda/posthold/compare/v0.0.9...v0.0.10
-[0.0.9]: https://github.com/zkanda/posthold/compare/v0.0.8...v0.0.9
-[0.0.8]: https://github.com/zkanda/posthold/compare/v0.0.7...v0.0.8
-[0.0.7]: https://github.com/zkanda/posthold/compare/v0.0.6...v0.0.7
-[0.0.6]: https://github.com/zkanda/posthold/compare/v0.0.5...v0.0.6
-[0.0.5]: https://github.com/zkanda/posthold/compare/v0.0.4...v0.0.5
-[0.0.4]: https://github.com/zkanda/posthold/compare/v0.0.3...v0.0.4
-[0.0.3]: https://github.com/zkanda/posthold/compare/v0.0.2...v0.0.3
-[0.0.2]: https://github.com/zkanda/posthold/compare/v0.0.1...v0.0.2
-[0.0.1]: https://github.com/zkanda/posthold/releases/tag/v0.0.1

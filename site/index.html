@@ -38,7 +38,7 @@
       <a href="#giants">Built on</a>
       <a href="#install">Install</a>
     </nav>
-    <a class="button" href="https://github.com/zkanda/posthold">GitHub</a>
+    <a class="button" href="mailto:hello@posthold.org">Contact</a>
   </div>
 </header>
 
@@ -46,7 +46,7 @@
 
 <section class="wrap hero">
   <div class="hero-text">
-    <a class="tag" href="https://github.com/zkanda/posthold/releases">Early software · release notes</a>
+    <a class="tag" href="/changelog.txt">Early software · release notes</a>
     <h1>Your own mail server, in one command.</h1>
     <p class="lead">Posthold turns a fresh Debian 13 server into a complete mail host: mail, calendars and contacts, its own DNSSEC-signed nameserver, webmail, a website per domain, and off-site backups locked against deletion.</p>
     <div class="actions">
@@ -186,13 +186,17 @@
       <li>Answer four questions: hostname, domain, admin email, IPv4.</li>
       <li>Set the glue records and nameservers it prints at your registrar.</li>
     </ol>
-    <pre class="terminal" tabindex="0"><code>cd /tmp
+    <div class="terminal-box">
+      <pre class="terminal" tabindex="0"><code id="install-command">cd /tmp
+v=$(curl -fsSL https://posthold.org/releases/latest)
 curl -fsSL --remote-name-all \
-  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux \
-  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux.sha256
+  https://posthold.org/releases/$v/posthold-x86_64-linux \
+  https://posthold.org/releases/$v/posthold-x86_64-linux.sha256
 sha256sum -c posthold-x86_64-linux.sha256
 chmod +x posthold-x86_64-linux
 ./posthold-x86_64-linux install</code></pre>
+      <button class="copy" type="button" data-copy="install-command">Copy</button>
+    </div>
   </div>
 </section>
 
@@ -219,10 +223,10 @@ chmod +x posthold-x86_64-linux
   </svg>
   <div class="missing-text">
     <h2>Missing something?</h2>
-    <p>Posthold is young. If Mail-in-a-Box does something you rely on and Posthold doesn’t, or you want something neither does, say so. Known gaps today: editing DNS records, websites and backups from the panel (they live in <code>posthold.toml</code> for now), and sending mail over IPv6.</p>
+    <p>Posthold is young. If Mail-in-a-Box does something you rely on and Posthold doesn’t, or you want something neither does, say so. Known gaps today: editing websites and backups from the panel (they live in <code>posthold.toml</code> for now), and sending mail over IPv6.</p>
     <div class="actions">
-      <a class="button button-primary" href="https://github.com/zkanda/posthold/issues/new">Suggest a feature</a>
-      <a class="button" href="https://github.com/zkanda/posthold/issues">See open issues</a>
+      <a class="button button-primary" href="mailto:hello@posthold.org?subject=Posthold%20feature">Suggest a feature</a>
+      <a class="button" href="/changelog.txt">Read the changelog</a>
     </div>
   </div>
 </section>
@@ -233,9 +237,25 @@ chmod +x posthold-x86_64-linux
   <div class="wrap footer-bar">
     <span class="wordmark wordmark-small">posthold</span>
     <span class="footer-note">Made in Barcelona. Inspired by <a href="https://mailinabox.email">Mail-in-a-Box</a>.</span>
-    <a href="https://github.com/zkanda/posthold">GitHub</a>
+    <a href="mailto:hello@posthold.org">hello@posthold.org</a>
   </div>
 </footer>
 
+<script>
+  // The Copy button: the command, exactly as shown, to the clipboard.
+  for (const button of document.querySelectorAll("button.copy")) {
+    button.addEventListener("click", async () => {
+      const text = document.getElementById(button.dataset.copy).textContent;
+      try {
+        await navigator.clipboard.writeText(text + "\n");
+        button.textContent = "Copied";
+      } catch {
+        getSelection().selectAllChildren(document.getElementById(button.dataset.copy));
+        button.textContent = "Press Ctrl+C";
+      }
+      setTimeout(() => { button.textContent = "Copy"; }, 2000);
+    });
+  }
+</script>
 </body>
 </html>

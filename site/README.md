@@ -32,6 +32,28 @@ Websites are uploaded over SFTP (see [Websites](../docs/guide.md#websites) in th
 repository root:
 
 ```bash
-rsync -av --exclude README.md --exclude og.html site/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/
-rsync -av assets/fonts/*.woff2 root@mail.posthold.org:/var/lib/posthold/www/posthold.org/fonts/
+rsync -rtv --chown=root:root --exclude README.md --exclude og.html site/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/
+rsync -rtv --chown=root:root --mkpath assets/fonts/*.woff2 root@mail.posthold.org:/var/lib/posthold/www/posthold.org/fonts/
+rsync -tv --chown=root:root CHANGELOG.md root@mail.posthold.org:/var/lib/posthold/www/posthold.org/changelog.txt
+```
+
+`--chown=root:root` keeps your local user's id off the server, and none of
+the commands deletes, so `releases/` stays. The changelog is served as
+plain text without a charset, so keep `CHANGELOG.md` to ASCII.
+
+## Releases
+
+`posthold upgrade` and the install commands download from `releases/` on
+this site: `releases/latest` holds the newest version, and
+`releases/<version>/` the binary and its `.sha256`. After the release
+workflow publishes a tag, copy it here, `latest` last:
+
+```bash
+v=0.0.14
+mkdir -p /tmp/release-$v && cd /tmp/release-$v
+gh release download v$v -R zkanda/posthold
+sha256sum -c posthold-x86_64-linux.sha256
+rsync -rtv --chown=root:root --chmod=F644 --mkpath posthold-x86_64-linux posthold-x86_64-linux.sha256 \
+  root@mail.posthold.org:/var/lib/posthold/www/posthold.org/releases/$v/
+echo $v > latest && rsync -tv --chown=root:root --chmod=F644 latest root@mail.posthold.org:/var/lib/posthold/www/posthold.org/releases/
 ```

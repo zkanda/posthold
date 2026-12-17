@@ -41,9 +41,10 @@ On the server, as root:
 
 ```
 cd /tmp
+v=$(curl -fsSL https://posthold.org/releases/latest)
 curl -fsSL --remote-name-all \
-  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux \
-  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux.sha256
+  https://posthold.org/releases/$v/posthold-x86_64-linux \
+  https://posthold.org/releases/$v/posthold-x86_64-linux.sha256
 sha256sum -c posthold-x86_64-linux.sha256
 chmod +x posthold-x86_64-linux
 ./posthold-x86_64-linux install    # copies itself to /usr/local/bin/posthold
