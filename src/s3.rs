@@ -68,7 +68,7 @@ pub enum LockState {
     Default(Lock),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Lock {
     pub mode: String,
     pub days: u32,

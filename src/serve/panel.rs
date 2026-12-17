@@ -11,6 +11,7 @@
 //!
 //! Every change goes to root through the queue (see [`crate::panel`]).
 
+mod backups;
 mod dns;
 mod websites;
 
@@ -73,6 +74,9 @@ pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
         .route("/dns/remove", post(dns::remove))
         .route("/websites", get(websites::page))
         .route("/websites/renew", post(websites::renew))
+        .route("/backups", get(backups::page))
+        .route("/backups/run", post(backups::back_up))
+        .route("/backups/local", post(backups::local))
         .route("/webmail", app("/webmail"))
         .route("/users", app("/admin"))
         .route("/account", app("/account"))

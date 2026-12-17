@@ -1,0 +1,88 @@
+{% extends "panel/layout.html" %}
+{% block head %}{% if let Some(_) = running %}<meta http-equiv="refresh" content="3; url=/backups">{% endif %}{% endblock %}
+{% block title %}Backups{% endblock %}
+{% block nav %}
+{% include "panel/account.html" %}
+{% endblock %}
+{% block tabs %}{% let tab = "backups" %}{% include "panel/tabs.html" %}{% endblock %}
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>Backups</h1>
+    <p class="section-note">One encrypted snapshot a night at 03:30: mail, settings, DNS zones and websites. {{ keeps }}</p>
+  </div>
+  <form method="post" action="/backups/run">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="button button-primary"{% if running.is_some() %} disabled{% endif %}>Back up now</button>
+  </form>
+</div>
+
+{% if let Some(refused) = refused %}
+<p class="notice notice-fail" role="alert">{{ refused }}</p>
+{% endif %}
+{% if let Some(doing) = running %}
+<p class="notice notice-wait" role="status">{{ doing }} This page updates when it is done; a backup can take a while.</p>
+{% else if let Some(last) = last %}
+<p class="notice{% if last.ok %} notice-ok{% else %} notice-fail{% endif %}" role="status">{{ last.text }}</p>
+{% endif %}
+
+<div class="copies">
+  <section class="card copy" aria-labelledby="copy-local">
+    <div class="copy-head">
+      <h2 id="copy-local">On this server</h2>
+      {% if !local.on || can_turn_off %}
+      <form method="post" action="/backups/local">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="on" value="{% if local.on %}false{% else %}true{% endif %}">
+        <button class="button"{% if running.is_some() %} disabled{% endif %}>{% if local.on %}Turn off{% else %}Turn on{% endif %}</button>
+      </form>
+      {% endif %}
+    </div>
+    <p class="copy-state copy-state-{{ local.class }}">{{ local.title }}</p>
+    {% if !local.detail.is_empty() %}<p class="site-note">{{ local.detail }}</p>{% endif %}
+    <p class="site-note">In <code>{{ local_dir }}</code>. Quick to restore from, but lost with the disk.{% if local.on && !can_turn_off %} It is the only copy, so it stays on until there is an off-site one.{% endif %}{% if !local.on %} Copies made before it was turned off stay until you delete them.{% endif %}</p>
+  </section>
+
+  <section class="card copy" aria-labelledby="copy-off-site">
+    <div class="copy-head"><h2 id="copy-off-site">Off-site</h2></div>
+    {% if let Some(bucket) = bucket %}
+    <p class="copy-state copy-state-{{ off_site.class }}">{{ off_site.title }}</p>
+    {% if !off_site.detail.is_empty() %}<p class="site-note">{{ off_site.detail }}</p>{% endif %}
+    <p class="site-note">In the bucket {{ bucket }}.</p>
+    {% else %}
+    <p class="copy-state copy-state-none">Not set up</p>
+    <p class="site-note">An S3 bucket with object lock keeps a copy that survives this server. On the server, as root:</p>
+    <code class="copyable">posthold backup setup</code>
+    {% endif %}
+  </section>
+</div>
+
+{% if !problems.is_empty() %}
+<section class="section" aria-labelledby="needs">
+  <div><h2 id="needs">Needs you</h2><p class="section-note">From the latest check.</p></div>
+  <div class="card findings">
+    {% for p in problems %}{% include "panel/item.html" %}{% endfor %}
+  </div>
+</section>
+{% endif %}
+
+<section class="section" aria-labelledby="runs">
+  <h2 id="runs">Recent runs</h2>
+  <div class="card table-card">
+    {% if runs.is_empty() %}
+    <p class="table-empty">No run recorded yet.</p>
+    {% else %}
+    <table class="table">
+      <thead><tr><th scope="col">When</th><th scope="col">Result</th></tr></thead>
+      <tbody>
+        {% for r in runs %}
+        <tr><th scope="row">{{ r.when }}</th><td class="table-value">{% for (ok, line) in r.lines %}<span class="table-line{% if !ok %} table-missing{% endif %}">{{ line }}</span>{% endfor %}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</section>
+
+<p class="section-note">Restoring replaces the server it runs on, so it stays on the command line: <code>posthold restore</code>. It needs the repository password, which <code>posthold install</code> printed once and keeps in <code>/etc/posthold/backup.toml</code>.</p>
+{% endblock %}

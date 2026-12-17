@@ -408,7 +408,7 @@ Admins sign in through Stalwart, which is an OAuth/OpenID Connect provider; the 
 
 The panel edits `posthold.toml` and runs `apply`, with the same parsing and checks as the CLI. Editing by hand and editing in the panel change the same file. The binary renders the pages as HTML, so a release stays one static file with no Node or Python build.
 
-**Built so far: sign-in, the status page, the DNS records page and the Websites page.** Backups come next; see DNS, Websites and Backups pages below.
+**Built so far: sign-in, the status page, and the DNS records, Websites and Backups pages;** see DNS, Websites and Backups pages below.
 
 - **Sign-in.** `apply` registers the panel in Stalwart's registry as OAuth client `posthold-panel`: a public client (PKCE, no secret), redirect `https://admin.<primary domain>/signin/done`, scopes `full`, grant type authorization code. Stalwart's own login page asks for the password, the second factor and, the first time, consent. The panel redeems the code at Stalwart's loopback listener, then asks for `x:SystemSettings/get` with the user's token. Only administrators may read it, and only with the `full` scope, which Stalwart grants only to registered clients. Then the panel drops the token without revoking it. The token never leaves the server and expires within the hour (Stalwart's default), and revoking it would delete Stalwart's record of the user's consent, so Stalwart would ask for it at every sign-in. Consent is remembered for 30 days after the last sign-in, as for Stalwart's own web interface. Refused sign-ins are logged with the reason. Stalwart's userinfo carries no role, so this call is the admin check.
 - **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
@@ -492,7 +492,7 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 
 **2. DNS records page.**
 
-- **Tabs.** Status and DNS records under the header; Websites and Backups join with their pages, so no tab links to a page that does not exist.
+- **Tabs.** Status, DNS records, Websites and Backups under the header, each added with its page, so no tab links to a page that does not exist.
 - **Your records:** one zone at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form builds the record through the same serde types as a `[[record]]` table, then asks `Request::refused`: the same edit and `Config::validate` that root runs, on a copy. So the panel and `apply` refuse the same things, in the form, with the admin's input kept. Priority, weight and port show only for MX and SRV, by CSS `:has()`. Stalwart's own conflicts are only known to root: those come back as the change's result. No Edit: delete, then add.
 - **Latest change:** the newest add or delete in the zone, from `results.json`, done or with its error. While a request runs, the forms are disabled and the page refreshes; a form posted meanwhile, from a page opened earlier, is refused with the reason, not dropped.
 - **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each, as Knot serves them, less any value a `[[record]]` asks for (a custom TXT can share Stalwart's RRset at the apex). `serve` can't ask Stalwart or Knot, so `check` saves them per zone in `check.json` (`Report.managed`) beside the findings; the page says when they were read. An RRset Knot does not serve yet shows as such.
@@ -506,8 +506,9 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 
 **4. Backups page.**
 
-- Each copy's state from `check`, the bucket's lock and retention, and the snapshots: when, size added, and per copy saved or the error. `posthold backup` saves that list after each run to `/var/lib/posthold/panel/backups.json`; it is the run's result, like `check.json`, not a copy of the repository.
-- **Back up now:** queues `Backup`. **Keep a copy on this server:** a switch that queues `SetLocalBackup`.
+- **Each copy** (on this server, off-site) with its latest run: saved, size added and in total, snapshots kept, and the bucket's lock as the run read it; or the error. `posthold backup` records each run, typed (`backup::Run`), in `/var/lib/posthold/panel/backups.json`, the last 30, whatever the outcome; it is the run's result, like `check.json`, not a copy of the repository. **Recent runs** lists them, per copy.
+- **Needs you:** the latest check's backup findings that failed or warn, the same items as on the Status page, matched by their typed component.
+- **Back up now:** queues `Backup`. A failure points to Recent runs, since the service's own error only says it failed. **Turn the copy on this server off or on:** queues `SetLocalBackup`. Root refuses to turn it off when there is no bucket, since it is then the only copy; the page hides the button in that case. Editing `posthold.toml` still allows it.
 - S3 settings and restore stay on the command line: the keys and the repository password never pass through the panel, and a restore replaces the server it runs on.
 
 **Not in these steps.** Adding domains, editing users (Stalwart's admin does it), and sessions held on the server.

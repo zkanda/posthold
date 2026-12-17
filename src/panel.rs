@@ -76,6 +76,13 @@ impl Request {
                 }
                 None => Err(format!("{record} is not in posthold.toml")),
             },
+            // With no bucket, the copy on this server is the only one:
+            // turning it off stops backups. A deliberate choice, made in posthold.toml.
+            Request::SetLocalBackup { on: false } if cfg.backup.s3.is_none() => {
+                Err("the copy on this server is the only one: turning it off would stop backups. \
+                 Run `posthold backup setup` for an off-site copy first."
+                    .into())
+            }
             Request::SetLocalBackup { on } => {
                 cfg.backup.local = *on;
                 Ok(())
@@ -393,6 +400,16 @@ mod tests {
                 .unwrap();
         add_record(&mut cfg, &elsewhere).unwrap();
         assert!(add_record(&mut cfg, &elsewhere).unwrap_err().contains("already"));
+    }
+
+    #[test]
+    fn the_only_backup_copy_stays_on() {
+        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let off = Request::SetLocalBackup { on: false };
+        assert_eq!(off.refused(&cfg), None);
+        cfg.backup.s3 = None;
+        assert!(off.refused(&cfg).unwrap().contains("only one"));
+        assert_eq!(Request::SetLocalBackup { on: true }.refused(&cfg), None);
     }
 
     #[test]
