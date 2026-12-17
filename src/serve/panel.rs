@@ -11,6 +11,8 @@
 //!
 //! Every change goes to root through the queue (see [`crate::panel`]).
 
+mod dns;
+
 use crate::{
     config::Fqdn,
     findings::{Ds, Finding, Fix, Level},
@@ -65,6 +67,9 @@ pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
         .route("/signin/done", get(signin_done))
         .route("/signout", post(signout))
         .route("/check", post(run_check))
+        .route("/dns", get(dns::page))
+        .route("/dns/add", post(dns::add))
+        .route("/dns/remove", post(dns::remove))
         .route("/webmail", app("/webmail"))
         .route("/users", app("/admin"))
         .route("/account", app("/account"))

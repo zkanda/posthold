@@ -73,6 +73,25 @@ pub struct Ds {
     pub record: String,
 }
 
+/// An RRset Posthold or Stalwart keeps, as Knot serves it: the DNS page's
+/// "Managed for you". `values` is empty when Knot does not serve it yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Managed {
+    pub zone: String,
+    pub name: String,
+    pub rtype: String,
+    pub values: Vec<String>,
+    pub by: Keeper,
+}
+
+/// Who writes a managed record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Keeper {
+    Posthold,
+    Stalwart,
+}
+
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}: {}", self.level.label(), self.component, self.message)
@@ -88,6 +107,9 @@ pub struct Report {
     /// The DS record of each signed domain, also among `findings` as `info`.
     #[serde(default)]
     pub registrar: Vec<Ds>,
+    /// The records Posthold and Stalwart keep, per zone.
+    #[serde(default)]
+    pub managed: Vec<Managed>,
     /// Print each finding as it is added, for the CLI.
     #[serde(skip)]
     echo: bool,
