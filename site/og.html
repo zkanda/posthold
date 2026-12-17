@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- The link preview image: open at 1200x630 and screenshot it to og-image.png (see README.md). Not deployed. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Posthold link preview</title>
+<style>
+@font-face { font-family: "Alegreya Sans"; font-weight: 700; src: url(fonts/alegreya-sans-700.woff2) format("woff2"); }
+@font-face { font-family: "Fraunces"; font-weight: 600 700; src: url(fonts/fraunces.woff2) format("woff2"); }
+@font-face { font-family: "Gwendolyn"; font-weight: 700; src: url(fonts/gwendolyn-700.woff2) format("woff2"); }
+* { box-sizing: border-box; margin: 0; }
+body { inline-size: 1200px; block-size: 630px; overflow: hidden; background: #F6F1E9; color: #1C1A17; font-family: "Alegreya Sans", sans-serif; }
+.band { display: block; inline-size: 100%; block-size: 8px; }
+.card { block-size: 622px; padding: 64px 72px; display: flex; align-items: center; gap: 48px; }
+.text { flex: 1; display: flex; flex-direction: column; gap: 28px; }
+.brand { display: flex; align-items: center; gap: 16px; }
+.wordmark { font-family: Gwendolyn, serif; font-size: 64px; font-weight: 700; line-height: 1; }
+h1 { font-family: Fraunces, serif; font-size: 68px; font-weight: 700; line-height: 1.05; letter-spacing: -.02em; }
+p { font-size: 30px; color: #47403A; }
+.pigeon { flex: none; inline-size: 400px; block-size: 400px; padding: 48px; background: #EBDFCC; clip-path: polygon(28% 0, 72% 0, 100% 28%, 100% 72%, 72% 100%, 28% 100%, 0 72%, 0 28%); }
+</style>
+</head>
+<body>
+<svg class="band" aria-hidden="true"><defs><pattern id="trencadis" width="64" height="16" patternUnits="userSpaceOnUse"><path d="M0 0h14l-3 8H0z" fill="#1D5B9E" stroke="#FFFDF9" stroke-width="1.2"/><path d="M14 0h11l2 8H11z" fill="#D9A441" stroke="#FFFDF9" stroke-width="1.2"/><path d="M25 0h13l-4 8h-7z" fill="#B5482A" stroke="#FFFDF9" stroke-width="1.2"/><path d="M38 0h9l3 8H34z" fill="#6E8B3D" stroke="#FFFDF9" stroke-width="1.2"/><path d="M47 0h17v8H50z" fill="#3E8FC4" stroke="#FFFDF9" stroke-width="1.2"/></pattern></defs><rect width="100%" height="8" fill="url(#trencadis)"/></svg>
+<div class="card">
+  <div class="text">
+    <div class="brand"><svg width="64" height="64" viewBox="0 0 34 34" aria-hidden="true"><path d="M9 0H25L34 9V25L25 34H9L0 25V9Z" fill="#1D5B9E"/><path d="M10 17L4 20L10 22Z" fill="#F2A23A"/><circle cx="18" cy="19" r="9" fill="#fff"/><path d="M19 10c0-3 3-4 5.5-2" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/><circle cx="15.5" cy="17.5" r="2" fill="#1C1A17"/><path d="M11 27c4 4 12 4 16 0" stroke="#F2C46B" stroke-width="3" fill="none" stroke-linecap="round"/></svg><span class="wordmark">posthold</span></div>
+    <h1>Your own mail server, in one command.</h1>
+    <p>Mail, DNS, webmail, websites and locked backups on one Debian server.</p>
+  </div>
+  <svg class="pigeon" viewBox="0 0 160 160" role="img" aria-label="Posthold's pigeon, happy">
+
+    <path d="M76 122v14m-6 2h12M96 122v14m-6 2h12" stroke="#E0708A" stroke-width="4" stroke-linecap="round" fill="none"/>
+    <path stroke="#1C1A17" d="M112 86L150 74L144 104Z" fill="#B7AEC2" stroke-width="3" stroke-linejoin="round"/>
+    <ellipse stroke="#1C1A17" cx="86" cy="96" rx="40" ry="30" fill="#E8E2EC" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M80 90C98 78 124 86 124 100C114 114 92 112 80 102Z" fill="#CBC2D6" stroke-width="3" stroke-linejoin="round"/>
+    <rect stroke="#1C1A17" x="100" y="94" width="20" height="14" rx="2" fill="#fff" stroke-width="2.5"/>
+    <path stroke="#1C1A17" d="M100 96l10 6 10-6" stroke-width="2" fill="none" stroke-linejoin="round"/>
+    <rect stroke="#1C1A17" x="94" y="104" width="32" height="22" rx="5" fill="#1D5B9E" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M94 111h32" stroke-width="2.5"/>
+    <path d="M66 74C80 88 94 98 104 104" stroke="#1D5B9E" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <path d="M44 68C52 82 70 84 80 74" stroke="#3FA796" stroke-width="7" fill="none" stroke-linecap="round"/>
+    <circle stroke="#1C1A17" cx="56" cy="52" r="24" fill="#E8E2EC" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M58 28C58 20 66 18 71 23" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path stroke="#1C1A17" d="M34 52L19 58L34 62Z" fill="#F2A23A" stroke-width="2.5" stroke-linejoin="round"/>
+    <ellipse cx="61" cy="62" rx="5" ry="3" fill="#F4A7B9"/>
+    <g><path stroke="#1C1A17" d="M42 50q6-8 12 0" stroke-width="3.5" fill="none" stroke-linecap="round"/><path stroke="#1C1A17" d="M14 26l3 6 6 1-5 4 1 6-5-3-5 3 1-6-5-4 6-1z" fill="#F2C94C" stroke-width="1.5" stroke-linejoin="round"/></g>
+  
+    </svg>
+</div>
+</body>
+</html>
