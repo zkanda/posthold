@@ -126,6 +126,30 @@
     clip-path: polygon(28% 0, 72% 0, 100% 28%, 100% 72%, 72% 100%, 28% 100%, 0 72%, 0 28%);
   }
 
+  /* The panel */
+  .panel-section { padding-block: 1rem 4.5rem; }
+  .shot { margin: 0; overflow: hidden; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-l); box-shadow: 0 1px 2px rgb(28 26 23 / .06), 0 12px 32px -12px rgb(28 26 23 / .22); }
+  .shot img { display: block; inline-size: 100%; block-size: auto; }
+  .shot-bar { display: flex; align-items: center; gap: 1rem; padding: .625rem 1rem; background: var(--head); border-block-end: 1px solid var(--line); }
+  .shot-dots { display: flex; gap: .375rem; }
+  .shot-dots i { inline-size: .6875rem; block-size: .6875rem; border-radius: 50%; background: var(--line); }
+  .shot-dots i:nth-child(1) { background: #E0796A; }
+  .shot-dots i:nth-child(2) { background: #E8B95A; }
+  .shot-dots i:nth-child(3) { background: #7FB069; }
+  .shot-url { flex: 0 1 22rem; margin-inline: auto; padding: .1875rem .75rem; font-size: .875rem; color: var(--muted); text-align: center; background: var(--code); border-radius: 999px; }
+  .shot-main { box-shadow: 0 1px 2px rgb(28 26 23 / .06), 0 24px 60px -20px rgb(29 91 158 / .35); }
+  .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(30rem, 100%), 1fr)); gap: 2.5rem 1.75rem; margin-block-start: 1.25rem; }
+  .shot-tile { margin: 0; display: flex; flex-direction: column; gap: .875rem; }
+  .shot-tile figcaption { font-size: 1.0625rem; color: var(--soft); }
+  .shot-tile figcaption strong { color: var(--fg); }
+  @media (prefers-color-scheme: dark) {
+    .shot, .shot-main { box-shadow: 0 1px 2px rgb(0 0 0 / .4), 0 20px 48px -16px rgb(0 0 0 / .7); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .shot-tile .shot { transition: transform .2s, box-shadow .2s; }
+    .shot-tile:hover .shot { transform: translateY(-3px); }
+  }
+
   /* Mail-in-a-Box */
   .band-section { padding-block: 4rem; background: var(--card); border-block: 1px solid var(--line); }
   .table-scroll { overflow-x: auto; }
@@ -189,6 +213,8 @@
     .hero { padding-block: 2.5rem; }
     .hero-art .pigeon { inline-size: 14rem; block-size: 14rem; padding: 1.5rem; }
     .section, .band-section, .install { padding-block: 3rem; }
+    .panel-section { padding-block: 0 3rem; }
+    .shot-bar { padding: .5rem .75rem; }
     /* One line of header: the page is short enough to scroll. */
     .site-nav { display: none; }
     /* All three columns fit, wrapped, instead of scrolling sideways. */

@@ -10,6 +10,9 @@ The home page: plain HTML and CSS, no build step. Posthold serves it as the
 - `og-image.png`: the 1200 × 630 link preview, a screenshot of `og.html`.
   `og.html` is its source and is not deployed.
 - `robots.txt`, `sitemap.xml`: for search engines.
+- `screenshots/`: the panel's pages, rendered from its templates with sample
+  data for example.org, in light and dark, as WebP (2× for the large one).
+  Take new ones when a page's look changes.
 - Fonts: the panel's, from `assets/fonts/`, copied in at deploy so there is
   one copy in the repository. SIL Open Font License 1.1.
 
