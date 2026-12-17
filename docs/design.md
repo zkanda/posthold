@@ -1,6 +1,6 @@
 # Posthold: design
 
-> Exported from the design doc (https://claude.ai/artifact/Ah1bP6yYGA9tZwnoBC5Fxi), revision 98. The doc is the working copy.
+> Moved here from the claude.ai design doc (revision 98) on 17 December 2026. This file is now the working copy: change it in the same pull request as the code it describes.
 
 Dec 16, 2026 · @Zakatell
 
@@ -64,14 +64,14 @@ One typed file, `/etc/posthold/posthold.toml`, is the desired state, and `postho
 #[serde(deny_unknown_fields)]
 struct Config {
     hostname: Fqdn,          // mail.example.com
-    ipv4: Ipv4Addr,
-    ipv6: Option<Ipv6Addr>,
-    admin_email: EmailAddress,
+    ipv4: PublicIpv4,
+    admin_email: Email,
     domains: Vec<Fqdn>,      // first one is the primary domain
-    secondary_ns: Vec<Secondary>,
     backup: Backup,          // local copy, optional S3 bucket
 }
 ```
+
+IPv6 and external secondary nameservers are planned and not yet in `Config`.
 
 | Boundary | Type source | Wire | Checked when |
 | --- | --- | --- | --- |
@@ -81,7 +81,7 @@ struct Config {
 | Posthold → Knot records | `Record` / `Rdata` (Posthold) | Knot control socket (`knotc` transaction) | Compile time; commit or abort as one unit |
 | Stalwart → Knot records | Stalwart's `dns-update` crate | RFC 2136 update with TSIG | Knot ACL limits record types |
 | Posthold → firewall | `Ruleset` (Posthold) | `nft -f` | Compile time + `nft -c` |
-| Checks → admin | `CheckReport` (Posthold) | CLI table and nightly email | Compile time |
+| Checks → admin | One line per check: `ok`, `FAIL`, `warn`, `wait` or `info` | CLI output | Run time |
 
 Stalwart's management types are generated Rust (`crates/registry/src/schema/structs.rs`, marked auto-generated), and the server deserializes those same structs. Posthold depends on that crate at the exact git tag of the Stalwart binary it installs, so a field Stalwart renames breaks the Posthold build, not a live server. As a result, every Posthold release supports exactly one Stalwart version.
 
@@ -145,6 +145,8 @@ The field test on 16 December 2026 used a Hetzner Cloud server running Debian 13
 
 A second test rebuilt the same server and installed v0.0.4 from scratch, with the delegation already in place. Knot listened on port 53 with no manual help. The Let’s Encrypt certificate arrived 22 seconds after install, against 40 minutes in the first test, and both DKIM keys were active within about 15 seconds, against 1 hour 40 minutes. Delegating before install is what made the difference. Two more findings came out of it: `postmaster@` did not exist, although DMARC, TLS-RPT and the CAA `iodef` all point to it; and Stalwart still advertised POP3, fixed as above.
 
+A third test on 17 December 2026 upgraded the same server from v0.0.4 to v0.0.6 and turned on everything since: `posthold serve`, websites, the local backup and DNSSEC at the registrar. The DS record reached `.org` 10 minutes after it was saved at Porkbun, and 1.1.1.1, 8.8.8.8 and Quad9 then validated the zone. Stalwart logged the browser's public address for a webmail login through `posthold serve` (`remoteIp` on the https listener), so the PROXY v2 header works. The website certificate failed: Stalwart’s CAA record allowed only its own ACME account. v0.0.7 moved CAA to Posthold (DNS with Knot, below). The first order after the new record still failed, because Let’s Encrypt had cached the old record from an order a minute earlier (TTL 300 seconds); the next order, after the TTL, was issued. `apply` orders right after it changes CAA, so this repeats only when another order ran in the previous five minutes, and the hourly retry recovers.
+
 `apply` now keeps `postmaster@` each domain as a mailing list forwarding to `admin_email`. Stalwart 1.3.0 does not rewrite the envelope sender, so forwarded mail fails SPF at the admin’s mailbox and arrives only if its sender signed it with DKIM; Gmail’s and Microsoft’s reports are signed. Spam sent to `postmaster@` is forwarded from the server’s IP. A local postmaster mailbox avoids both, at the cost of one more mailbox to read; forwarding was chosen.
 
 ## DNS with Knot
@@ -153,13 +155,13 @@ Knot is authoritative for every hosted domain, and no one edits zone files. Post
 
 | Writer | Channel | Record types | Records |
 | --- | --- | --- | --- |
-| Posthold | Control socket | SOA, NS, A, AAAA, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname; CAA; `_acme-challenge` TXT while a website certificate is ordered |
+| Posthold | Control socket | SOA, NS, A, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname; CAA; `_acme-challenge` TXT while a website certificate is ordered |
 | Stalwart | RFC 2136, TSIG key `stalwart` | MX, TXT, CNAME, SRV, TLSA | MX, SPF, DKIM (RSA and Ed25519), DMARC, TLS-RPT, MTA-STS, `autoconfig`, `autodiscover`, client-setup TXT, SRV, TLSA |
 | Knot | Itself | DNSKEY, RRSIG, NSEC3, CDS, CDNSKEY | DNSSEC |
 
 Posthold owns each zone’s CAA record: `iodef` to `postmaster@`, and one `issue` per ACME account that orders certificates in the zone, pinned by `accounturi`. Stalwart’s account comes from its registry; Posthold registers its own before it writes the record. Until every account is registered the record holds `iodef` only, so no first order is refused. When Stalwart wrote CAA, it pinned only its own account, and Let’s Encrypt refused every website certificate.
 
-Each domain is a Stalwart `Domain` with `dnsManagement: Automatic`, `publishRecords` set to every record type Stalwart offers, and `dnsServerId` pointing at a single `DnsServer::Tsig` (Knot on `127.0.0.1:53`, `hmac-sha256`). Stalwart then publishes the records, keeps them in sync with its config, and rotates DKIM keys once each new key is visible in DNS.
+Each domain is a Stalwart `Domain` with `dnsManagement: Automatic`, `publishRecords` set to every record type Stalwart offers except CAA, and `dnsServerId` pointing at a single `DnsServer::Tsig` (Knot on `127.0.0.1:53`, `hmac-sha256`). Stalwart then publishes the records, keeps them in sync with its config, and rotates DKIM keys once each new key is visible in DNS.
 
 The Knot settings Posthold renders, simplified:
 
@@ -196,7 +198,7 @@ DNSSEC decisions:
 - **CDS and CDNSKEY always published**, so registries that read them can pick up the DS record without the admin.
 - **The zone lives in Knot's journal** (`journal-content: all`, `zonefile-sync: -1`). Every change arrives as an update, so a zone file would be a second copy that can drift.
 
-Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. An external secondary is added through `secondary_ns` in `posthold.toml`. Knot then sends it NOTIFY and serves it zone transfers (AXFR/IXFR) authenticated with TSIG.
+Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. Both names are one machine, so when it is down every hosted domain stops resolving, and senders eventually bounce mail instead of queueing it. An external secondary is planned: a `secondary_ns` list in `posthold.toml`, with Knot sending it NOTIFY and serving it zone transfers (AXFR/IXFR) authenticated with TSIG.
 
 ## Mail with Stalwart
 
@@ -225,26 +227,29 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 
 ### Status checks
 
-`posthold check` runs on demand and nightly, from a systemd timer. Each check is a variant of one Rust enum and returns a typed `Ok`, `Warn` or `Fail`, with the exact fix. Failures are emailed to `admin_email` through the server's own SMTP. Posthold shows the same results in its panel.
+`posthold check` runs on demand. It prints one line per check, `ok`, `FAIL`, `warn`, `wait` or `info`, followed by the component and, for a failure, the fix; it exits non-zero when any check fails. Planned: a nightly systemd timer that emails failures to `admin_email` through the server's own SMTP, as Mail-in-a-Box's daily status mail does, and the same results in the panel.
 
-| Check | Fails when |
-| --- | --- |
-| Reverse DNS | The PTR record for `ipv4` or `ipv6` is not the hostname |
-| Outbound port 25 | The server cannot open an SMTP connection to the outside |
-| Blocklists | The server IP is listed on a DNS blocklist |
-| Delegation | The parent zone's NS or glue records differ from what Posthold serves |
-| DS record | The DS record at the parent does not match Knot's key |
-| Secondaries | A configured secondary serves an older SOA serial |
-| Published records | Public resolvers return different MX, SPF, DKIM, DMARC, MTA-STS or TLSA records than Stalwart intends |
-| Knot | Knot does not answer SOA over UDP and TCP on port 53 for each zone |
-| DKIM keys | A domain has no active or pending key; a pending key prints a wait line, not a failure |
-| Hostname | The system hostname differs from `hostname` in `posthold.toml` |
-| Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served |
-| Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule |
-| Drift | Stalwart's registry differs from `posthold.toml` |
-| Disk | The data volume is more than 85% full |
-| Websites | `posthold serve` or the renewal timer is not running, the hostname does not reach Stalwart through port 443, a site does not answer, or port 80 does not redirect |
-| CAA | A zone’s CAA record differs from the ACME accounts Posthold pins |
+| Check | Fails when | State |
+| --- | --- | --- |
+| Types | Stalwart sends a property the pinned `registry` crate does not know | Built |
+| Published records | Knot does not serve an RRset Stalwart intends, or one of Posthold's own records | Built |
+| Knot | Knot does not answer SOA over UDP and TCP on port 53 for each zone | Built |
+| DNSSEC | A zone has no CDS record; otherwise `check` prints the DS record for the registrar | Built |
+| CAA | A zone’s CAA record differs from the ACME accounts Posthold pins | Built |
+| Drift | Stalwart's registry differs from `posthold.toml`: postmaster forwarding, advertised services, stale SRV records | Built |
+| DKIM keys | A domain has no active or pending key; a pending key prints a wait line, not a failure | Built |
+| Hostname | The system hostname or `/etc/hosts` differs from `hostname` in `posthold.toml` | Built |
+| Websites | `posthold serve` or the renewal timer is not running, the hostname does not reach Stalwart through port 443, a site does not answer, or port 80 does not redirect | Built |
+| Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
+| Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
+| Firewall | The nftables ruleset is not loaded | Built |
+| Reverse DNS | The PTR record for `ipv4` is not the hostname | Planned; install's preflight reports it |
+| Outbound port 25 | The server cannot open an SMTP connection to the outside | Planned; install's preflight checks it |
+| Blocklists | The server IP is listed on a DNS blocklist | Planned |
+| Delegation | The parent zone's NS or glue records differ from what Posthold serves | Planned |
+| DS record | The DS record at the parent does not match Knot's key | Planned |
+| Secondaries | A configured secondary serves an older SOA serial | Planned, with secondaries |
+| Disk | The data volume is more than 85% full | Planned |
 
 ### Backups
 
@@ -390,8 +395,8 @@ Still open:
 - [ ] Does `preserve_hostname` keep the hostname across a reboot on Hetzner Cloud?
 - [ ] Is Stalwart’s 60 second `dns.record-propagation-timeout` enough for ACME validations right after delegation?
 - [ ] Does Stalwart’s OAuth sign-in tell the panel that a user is an admin?
-- [ ] Does `mail.posthold.org` get its certificates by DNS-01? The bootstrap source says so; the live server is not checked.
-- [ ] Does Stalwart take the client IP from a PROXY v2 header on a loopback https listener? It accepts the header, since connections through the daemon succeed, but no log line has shown a client address yet.
+- [x] Does `mail.posthold.org` get its certificates by DNS-01? Yes: Stalwart holds a Let’s Encrypt certificate for `*.posthold.org`, and wildcards are only issued by DNS-01.
+- [x] Does Stalwart take the client IP from a PROXY v2 header on a loopback https listener? Yes: a webmail login through the daemon logged the browser’s public address (17 December 2026).
 
 Risks:
 
