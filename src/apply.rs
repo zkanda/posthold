@@ -958,10 +958,7 @@ pub fn web(cfg: &Config) -> Result<()> {
         system::systemctl(&["enable", "posthold-serve"])?;
         system::systemctl(&["restart", "posthold-serve"])?;
         println!("web: posthold serve {} on ports 443 and 80", if active { "restarted" } else { "started" });
-    } else if !serve_reads_current_config() {
-        system::systemctl(&["restart", "posthold-serve"])?;
-        println!("web: posthold serve restarted to read the changed {}", paths::CONFIG);
-    } else {
+    } else if !restart_serve_if_stale()? {
         // Routes and certificates may have changed: a reload is cheap.
         system::systemctl(&["reload", "posthold-serve"])?;
         if issued {
@@ -984,6 +981,20 @@ fn serve_reads_current_config() -> bool {
     let Ok(pid) = system::run("systemctl", &["show", "--property=MainPID", "--value", "posthold-serve"]) else { return false };
     let seen = std::fs::read(format!("/proc/{}/root{}", pid.trim(), paths::CONFIG));
     matches!((seen, std::fs::read(paths::CONFIG)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Restarts a running `posthold serve` that reads an older `posthold.toml`
+/// than root's (see [`serve_reads_current_config`]). Run after anything
+/// that saves the file. `true` when it restarted it; a stopped daemon is
+/// left to [`web`].
+pub fn restart_serve_if_stale() -> Result<bool> {
+    let active = system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok();
+    if !active || serve_reads_current_config() {
+        return Ok(false);
+    }
+    system::systemctl(&["restart", "posthold-serve"])?;
+    println!("web: posthold serve restarted to read the changed {}", paths::CONFIG);
+    Ok(true)
 }
 
 /// Orders missing or due certificates and says what happened.

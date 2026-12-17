@@ -196,6 +196,7 @@ pub fn setup(cfg: &Config) -> Result<()> {
     let cfg = Config { backup: Backup { s3: Some(target), ..cfg.backup.clone() }, ..cfg.clone() };
     cfg.save()?;
     apply::system_files(&cfg)?;
+    apply::restart_serve_if_stale()?;
     println!("\nKeep the bucket's keys with the repository password, outside this server: a restore needs both.\n");
     run(&cfg)
 }
