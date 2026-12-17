@@ -404,7 +404,7 @@ fn handoff(cfg: &Config) -> Result<()> {
     println!("  Add it 24 to 48 hours after the nameserver change, once `posthold check` passes.");
     println!("  Sooner, resolvers still using the old nameservers would reject the domain.");
     println!("  Keep {}: its keys must match the DS record.", paths::KNOT_STORAGE);
-    for zone in &cfg.domains {
+    for zone in cfg.zones() {
         match Knot.ds(zone) {
             Some(ds) => println!("    {zone}: {ds}"),
             None => println!("    {zone}: not ready yet; `posthold check` prints it"),
@@ -447,7 +447,7 @@ fn handoff(cfg: &Config) -> Result<()> {
 pub(crate) fn print_delegation(cfg: &Config) {
     let ns1 = cfg.hostname.child("ns1");
     let ns2 = cfg.hostname.child("ns2");
-    for zone in &cfg.domains {
+    for zone in cfg.zones() {
         println!("  {zone}");
         if ns1.is_in(zone) {
             println!("    glue records: {ns1} -> {ip}, {ns2} -> {ip}", ip = cfg.ipv4);

@@ -137,7 +137,8 @@ pub fn ensure(cfg: &Config) -> Vec<(Fqdn, Outcome)> {
             }
         };
         for plan in due {
-            let outcome = match issue(&account, &plan).await.and_then(|(chain, key)| store(&plan.domain, &chain, &key)) {
+            let zone = cfg.zone_of(&plan.domain).unwrap_or(&plan.domain).clone();
+            let outcome = match issue(&account, &plan, &zone).await.and_then(|(chain, key)| store(&plan.domain, &chain, &key)) {
                 Ok(info) => Outcome::Issued(info),
                 Err(e) => Outcome::Failed(e),
             };
@@ -147,10 +148,13 @@ pub fn ensure(cfg: &Config) -> Vec<(Fqdn, Outcome)> {
     out
 }
 
-/// Whether resolvers already send `domain`'s queries to this server's Knot.
-fn delegated(cfg: &Config, domain: &Fqdn) -> bool {
+/// Whether resolvers already send `domain`'s queries to this server's Knot:
+/// the NS records of the zone that serves it. A subdomain in its parent's
+/// zone has none of its own.
+pub(crate) fn delegated(cfg: &Config, domain: &Fqdn) -> bool {
     let ns1 = cfg.hostname.child("ns1").to_string();
-    dns::ns(domain.as_str()).is_ok_and(|ns| ns.contains(&ns1))
+    let zone = cfg.zone_of(domain).unwrap_or(domain);
+    dns::ns(zone.as_str()).is_ok_and(|ns| ns.contains(&ns1))
 }
 
 /// The stored account, for the directory in use.
@@ -219,7 +223,8 @@ async fn account() -> Result<Account> {
 
 /// One order: a TXT record per name, then the certificate. The records are
 /// removed again whether or not the order succeeds.
-async fn issue(account: &Account, plan: &CertPlan) -> Result<(String, String)> {
+/// `zone` is the zone that serves the plan's names, where the DNS-01 records go.
+async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(String, String)> {
     let ids: Vec<Identifier> = plan.names.iter().map(|n| Identifier::Dns(n.to_string())).collect();
     let mut order = account.new_order(&NewOrder::new(&ids)).await.map_err(|e| e.to_string())?;
     let mut records = Vec::new();
@@ -234,7 +239,7 @@ async fn issue(account: &Account, plan: &CertPlan) -> Result<(String, String)> {
             }
             let mut challenge = auth.challenge(ChallengeType::Dns01).ok_or("Let's Encrypt offered no DNS-01 challenge")?;
             let owner = format!("_acme-challenge.{}", challenge.identifier());
-            Knot.set_txt(&plan.domain, &owner, 60, &challenge.key_authorization().dns_value())?;
+            Knot.set_txt(zone, &owner, 60, &challenge.key_authorization().dns_value())?;
             records.push(owner);
             challenge.set_ready().await.map_err(|e| e.to_string())?;
         }
@@ -249,7 +254,7 @@ async fn issue(account: &Account, plan: &CertPlan) -> Result<(String, String)> {
     }
     .await;
     for owner in records {
-        let _ = Knot.remove(&plan.domain, &owner, "TXT");
+        let _ = Knot.remove(zone, &owner, "TXT");
     }
     result
 }

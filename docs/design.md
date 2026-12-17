@@ -154,6 +154,8 @@ A third test on 17 December 2026 upgraded the same server from v0.0.4 to v0.0.6 
 
 Knot is authoritative for every hosted domain, and no one edits zone files. Posthold writes its own records through Knot's control socket, in one transaction per zone. Stalwart writes its records as RFC 2136 updates signed with its TSIG key, and Knot's ACL limits that key to the record types Stalwart owns. In the prototype, the ACL refused an A record from Stalwart's key (NOTAUTH) and accepted TXT.
 
+**One zone per registered domain.** A hosted domain inside another hosted domain, such as `box.example.org` beside `example.org`, gets no zone of its own: its records go into the parent's zone (`Config::zones`, `Config::zone_of`). A subdomain has no registrar, so a separate zone would be reached only through NS and DS records in the parent, and resolvers would otherwise read the parent's records for it and never see its MX, SPF or DKIM. Mail-in-a-Box does the same, and its box name is usually such a domain. Stalwart's domain for the subdomain gets `origin` set to the parent, so its RFC 2136 updates go there. Delegation, DS and SOA checks, DNS-01 records and backups all use the zone.
+
 | Writer | Channel | Record types | Records |
 | --- | --- | --- | --- |
 | Posthold | Control socket | SOA, NS, A, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname; CAA; `_acme-challenge` TXT while a website certificate is ordered |

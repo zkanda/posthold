@@ -387,6 +387,19 @@ impl Config {
     pub fn primary(&self) -> &Fqdn {
         &self.domains[0]
     }
+
+    /// The DNS zones Knot serves: each hosted domain that is not inside
+    /// another. A domain inside another, such as `box.example.org` beside
+    /// `example.org`, is served from its parent's zone, as Mail-in-a-Box
+    /// does: a subdomain has no registrar to delegate it.
+    pub fn zones(&self) -> impl Iterator<Item = &Fqdn> {
+        self.domains.iter().filter(|d| !self.domains.iter().any(|p| p != *d && d.is_in(p)))
+    }
+
+    /// The zone that serves `name`, if a hosted zone contains it.
+    pub fn zone_of(&self, name: &Fqdn) -> Option<&Fqdn> {
+        self.zones().find(|z| name.is_in(z))
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +411,19 @@ mod tests {
         let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
         cfg.admin_email = super::Email::try_from(format!("PostMaster@{}", cfg.domains[0])).unwrap();
         assert!(cfg.validate().unwrap_err().contains("forward to itself"));
+    }
+
+    #[test]
+    fn a_subdomain_is_served_from_its_parents_zone() {
+        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let name = |s: &str| super::Fqdn::try_from(s.to_string()).unwrap();
+        cfg.domains = vec![name("example.org"), name("box.example.org"), name("example.net"), name("notexample.org")];
+        let zones: Vec<&str> = cfg.zones().map(|z| z.as_str()).collect();
+        assert_eq!(zones, ["example.org", "example.net", "notexample.org"]);
+        assert_eq!(cfg.zone_of(&name("box.example.org")).map(|z| z.as_str()), Some("example.org"));
+        assert_eq!(cfg.zone_of(&name("www.box.example.org")).map(|z| z.as_str()), Some("example.org"));
+        assert_eq!(cfg.zone_of(&name("notexample.org")).map(|z| z.as_str()), Some("notexample.org"));
+        assert_eq!(cfg.zone_of(&name("example.com")), None);
     }
 
     #[test]
