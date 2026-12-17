@@ -18,6 +18,9 @@ request renames that section to the new version.
 - `backup setup` restarts `posthold serve` itself after saving `posthold.toml`.
 - The README is for newcomers; the operator's detail moved to `docs/guide.md`.
 
+### Security
+- Stalwart 1.3.1: trace logs no longer hold credentials, Sieve `:regex` can no longer take time quadratic in the message size, mail with no From header and no DMARC author domain is rejected, and MTA-STS certificate checking is fixed.
+
 ## [0.0.12] - 2026-12-17
 
 ### Fixed

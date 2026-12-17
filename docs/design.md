@@ -87,7 +87,7 @@ Stalwart's management types are generated Rust (`crates/registry/src/schema/stru
 
 The prototype found four rules for using the crate:
 
-- **Rust 1.98 or newer.** Stalwart 1.3.0's dependencies need it.
+- **Rust 1.98 or newer.** Stalwart 1.3.1's dependencies need it.
 - **Parse from JSON text, not from a parsed value.** Dates, IP addresses and ids deserialize from borrowed strings, so `serde_json::from_value` fails and `from_str` works.
 - **Strip server-set properties before a create.** The types carry `createdAt` and `credentialId`, which Stalwart refuses in a create ("Cannot modify server set property").
 - **Build without the `enterprise` feature.** The release binary sends three enterprise-only fields (`memberTenantId`, `directoryId`, `allowScimProvisioning`). Posthold leaves them at their defaults and never writes them, and the drift check lists them separately instead of failing.

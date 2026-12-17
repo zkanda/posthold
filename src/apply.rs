@@ -711,7 +711,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
     panel_client(cfg, &s)?;
 
     // postmaster@ each domain: required by RFC 5321, and where DMARC, TLS-RPT
-    // and CAA reports go. A list forwarding to admin_email. Stalwart 1.3.0 does
+    // and CAA reports go. A list forwarding to admin_email. Stalwart 1.3.1 does
     // not rewrite the envelope sender (no SRS), so forwarded mail fails SPF at
     // the admin's mailbox and arrives only if its sender signed it with DKIM.
     let domains = s.get::<Domain>("Domain")?;

@@ -1155,7 +1155,7 @@ dependencies = [
 [[package]]
 name = "event_macro"
 version = "1.0.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.0#0457bd74453630e61a9ade49e5587e3aa889119c"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -2092,8 +2092,8 @@ dependencies = [
 
 [[package]]
 name = "jmap-tools"
-version = "1.3.0"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.0#0457bd74453630e61a9ade49e5587e3aa889119c"
+version = "1.3.1"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
 dependencies = [
  "serde",
  "serde_json",
@@ -3134,8 +3134,8 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "registry"
-version = "1.3.0"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.0#0457bd74453630e61a9ade49e5587e3aa889119c"
+version = "1.3.1"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
 dependencies = [
  "ahash",
  "compact_str",
@@ -3945,8 +3945,8 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smtp-report"
-version = "1.3.0"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.0#0457bd74453630e61a9ade49e5587e3aa889119c"
+version = "1.3.1"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
 dependencies = [
  "flate2",
  "hashify",
@@ -4391,8 +4391,8 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trc"
-version = "1.3.0"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.0#0457bd74453630e61a9ade49e5587e3aa889119c"
+version = "1.3.1"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
 dependencies = [
  "ahash",
  "compact_str",
@@ -4431,8 +4431,8 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "types"
-version = "1.3.0"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.0#0457bd74453630e61a9ade49e5587e3aa889119c"
+version = "1.3.1"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
 dependencies = [
  "blake3",
  "compact_str",
@@ -4549,8 +4549,8 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utils"
-version = "1.3.0"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.0#0457bd74453630e61a9ade49e5587e3aa889119c"
+version = "1.3.1"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
 dependencies = [
  "ahash",
  "arcstr",
