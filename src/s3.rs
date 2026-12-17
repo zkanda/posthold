@@ -137,7 +137,8 @@ impl<'a> Bucket<'a> {
         let endpoint = self.target.endpoint.to_string();
         let endpoint = endpoint.trim_end_matches('/');
         let host = endpoint.split_once("://").map_or(endpoint, |(_, h)| h);
-        let path = if key.is_empty() { format!("/{}", self.target.bucket) } else { format!("/{}/{}", self.target.bucket, encode(key, false)) };
+        let path =
+            if key.is_empty() { format!("/{}", self.target.bucket) } else { format!("/{}/{}", self.target.bucket, encode(key, false)) };
         let query = canonical_query(query);
         let payload = body.unwrap_or("");
         let payload_hash = hex(&Sha256::digest(payload.as_bytes()));
@@ -145,7 +146,8 @@ impl<'a> Bucket<'a> {
         let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
         let date = &amz_date[..8];
 
-        let mut headers = vec![("host", host.to_string()), ("x-amz-content-sha256", payload_hash.clone()), ("x-amz-date", amz_date.clone())];
+        let mut headers =
+            vec![("host", host.to_string()), ("x-amz-content-sha256", payload_hash.clone()), ("x-amz-date", amz_date.clone())];
         if body.is_some() {
             // Required on object lock, lifecycle and retention writes.
             headers.push(("content-md5", base64::engine::general_purpose::STANDARD.encode(Md5::digest(payload.as_bytes()))));

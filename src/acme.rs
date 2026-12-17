@@ -12,7 +12,10 @@ use crate::{
     paths, system,
     web::{self, CertPlan},
 };
-use instant_acme::{Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder, Order, OrderStatus, Problem, RetryPolicy};
+use instant_acme::{
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder, Order, OrderStatus,
+    Problem, RetryPolicy,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 
@@ -207,7 +210,8 @@ async fn account() -> Result<Account> {
     }
     // No contact address: Let's Encrypt no longer sends expiry mail, and `check` reports expiry.
     let new = NewAccount { contact: &[], terms_of_service_agreed: true, only_return_existing: false };
-    let (account, credentials) = builder().map_err(|e| e.to_string())?.create(&new, directory.clone(), None).await.map_err(|e| e.to_string())?;
+    let (account, credentials) =
+        builder().map_err(|e| e.to_string())?.create(&new, directory.clone(), None).await.map_err(|e| e.to_string())?;
     let text = serde_json::to_string(&StoredAccount { directory, credentials }).map_err(|e| e.to_string())?;
     system::write_file(paths::ACME_ACCOUNT, &text, 0o600, system::ROOT)?;
     Ok(account)

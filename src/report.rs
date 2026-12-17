@@ -6,15 +6,7 @@
 //! The mail goes through Stalwart as Posthold's administrator, over JMAP, so
 //! it is DKIM-signed like any other mail from this server.
 
-use crate::{
-    apply,
-    config::Config,
-    findings::Report,
-    panel,
-    paths,
-    stalwart::Stalwart,
-    system,
-};
+use crate::{apply, config::Config, findings::Report, panel, paths, stalwart::Stalwart, system};
 use serde_json::{Value, json};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -38,7 +30,10 @@ pub fn run(cfg: &Config) -> Result<()> {
     } else {
         (
             format!("{host}: {} problem(s)", found.len()),
-            format!("`posthold check` on {host} found:\n\n{}\n\nRun `posthold check` on the server for the full report.\n", found.join("\n")),
+            format!(
+                "`posthold check` on {host} found:\n\n{}\n\nRun `posthold check` on the server for the full report.\n",
+                found.join("\n")
+            ),
         )
     };
     send(cfg, &subject, &body)?;
@@ -87,12 +82,16 @@ fn send(cfg: &Config, subject: &str, body: &str) -> Result<()> {
     let identity = match find(&identities[0]["list"], |i| i["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(&from))) {
         Some(i) => i["id"].as_str().unwrap_or_default().to_string(),
         None => {
-            let created = s.call(json!([["Identity/set", {"accountId": account, "create": {"p": {"name": "Posthold", "email": from}}}, "0"]]))?;
+            let created =
+                s.call(json!([["Identity/set", {"accountId": account, "create": {"p": {"name": "Posthold", "email": from}}}, "0"]]))?;
             created[0]["created"]["p"]["id"].as_str().ok_or_else(|| format!("Identity/set: {}", created[0]["notCreated"]))?.to_string()
         }
     };
     let mailboxes = s.call(json!([["Mailbox/get", {"accountId": account, "properties": ["role"]}, "0"]]))?;
-    let sent = find(&mailboxes[0]["list"], |m| m["role"] == "sent").and_then(|m| m["id"].as_str()).ok_or("the administrator's account has no Sent mailbox")?.to_string();
+    let sent = find(&mailboxes[0]["list"], |m| m["role"] == "sent")
+        .and_then(|m| m["id"].as_str())
+        .ok_or("the administrator's account has no Sent mailbox")?
+        .to_string();
 
     let message = mail_builder::MessageBuilder::new()
         .from(("Posthold", from.as_str()))
@@ -105,7 +104,8 @@ fn send(cfg: &Config, subject: &str, body: &str) -> Result<()> {
     let mut mailbox_ids = serde_json::Map::new();
     mailbox_ids.insert(sent, Value::Bool(true));
     let imported = s.call(json!([["Email/import", {"accountId": account, "emails": {"m": {"blobId": blob, "mailboxIds": mailbox_ids, "keywords": {"$seen": true}}}}, "0"]]))?;
-    let email = imported[0]["created"]["m"]["id"].as_str().ok_or_else(|| format!("Email/import: {}", imported[0]["notCreated"]))?.to_string();
+    let email =
+        imported[0]["created"]["m"]["id"].as_str().ok_or_else(|| format!("Email/import: {}", imported[0]["notCreated"]))?.to_string();
 
     let submitted = s.call(json!([["EmailSubmission/set", {"accountId": account, "create": {"s": {
         "identityId": identity,
@@ -138,7 +138,13 @@ mod tests {
     #[test]
     fn problems_are_failures_warnings_and_why_check_stopped() {
         let p = problems(&report("3", Level::Warn));
-        assert_eq!(p, ["FAIL web: example.org: certificate for example.org, 3 days left; renewal is failing", "warn backup: no off-site copy; run `posthold backup setup`"]);
+        assert_eq!(
+            p,
+            [
+                "FAIL web: example.org: certificate for example.org, 3 days left; renewal is failing",
+                "warn backup: no off-site copy; run `posthold backup setup`"
+            ]
+        );
         let mut stopped = Report::default();
         stopped.error = Some("JMAP request failed: connection refused".into());
         assert_eq!(problems(&stopped), ["error: JMAP request failed: connection refused"]);

@@ -237,15 +237,18 @@ fn load(provider: &Arc<CryptoProvider>) -> Result<Loaded> {
 
 fn certified_key(domain: &Fqdn, provider: &CryptoProvider) -> Result<Arc<CertifiedKey>> {
     let (crt, key) = acme::files(domain);
-    let chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_file_iter(&crt).map_err(|e| format!("{crt}: {e}"))?.collect::<std::result::Result<_, _>>().map_err(|e| format!("{crt}: {e}"))?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&crt)
+        .map_err(|e| format!("{crt}: {e}"))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| format!("{crt}: {e}"))?;
     let key = PrivateKeyDer::from_pem_file(&key).map_err(|e| format!("{key}: {e}"))?;
     CertifiedKey::from_der(chain, key, provider).map(Arc::new).map_err(|e| e.to_string())
 }
 
 /// A throwaway certificate for `plan`, made fresh on each load.
 fn self_signed(plan: &CertPlan, provider: &CryptoProvider) -> Result<Arc<CertifiedKey>> {
-    let mut params = rcgen::CertificateParams::new(plan.names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    let mut params =
+        rcgen::CertificateParams::new(plan.names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
     params.distinguished_name.push(rcgen::DnType::CommonName, plan.domain.as_str());
     let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
     let cert = params.self_signed(&key).map_err(|e| e.to_string())?;

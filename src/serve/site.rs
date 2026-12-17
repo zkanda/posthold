@@ -1,6 +1,9 @@
 //! The HTTP side of `posthold serve`, after TLS: an axum router per route.
 
-use crate::{config::Fqdn, web::{Route, Routes}};
+use crate::{
+    config::Fqdn,
+    web::{Route, Routes},
+};
 use axum::{
     Router,
     body::Body,
@@ -88,9 +91,15 @@ fn default_page(domain: &Fqdn) -> Html<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hidden, https, http};
-    use crate::{config::Fqdn, web::{Route, Routes}};
-    use axum::{body::Body, http::{Request, StatusCode, header}};
+    use super::{hidden, http, https};
+    use crate::{
+        config::Fqdn,
+        web::{Route, Routes},
+    };
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
     use std::sync::Arc;
     use tower::ServiceExt;
 

@@ -8,7 +8,10 @@
 //! and writes it through the same typed Stalwart interface as `posthold apply`.
 //! Passwords move as hashes: users keep their passwords, Posthold never sees them.
 
-use crate::{config::Config, stalwart::{Stalwart, id, id_str}};
+use crate::{
+    config::Config,
+    stalwart::{Stalwart, id, id_str},
+};
 use registry::{
     schema::structs::{Account, Credential, Domain, EmailAlias, MailingList, PasswordCredential, UserAccount, UserRoles},
     types::{list::List, map::Map},
@@ -181,8 +184,13 @@ pub fn migrate(cfg: &Config, s: &Stalwart, root: &str) -> Result<()> {
 
     println!(
         "migrated: {} users, {} aliases, {} messages ({:.0} msg/s), {} contacts, {} events in {:.1}s",
-        report.users, report.aliases, report.messages, report.messages as f64 / mail_secs.max(0.001),
-        report.cards, report.events, t0.elapsed().as_secs_f64()
+        report.users,
+        report.aliases,
+        report.messages,
+        report.messages as f64 / mail_secs.max(0.001),
+        report.cards,
+        report.events,
+        t0.elapsed().as_secs_f64()
     );
     for m in &report.skipped {
         println!("skipped: {m}");
@@ -234,9 +242,7 @@ fn read_users(db: &Connection) -> Result<Vec<MiabUser>> {
 /// recreated by Stalwart itself.
 fn read_aliases(db: &Connection) -> Result<Vec<(String, String, Option<String>)>> {
     let mut stmt = db.prepare("SELECT source, destination, permitted_senders FROM aliases ORDER BY id").map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?.to_lowercase(), r.get(1)?, r.get(2)?)))
-        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?.to_lowercase(), r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
     rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
 }
 

@@ -5,7 +5,10 @@
 //! way to create a zone that has no zone file: an RFC 2136 update to a zone
 //! that does not exist yet fails with SERVFAIL.
 
-use crate::{config::{Fqdn, TxtValue}, paths, system};
+use crate::{
+    config::{Fqdn, TxtValue},
+    paths, system,
+};
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
@@ -96,17 +99,31 @@ impl KnotConf {
 /// The one place rdata becomes `knotc` arguments and Knot's text.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rdata {
-    Soa { mname: Fqdn, rname: Fqdn },
+    Soa {
+        mname: Fqdn,
+        rname: Fqdn,
+    },
     Ns(Fqdn),
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
     Cname(Fqdn),
     Txt(TxtValue),
-    Mx { priority: u16, exchange: Fqdn },
-    Srv { priority: u16, weight: u16, port: u16, target: Fqdn },
+    Mx {
+        priority: u16,
+        exchange: Fqdn,
+    },
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: Fqdn,
+    },
     /// `0 <tag> "<value>"`. The value holds no spaces, so it passes through
     /// `knotc` as one argument and reads back as written.
-    Caa { tag: &'static str, value: String },
+    Caa {
+        tag: &'static str,
+        value: String,
+    },
 }
 
 impl Rdata {
@@ -171,7 +188,11 @@ impl ZoneLine {
     fn parse(line: &str) -> Option<ZoneLine> {
         let mut it = line.splitn(5, ' ');
         let (_, owner, _, rtype, rdata) = (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
-        Some(ZoneLine { owner: owner.trim_end_matches('.').to_ascii_lowercase(), rtype: rtype.to_string(), rdata: rdata.trim().to_string() })
+        Some(ZoneLine {
+            owner: owner.trim_end_matches('.').to_ascii_lowercase(),
+            rtype: rtype.to_string(),
+            rdata: rdata.trim().to_string(),
+        })
     }
 }
 
@@ -210,14 +231,13 @@ pub struct Knot;
 
 impl Knot {
     fn knotc(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new("knotc")
-            .arg("-c")
-            .arg(paths::KNOT_CONF)
-            .args(args)
-            .output()
-            .map_err(|e| format!("knotc: {e}"))?;
+        let out = Command::new("knotc").arg("-c").arg(paths::KNOT_CONF).args(args).output().map_err(|e| format!("knotc: {e}"))?;
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-        if out.status.success() && !text.starts_with("error:") { Ok(text) } else { Err(format!("knotc {}: {}", args.join(" "), text.trim())) }
+        if out.status.success() && !text.starts_with("error:") {
+            Ok(text)
+        } else {
+            Err(format!("knotc {}: {}", args.join(" "), text.trim()))
+        }
     }
 
     /// Writes `knot.conf` if it changed, after `knotc conf-check` accepts it,

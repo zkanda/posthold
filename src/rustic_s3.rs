@@ -56,7 +56,8 @@ impl S3Repo {
             // as long as rustic_backend's 10-minute request limit.
             .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(120)).with_io_timeout(Duration::from_secs(600)));
         let _guard = runtime().enter();
-        let op = opendal::blocking::Operator::new(op).map_err(|e| err("Opening the S3 bucket `{path}` failed.", &target.bucket.to_string(), e))?;
+        let op = opendal::blocking::Operator::new(op)
+            .map_err(|e| err("Opening the S3 bucket `{path}` failed.", &target.bucket.to_string(), e))?;
         Ok(Self { op, location: format!("s3:{}/{}{root}", target.endpoint, target.bucket) })
     }
 
@@ -86,14 +87,19 @@ impl ReadBackend for S3Repo {
         }
         let dir = format!("{}/", tpe.dirname());
         let mut found = Vec::new();
-        for entry in self.op.lister_options(&dir, ListOptions { recursive: true, ..Default::default() }).map_err(|e| err("Listing `{path}` failed.", &dir, e))? {
+        for entry in self
+            .op
+            .lister_options(&dir, ListOptions { recursive: true, ..Default::default() })
+            .map_err(|e| err("Listing `{path}` failed.", &dir, e))?
+        {
             let entry = entry.map_err(|e| err("Listing `{path}` failed.", &dir, e))?;
             if !entry.metadata().is_file() {
                 continue;
             }
             if let Some(id) = Id::parse_some(entry.name(), tpe) {
                 let size = u32::try_from(entry.metadata().content_length()).map_err(|e| {
-                    RusticError::with_source(ErrorKind::Backend, "`{path}` is too large for a repository file.", e).attach_context("path", entry.path().to_string())
+                    RusticError::with_source(ErrorKind::Backend, "`{path}` is too large for a repository file.", e)
+                        .attach_context("path", entry.path().to_string())
                 })?;
                 found.push((id, size));
             }

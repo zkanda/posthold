@@ -110,7 +110,11 @@ mod tests {
         use rustls::{ClientConfig, ClientConnection, RootCertStore, pki_types::ServerName};
         use std::sync::Arc;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(RootCertStore::empty()).with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
         let mut config = config;
         config.enable_sni = name.is_some();
         let server = ServerName::try_from(name.unwrap_or("ignored.example").to_string()).unwrap();

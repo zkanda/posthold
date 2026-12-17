@@ -41,7 +41,8 @@ pub fn probe(name: &str, path: &str) -> Result<Probe> {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
         let tcp = TcpStream::connect("127.0.0.1:443").await.map_err(|e| format!("connect: {e}"))?;
-        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp).await.map_err(|e| format!("TLS handshake: {e}"))?;
+        let mut tls =
+            tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp).await.map_err(|e| format!("TLS handshake: {e}"))?;
         let leaf = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()).unwrap_or_default();
         let status = get(&mut tls, name, path).await?.0;
         Ok(Probe { status, leaf })
@@ -62,7 +63,8 @@ pub fn tls_chain(addr: &str, name: &str) -> Result<(Vec<Vec<u8>>, Result<()>)> {
             .with_no_client_auth();
         let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
         let tcp = TcpStream::connect(addr).await.map_err(|e| format!("connect: {e}"))?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp).await.map_err(|e| format!("TLS handshake: {e}"))?;
+        let tls =
+            tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp).await.map_err(|e| format!("TLS handshake: {e}"))?;
         Ok(tls.get_ref().1.peer_certificates().unwrap_or_default().iter().map(|c| c.clone().into_owned()).collect())
     })?;
     let verdict = (|| {
@@ -109,7 +111,8 @@ async fn get<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, host: &str, path: &st
         head.extend_from_slice(&buf[..n]);
     }
     let text = String::from_utf8_lossy(&head);
-    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("no HTTP response ({} bytes)", head.len()))?;
+    let status =
+        text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("no HTTP response ({} bytes)", head.len()))?;
     let location = text
         .lines()
         .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.trim().to_string()))
@@ -122,13 +125,30 @@ async fn get<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, host: &str, path: &st
 struct AnyCert(Arc<CryptoProvider>);
 
 impl ServerCertVerifier for AnyCert {
-    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> std::result::Result<ServerCertVerified, rustls::Error> {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         verify_tls12_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
     }
-    fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         verify_tls13_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

@@ -59,9 +59,12 @@ Read `docs/design.md` before changing behavior. The README is for operators.
 mise x rust@stable -- cargo build --release
 mise x rust@stable -- cargo test
 mise x rust@stable -- cargo clippy --all-targets
+mise x rust@stable -- cargo fmt
 ```
 
-- Clippy has 6 older warnings (`apply.rs`, `miab.rs`). Don't add more.
+- Clippy has no warnings; keep it at none.
+- `cargo fmt` before each commit (`rustfmt.toml`: 140 columns). The release
+  workflow refuses unformatted code.
 - rustls runs on aws-lc-rs everywhere; `main()` installs the provider first.
 - No Python in the product. `tests/make_miab_fixture.py` is test tooling only.
 

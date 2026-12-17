@@ -4,8 +4,8 @@
 //! to the Stalwart release Posthold ships, so the wire format is checked by the
 //! compiler instead of by hand-written JSON.
 
-use base64::Engine;
 use crate::{paths, system};
+use base64::Engine;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -74,7 +74,10 @@ impl Stalwart {
             Err(ureq::Error::Status(_, r)) => r.into_json().unwrap_or_default(),
             Err(e) => return Err(format!("token request failed: {e}")),
         };
-        body["access_token"].as_str().map(str::to_string).ok_or_else(|| format!("Stalwart refused the sign-in: {}", body["error"].as_str().unwrap_or("no access token")))
+        body["access_token"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("Stalwart refused the sign-in: {}", body["error"].as_str().unwrap_or("no access token")))
     }
 
     /// Whether this account administers the server: only an administrator
@@ -97,10 +100,12 @@ impl Stalwart {
 
     /// Waits until Stalwart answers JMAP with these credentials.
     pub fn wait_ready(&self, secs: u64) -> Result<()> {
-        system::wait_for("Stalwart", secs, || self.call(json!([["x:Bootstrap/get", {}, "0"]])).or_else(|e| {
-            // Outside bootstrap mode the method does not exist; any JMAP answer means ready.
-            if e.starts_with("JMAP error") { Ok(vec![]) } else { Err(e) }
-        }))
+        system::wait_for("Stalwart", secs, || {
+            self.call(json!([["x:Bootstrap/get", {}, "0"]])).or_else(|e| {
+                // Outside bootstrap mode the method does not exist; any JMAP answer means ready.
+                if e.starts_with("JMAP error") { Ok(vec![]) } else { Err(e) }
+            })
+        })
         .map(|_| ())
     }
 
@@ -132,7 +137,9 @@ impl Stalwart {
 
     /// Uploads a blob into `account` and returns its blob id.
     pub fn upload(&self, account: &str, content_type: &str, bytes: &[u8]) -> Result<String> {
-        let resp: Value = self.agent.post(&format!("{}/jmap/upload/{account}/", self.base))
+        let resp: Value = self
+            .agent
+            .post(&format!("{}/jmap/upload/{account}/", self.base))
             .set("Authorization", &self.auth)
             .set("Content-Type", content_type)
             .send_bytes(bytes)
@@ -144,9 +151,8 @@ impl Stalwart {
 
     /// WebDAV request against `/dav/...`; returns the status code.
     pub fn dav(&self, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<u16> {
-        let req = self.agent.request(method, &format!("{}{path}", self.base))
-            .set("Authorization", &self.auth)
-            .set("Content-Type", content_type);
+        let req =
+            self.agent.request(method, &format!("{}{path}", self.base)).set("Authorization", &self.auth).set("Content-Type", content_type);
         match req.send_bytes(body) {
             Ok(r) => Ok(r.status()),
             Err(ureq::Error::Status(code, _)) => Ok(code),
@@ -161,7 +167,9 @@ impl Stalwart {
                       "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": calls,
         });
-        let resp: Value = self.agent.post(&self.api)
+        let resp: Value = self
+            .agent
+            .post(&self.api)
             .set("Authorization", &self.auth)
             .send_json(body)
             .map_err(|e| format!("JMAP request failed: {e}"))?
@@ -187,8 +195,7 @@ impl Stalwart {
                 // The registry types borrow some strings (dates, IP addresses), so they
                 // parse from JSON text, not from an owned `Value`.
                 let text = item.to_string();
-                let value: T = serde_json::from_str(&text)
-                    .map_err(|e| format!("x:{object} {id}: does not match the pinned types: {e}"))?;
+                let value: T = serde_json::from_str(&text).map_err(|e| format!("x:{object} {id}: does not match the pinned types: {e}"))?;
                 let unknown = unknown_keys(item, &serde_json::to_value(&value).unwrap_or_default());
                 Ok(Obj { id, value, unknown })
             })

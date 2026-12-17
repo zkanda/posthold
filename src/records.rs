@@ -87,12 +87,8 @@ pub fn zone_of<'a>(cfg: &'a Config, name: &RecordName) -> Option<&'a Fqdn> {
 /// an RRset Posthold publishes itself (`apply::own_records`, the one list of
 /// them), a CNAME beside other data, a bad TTL.
 pub fn validate(cfg: &Config) -> Result<()> {
-    let ours: BTreeSet<(String, &str)> = cfg
-        .domains
-        .iter()
-        .flat_map(|z| crate::apply::own_records(cfg, z))
-        .map(|r| (r.owner.to_string(), r.rdata.rtype()))
-        .collect();
+    let ours: BTreeSet<(String, &str)> =
+        cfg.domains.iter().flat_map(|z| crate::apply::own_records(cfg, z)).map(|r| (r.owner.to_string(), r.rdata.rtype())).collect();
     for r in &cfg.records {
         let name = r.name.as_str();
         if zone_of(cfg, &r.name).is_none() {
@@ -261,11 +257,7 @@ pub fn status(cfg: &Config) -> Vec<(Fqdn, usize, Vec<String>)> {
         if mine.is_empty() {
             continue;
         }
-        let missing = mine
-            .iter()
-            .filter(|r| !served(zone, &r.name, &r.data))
-            .map(|r| r.to_string())
-            .collect();
+        let missing = mine.iter().filter(|r| !served(zone, &r.name, &r.data)).map(|r| r.to_string()).collect();
         out.push((zone.clone(), mine.len(), missing));
     }
     out

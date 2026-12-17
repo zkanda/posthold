@@ -10,8 +10,7 @@ use crate::{
     apply,
     config::{Config, Fqdn},
     findings::Report,
-    paths, system,
-    web,
+    paths, system, web,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -131,7 +130,12 @@ pub fn run_queue() -> Result<()> {
                 r
             }
         };
-        println!("queue: check: {} failed, {} warning(s){}", report.fails(), report.problems().count() - report.fails(), report.error.as_deref().map(|e| format!("; stopped: {e}")).unwrap_or_default());
+        println!(
+            "queue: check: {} failed, {} warning(s){}",
+            report.fails(),
+            report.problems().count() - report.fails(),
+            report.error.as_deref().map(|e| format!("; stopped: {e}")).unwrap_or_default()
+        );
         save_status(report, By::Panel)
     } else {
         Ok(())
