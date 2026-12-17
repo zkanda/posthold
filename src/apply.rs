@@ -1066,6 +1066,19 @@ pub fn check(cfg: &Config) -> Result<()> {
         check_backups(cfg, &mut report);
     }
 
+    // Blocklists: a listing is a warning, since most receivers still accept the mail.
+    let mut clear = Vec::new();
+    for outcome in crate::blocklist::check(cfg) {
+        match outcome {
+            crate::blocklist::Outcome::Clear(list) => clear.push(list),
+            crate::blocklist::Outcome::Listed(item, list, removal) => println!("warn blocklist: {item} is listed on {list}; ask for removal at {removal}"),
+            crate::blocklist::Outcome::Unchecked(list, why) => println!("info blocklist: could not check {list}: {why}"),
+        }
+    }
+    if !clear.is_empty() {
+        report(true, format!("blocklist: not listed on {}", clear.join(", ")));
+    }
+
     // Firewall loaded.
     report(system::run("nft", &["list", "table", "inet", "posthold"]).is_ok(), "firewall: posthold ruleset loaded".into());
 

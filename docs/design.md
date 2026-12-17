@@ -199,7 +199,23 @@ DNSSEC decisions:
 - **CDS and CDNSKEY always published**, so registries that read them can pick up the DS record without the admin.
 - **The zone lives in Knot's journal** (`journal-content: all`, `zonefile-sync: -1`). Every change arrives as an update, so a zone file would be a second copy that can drift.
 
-Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. Both names are one machine, so when it is down every hosted domain stops resolving, and senders eventually bounce mail instead of queueing it. An external secondary is planned: a `secondary_ns` list in `posthold.toml`, with Knot sending it NOTIFY and serving it zone transfers (AXFR/IXFR) authenticated with TSIG.
+Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. Both names are one machine, so when it is down every hosted domain stops resolving, and senders eventually bounce mail instead of queueing it. An external secondary is planned; see the next section.
+
+### Secondary nameserver (planned)
+
+One machine serving every zone is the largest single point of failure left. While it is down, resolvers fail for every hosted domain once their caches expire: websites, autoconfig and MTA-STS stop, and mail senders queue only for as long as their retry limit, often 4 to 5 days. A secondary keeps the zones answering through an outage, a reinstall or a restore onto a new address.
+
+The plan:
+
+1. **Config.** `posthold.toml` gains a list of secondaries, each a typed nameserver name (`Fqdn`) and the IPv4 address it transfers from (`PublicIpv4`). An empty list is today's behavior.
+2. **Knot.** For each secondary, `apply` generates a TSIG key (kept under `/etc/posthold`, root only, and in the backups), and Knot gets a remote and an ACL: NOTIFY on every change, and AXFR/IXFR allowed only with that key. The zones stay signed on this server; the secondary serves the signed zone as it receives it and needs no DNSSEC keys.
+3. **NS records.** The apex NS set gains each secondary's name. `install` and `check` print the nameserver list for the registrar with the secondary in it. Open question: keep `ns2.<hostname>` beside it, or replace it, so the registrar lists one name per machine.
+4. **`check`.** The planned Secondaries row: each secondary answers with the same SOA serial as Knot, its answers carry RRSIGs, and the parent's NS set includes it.
+5. **Restore.** A restore onto a new address keeps the TSIG keys, but the secondary must be told the new primary address; `restore` prints that step next to the new glue.
+
+What it needs from the operator: a secondary that accepts TSIG-authenticated transfers and DNSSEC-signed zones. That is a free or paid secondary DNS service, or a small second server running Knot. A later `posthold install --secondary` could set up the second server, as `install` sets up the first.
+
+The test bed can test it before choosing a provider: a third container running Knot as the secondary, with fakenet delegating `example.test` to both. It checks the transfer after NOTIFY, matching serials, signed answers from the secondary, and that the zone still resolves with the primary stopped.
 
 ## Mail with Stalwart
 
@@ -249,7 +265,7 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Firewall | The nftables ruleset is not loaded | Built |
 | Reverse DNS | The PTR record for `ipv4` is not the hostname | Planned; install's preflight reports it |
 | Outbound port 25 | The server cannot open an SMTP connection to the outside | Planned; install's preflight checks it |
-| Blocklists | The server IP is listed on a DNS blocklist | Planned |
+| Blocklists | `warn` when the server's IPv4 address is on Spamhaus ZEN, Barracuda or PSBL, or a domain is on Spamhaus DBL or URIBL, with where to ask for removal. Each list is asked at its own nameservers, because Spamhaus and URIBL refuse queries through shared resolvers such as a hosting provider's, and each lookup first asks for the list's always-listed test entry, so a list that does not really answer reads "could not check" (`info`), never "not listed". SpamCop, Mailspike and SURBL are left out: their test entries do not answer this way | Built |
 | Delegation | The parent zone's NS or glue records differ from what Posthold serves | Planned |
 | DS record | The DS record at the parent does not match Knot's key | Planned |
 | Secondaries | A configured secondary serves an older SOA serial | Planned, with secondaries |
