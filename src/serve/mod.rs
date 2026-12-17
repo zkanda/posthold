@@ -5,7 +5,8 @@
 //! serves a website. Port 80 only redirects to https. The routes come from
 //! [`web::routes`], the same function `apply` and `check` use. SIGHUP
 //! reloads `posthold.toml` and the certificates; a failed reload keeps the
-//! previous ones.
+//! previous ones. Its unit mounts `posthold.toml` as one file, so a replaced
+//! file is seen only after a restart, which `apply` does when they differ.
 
 mod hello;
 mod panel;
