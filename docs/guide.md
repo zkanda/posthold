@@ -374,8 +374,9 @@ secrets (users enroll again in Stalwart), custom DNS records (they belong in
 
 ## Known limitations
 
-- **No adding a domain from the panel.** Add it to `domains` in
-  `posthold.toml` and run `posthold apply`.
+- **No removing a domain from the panel.** Remove it from `domains` in
+  `posthold.toml` over SSH and run `posthold apply`. Adding it back later
+  leaves its SRV records unpublished, and `check` reports them missing.
 - **One nameserver.** `ns1` and `ns2` are both this server, so DNS for
   your domains is down whenever it is.
 - **Mail forwarded from `postmaster@` fails SPF at the admin's mailbox.**
