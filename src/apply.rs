@@ -258,10 +258,12 @@ fn system_hostname() -> Option<String> {
     system::run("hostname", &[]).ok().map(|h| h.trim().to_string())
 }
 
-/// The records Stalwart publishes for every domain: its own default set,
-/// CAA included. Install's bootstrap creates the first domain without CAA.
+/// The records Stalwart publishes for every domain: its own default set
+/// without CAA, which Posthold writes (see [`caa_records`]).
 fn wanted_dns(dns_server_id: registry::schema::prelude::Id) -> DnsManagement {
-    DnsManagement::Automatic(DnsManagementProperties { dns_server_id, ..Default::default() })
+    let mut p = DnsManagementProperties { dns_server_id, ..Default::default() };
+    p.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Caa);
+    DnsManagement::Automatic(p)
 }
 
 fn same_dns(have: &DnsManagement, want: &DnsManagement) -> bool {
@@ -350,6 +352,82 @@ pub fn knot(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+// ---------- CAA ----------
+
+/// One ACME account that orders certificates for names in a zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcmeAccount {
+    /// Empty until the account is registered.
+    pub uri: String,
+    pub issuers: Vec<String>,
+}
+
+/// Stalwart's ACME accounts: `accountUri` and the CAA issuers it publishes for,
+/// its `caaIdentities` or else the directory's domain. Never the account key.
+fn stalwart_acme(s: &Stalwart) -> Result<Vec<AcmeAccount>> {
+    let resp = s.call(json!([["x:AcmeProvider/get", {"properties": ["directory", "accountUri", "caaIdentities"]}, "0"]]))?;
+    let list = resp[0]["list"].as_array().ok_or("x:AcmeProvider/get: no list")?;
+    Ok(list
+        .iter()
+        .map(|p| {
+            let mut issuers: Vec<String> = p["caaIdentities"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+            if issuers.is_empty() {
+                issuers.push(acme::caa_issuer(p["directory"].as_str().unwrap_or_default()));
+            }
+            AcmeAccount { uri: p["accountUri"].as_str().unwrap_or_default().to_string(), issuers }
+        })
+        .collect())
+}
+
+/// A zone's CAA RRset, which Posthold owns: `iodef` to postmaster@, and an
+/// `issue` per account that orders certificates under the zone, pinned by
+/// `accounturi`. Until every account is registered, `iodef` only: a pin
+/// without one of them would refuse that account's first certificate.
+pub fn caa_records(zone: &Fqdn, accounts: &[AcmeAccount]) -> Vec<Record> {
+    let caa = |tag, value: String| Record { owner: zone.clone(), ttl: 300, rdata: Rdata::Caa { tag, value } };
+    let mut r = vec![caa("iodef", format!("mailto:postmaster@{zone}"))];
+    if accounts.iter().all(|a| !a.uri.is_empty()) {
+        for a in accounts {
+            for issuer in &a.issuers {
+                r.push(caa("issue", format!("{issuer};accounturi={}", a.uri)));
+            }
+        }
+    }
+    r.sort();
+    r.dedup();
+    r
+}
+
+/// The accounts for `zone`: Stalwart's, and Posthold's when a website under
+/// the zone has a certificate. `posthold` is Posthold's account, if known.
+fn zone_accounts(cfg: &Config, zone: &Fqdn, stalwart: &[AcmeAccount], posthold: Option<&(String, String)>) -> Vec<AcmeAccount> {
+    let mut accounts = stalwart.to_vec();
+    if web::routes(cfg).certs().iter().any(|p| p.domain.is_in(zone)) {
+        let (uri, issuer) = posthold.cloned().unwrap_or_default();
+        accounts.push(AcmeAccount { uri, issuers: vec![issuer] });
+    }
+    accounts
+}
+
+/// Writes every zone's CAA RRset, registering Posthold's ACME account first
+/// when a website needs it, so its own pin is in place before an order.
+pub fn caa(cfg: &Config) -> Result<()> {
+    let stalwart = stalwart_acme(&Stalwart::local()?)?;
+    let needs_posthold = !web::routes(cfg).certs().is_empty();
+    let posthold = if needs_posthold { Some(acme::ensure_account()?) } else { None };
+    for zone in &cfg.domains {
+        let accounts = zone_accounts(cfg, zone, &stalwart, posthold.as_ref());
+        let records = caa_records(zone, &accounts);
+        for change in Knot.ensure(zone, &records)? {
+            println!("knot: {zone}: {change}");
+        }
+        if records.len() == 1 {
+            println!("knot: {zone}: CAA pins no ACME account until Stalwart has registered one; retried hourly");
+        }
+    }
+    Ok(())
+}
+
 // ---------- Stalwart ----------
 
 /// Domains, webmail and listeners. Restarts Stalwart when listeners change:
@@ -377,7 +455,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
             }
             Some(d) if !same_dns(&d.value.dns_management, &automatic) => {
                 s.update("Domain", &d.id, json!({ "dnsManagement": automatic }))?;
-                println!("stalwart: {want}: DNS records published automatically via Knot, CAA included");
+                println!("stalwart: {want}: DNS records published automatically via Knot; CAA is Posthold's");
             }
             Some(_) => {}
         }
@@ -594,6 +672,7 @@ pub fn web(cfg: &Config) -> Result<()> {
             }
         }
     }
+    caa(cfg)?;
     let issued = certificates(cfg).0;
 
     let unit = system::write_file(paths::SERVE_UNIT, &serve_unit(), 0o644, system::ROOT)?;
@@ -649,6 +728,11 @@ fn certificates(cfg: &Config) -> (bool, Vec<Fqdn>) {
 
 /// `posthold renew`, hourly: certificates only, then a reload if any is new.
 pub fn renew(cfg: &Config) -> Result<()> {
+    // Stalwart may have registered its account since: pin it. A failure here
+    // leaves the CAA records as they were, so ordering still goes ahead.
+    if let Err(e) = caa(cfg) {
+        println!("knot: CAA not updated: {e}");
+    }
     let (issued, failed) = certificates(cfg);
     if issued && system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok() {
         system::systemctl(&["reload", "posthold-serve"])?;
@@ -759,6 +843,20 @@ pub fn check(cfg: &Config) -> Result<()> {
             }
             seen.push(key);
             report(!Knot.rrset(&name, r.owner.as_str(), r.rdata.rtype()).is_empty(), format!("dns: {} {} served", r.owner, r.rdata.rtype()));
+        }
+        match stalwart_acme(&s) {
+            Ok(stalwart) => {
+                let accounts = zone_accounts(cfg, &name, &stalwart, acme::stored_account().as_ref());
+                let want: std::collections::BTreeSet<String> = caa_records(&name, &accounts).iter().map(|r| r.rdata.text()).collect();
+                let served = Knot.rrset(&name, name.as_str(), "CAA");
+                if accounts.iter().any(|a| a.uri.is_empty()) && served == want {
+                    println!("wait dns: {name} CAA pins no ACME account until each is registered");
+                } else {
+                    let who = if accounts.len() > stalwart.len() { "Stalwart's and Posthold's" } else { "Stalwart's" };
+                    report(served == want, format!("dns: {name} CAA pins {who} ACME accounts{}", if served == want { "" } else { "; `posthold apply` writes it" }));
+                }
+            }
+            Err(e) => report(false, format!("dns: {name} CAA: {e}")),
         }
         match Knot.ds(&name) {
             Some(ds) => println!("info {name}: DS for the registrar: {ds}"),
@@ -1005,9 +1103,39 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
     }
 
     #[test]
-    fn wanted_dns_includes_caa() {
+    fn wanted_dns_leaves_caa_to_posthold() {
         let DnsManagement::Automatic(p) = wanted_dns(id("b")) else { panic!("not automatic") };
-        assert!(p.publish_records.contains(&DnsRecordType::Caa));
+        assert!(!p.publish_records.contains(&DnsRecordType::Caa));
+        assert!(p.publish_records.contains(&DnsRecordType::Mx));
+        assert!(!knot::STALWART_TYPES.contains(&"CAA"));
+    }
+
+    fn texts(records: &[Record]) -> Vec<String> {
+        records.iter().map(|r| r.rdata.text()).collect()
+    }
+
+    #[test]
+    fn caa_pins_every_account() {
+        let zone: Fqdn = "example.com".to_string().try_into().unwrap();
+        let le = |uri: &str| AcmeAccount { uri: uri.into(), issuers: vec!["letsencrypt.org".into()] };
+        let records = caa_records(&zone, &[le("https://acme/acct/1"), le("https://acme/acct/2")]);
+        assert_eq!(
+            texts(&records),
+            vec![
+                "0 iodef \"mailto:postmaster@example.com\"",
+                "0 issue \"letsencrypt.org;accounturi=https://acme/acct/1\"",
+                "0 issue \"letsencrypt.org;accounturi=https://acme/acct/2\"",
+            ]
+        );
+        assert!(records.iter().all(|r| r.owner == zone && r.ttl == 300));
+        // An unregistered account: no pins, or its first order would be refused.
+        assert_eq!(texts(&caa_records(&zone, &[le("https://acme/acct/1"), le("")])), vec!["0 iodef \"mailto:postmaster@example.com\""]);
+    }
+
+    #[test]
+    fn caa_issuer_is_the_directory_domain() {
+        assert_eq!(acme::caa_issuer("https://acme-v02.api.letsencrypt.org/directory"), "letsencrypt.org");
+        assert_eq!(acme::caa_issuer("https://localhost:14000/dir"), "localhost");
     }
 
     #[test]
@@ -1018,9 +1146,9 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
         reversed.publish_records.inner_mut().reverse();
         assert!(same_dns(&DnsManagement::Automatic(reversed), &want));
 
-        let mut no_caa = p.clone();
-        no_caa.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Caa);
-        assert!(!same_dns(&DnsManagement::Automatic(no_caa), &want));
+        let mut no_mx = p.clone();
+        no_mx.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Mx);
+        assert!(!same_dns(&DnsManagement::Automatic(no_mx), &want));
 
         let mut other_server = p.clone();
         other_server.dns_server_id = id("c");

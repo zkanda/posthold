@@ -58,7 +58,8 @@ fn server_section(conf: &str) -> Vec<&str> {
 }
 
 /// Record types Stalwart may write; everything else is refused by Knot.
-pub const STALWART_TYPES: [&str; 6] = ["MX", "TXT", "CNAME", "SRV", "CAA", "TLSA"];
+/// CAA is Posthold's: it pins Stalwart's and Posthold's ACME accounts together.
+pub const STALWART_TYPES: [&str; 5] = ["MX", "TXT", "CNAME", "SRV", "TLSA"];
 
 impl KnotConf {
     pub fn render(&self) -> String {
@@ -96,6 +97,9 @@ pub enum Rdata {
     Soa { mname: Fqdn, rname: Fqdn },
     Ns(Fqdn),
     A(Ipv4Addr),
+    /// `0 <tag> "<value>"`. The value holds no spaces, so it passes through
+    /// `knotc` as one argument and reads back as written.
+    Caa { tag: &'static str, value: String },
 }
 
 impl Rdata {
@@ -104,14 +108,16 @@ impl Rdata {
             Rdata::Soa { .. } => "SOA",
             Rdata::Ns(_) => "NS",
             Rdata::A(_) => "A",
+            Rdata::Caa { .. } => "CAA",
         }
     }
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         match self {
             // Serial 1 on creation only; Knot increments it from then on.
             Rdata::Soa { mname, rname } => format!("{mname}. {rname}. 1 14400 3600 1209600 300"),
             Rdata::Ns(n) => format!("{n}."),
             Rdata::A(ip) => ip.to_string(),
+            Rdata::Caa { tag, value } => format!("0 {tag} \"{value}\""),
         }
     }
 }
