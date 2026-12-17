@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# The Posthold test bed on rootless podman. See README.md.
+#
+#   tests/bed/bed.sh up                  networks, images, fakenet, Pebble, moto
+#   tests/bed/bed.sh server ph1 10       a test server at 45.89.0.10 (10 or 11), binaries copied in
+#   tests/bed/bed.sh exec ph1 posthold install   a command on it, pointed at Pebble
+#   tests/bed/bed.sh down                remove every container and network
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/posthold-bed
+
+# Addresses: the "public" network uses a routable range, because Posthold
+# refuses private addresses as a server's IPv4. moto sits on a private one,
+# because Posthold allows http:// S3 endpoints only at private addresses.
+pub_net=phnet;  pub_prefix=45.89.0
+priv_net=phpriv; priv_prefix=10.89.1
+fakenet_ip=$pub_prefix.2
+pebble_ip=$pub_prefix.3
+moto_ip=$priv_prefix.2
+
+stalwart_url=$(sed -n '/STALWART_URL/,/;/s/.*"\(https:[^"]*\)".*/\1/p' "$repo/src/release.rs")
+stalwart_sha=$(sed -n 's/.*STALWART_SHA256: &str = "\([0-9a-f]*\)".*/\1/p' "$repo/src/release.rs")
+
+# Every posthold command in the bed orders from Pebble, never Let's Encrypt.
+acme_env=(POSTHOLD_ACME_DIRECTORY=https://pebble:14000/dir POSTHOLD_ACME_ROOT=/root/pebble.minica.pem)
+
+say() { printf '\n== %s\n' "$*"; }
+
+up() {
+  say "networks"
+  # No podman DNS: it would answer in place of fakenet and add container
+  # names to reverse lookups, which preflight reads.
+  podman network exists $pub_net || podman network create --disable-dns --subnet $pub_prefix.0/24 --gateway $pub_prefix.1 $pub_net
+  podman network exists $priv_net || podman network create --disable-dns --subnet $priv_prefix.0/24 --gateway $priv_prefix.1 $priv_net
+
+  say "images"
+  podman build -q -t posthold-deb13 -f "$here/Containerfile.server" "$here"
+  podman build -q -t posthold-fakenet -f "$here/Containerfile.fakenet" "$here"
+
+  say "fakenet ($fakenet_ip): resolver and fake MX"
+  podman rm -f fakenet >/dev/null 2>&1 || true
+  podman run -d --name fakenet --network $pub_net:ip=$fakenet_ip posthold-fakenet
+
+  # Pebble and moto keep their accounts, orders and buckets in memory only:
+  # a running one is kept, or the servers' stored ACME accounts and backups
+  # would point at state that no longer exists.
+  say "Pebble ($pebble_ip): ACME, checking DNS-01 through fakenet"
+  start_once pebble --network $pub_net:ip=$pebble_ip -e PEBBLE_VA_NOSLEEP=1 \
+    ghcr.io/letsencrypt/pebble:latest -config test/config/pebble-config.json -dnsserver $fakenet_ip:53
+
+  say "moto ($moto_ip): S3 with object lock"
+  start_once moto --network $priv_net:ip=$moto_ip docker.io/motoserver/moto:latest
+
+  stalwart_binary >/dev/null
+  say "ready; next: $0 server ph1 10"
+}
+
+# Starts a container unless it is already running.
+start_once() {
+  local name=$1; shift
+  if [ "$(podman inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; then
+    echo "$name already running; kept"
+    return
+  fi
+  podman rm -f "$name" >/dev/null 2>&1 || true
+  podman run -d --name "$name" "$@"
+}
+
+# Stalwart's release binary, downloaded once and checked against the pin.
+stalwart_binary() {
+  mkdir -p "$cache"
+  local tgz="$cache/stalwart-$stalwart_sha.tar.gz"
+  if [ ! -f "$tgz" ]; then
+    curl -fsSL -o "$tgz.part" "$stalwart_url"
+    echo "$stalwart_sha  $tgz.part" | sha256sum -c --quiet
+    mv "$tgz.part" "$tgz"
+  fi
+  # One extracted binary per pinned archive, so a changed pin never reuses another.
+  local bin="$cache/stalwart-$stalwart_sha"
+  if [ ! -x "$bin" ]; then
+    tar -xzf "$tgz" -C "$cache" stalwart
+    mv "$cache/stalwart" "$bin"
+    chmod 0755 "$bin"   # the archive stores it as 0644
+  fi
+  echo "$bin"
+}
+
+server() {
+  local name=${1:?name} octet=${2:?last octet: 10 or 11}
+  # fakenet has PTR records and the example.test delegation for these two only.
+  case $octet in 10|11) ;; *) echo "octet must be 10 or 11: fakenet/unbound.conf knows only those" >&2; exit 2 ;; esac
+  local bin=$repo/target/release/posthold
+  [ -x "$bin" ] || { echo "build first: cargo build --release" >&2; exit 1; }
+
+  say "$name at $pub_prefix.$octet and $priv_prefix.$octet"
+  podman rm -f "$name" >/dev/null 2>&1 || true
+  podman run -d --name "$name" --privileged --systemd=always \
+    --network $pub_net:ip=$pub_prefix.$octet --network $priv_net:ip=$priv_prefix.$octet \
+    --hostname mail.example.test --dns $fakenet_ip posthold-deb13
+  podman cp "$bin" "$name:/usr/local/bin/posthold"
+  podman cp "$(stalwart_binary)" "$name:/usr/local/bin/stalwart"
+  podman cp pebble:/test/certs/pebble.minica.pem "$name:/root/pebble.minica.pem"
+  # The hourly renewal orders from Pebble too, once install writes its unit.
+  local dropin=/etc/systemd/system/posthold-renew.service.d
+  podman exec "$name" mkdir -p $dropin
+  printf '[Service]\nEnvironment=%s %s\n' "${acme_env[@]}" | podman exec -i "$name" tee $dropin/pebble.conf >/dev/null
+
+  cat <<EOF
+
+Install (answers: Enter, Enter, admin@elsewhere.test, $pub_prefix.$octet, Enter):
+  $0 exec $name posthold install
+S3 bucket with object lock, then backup setup (endpoint http://$moto_ip:5000,
+region us-east-1, bucket phbackup, any keys):
+  $0 exec $name curl -fsS -X PUT -H 'x-amz-bucket-object-lock-enabled: true' http://$moto_ip:5000/phbackup
+  $0 exec $name posthold backup setup
+EOF
+}
+
+# A command on a test server, pointed at Pebble; interactive from a terminal.
+run() {
+  local name=${1:?name}; shift
+  local flags=(-i) env=()
+  [ -t 0 ] && flags+=(-t)
+  for e in "${acme_env[@]}"; do env+=(--env "$e"); done
+  podman exec "${flags[@]}" "${env[@]}" "$name" "$@"
+}
+
+down() {
+  # Everything on the bed's networks, whichever image it came from.
+  local names
+  names=$( { podman ps -a --filter network=$pub_net --format '{{.Names}}'; podman ps -a --filter network=$priv_net --format '{{.Names}}'; } 2>/dev/null | sort -u)
+  [ -z "$names" ] || podman rm -f $names >/dev/null
+  for net in $pub_net $priv_net; do
+    if podman network exists $net; then podman network rm $net >/dev/null; fi
+  done
+  echo "test bed removed; images and $cache are kept"
+}
+
+case ${1:-} in
+  up) up ;;
+  server) shift; server "$@" ;;
+  exec) shift; run "$@" ;;
+  down) down ;;
+  *) sed -n '2,7p' "$0"; exit 2 ;;
+esac

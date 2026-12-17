@@ -1,0 +1,6 @@
+# A test server: Debian 13 booting systemd, like a fresh cloud image.
+FROM docker.io/library/debian:trixie
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      systemd systemd-sysv dbus ca-certificates curl iproute2 dnsutils openssl && apt-get clean
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
