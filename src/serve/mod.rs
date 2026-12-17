@@ -18,7 +18,7 @@ use crate::{
     acme,
     config::{Config, Fqdn},
     paths,
-    web::{self, Route, Routes},
+    web::{self, CertPlan, Route, Routes},
 };
 use axum::Router;
 use hyper_util::{
@@ -203,7 +203,15 @@ fn load(provider: &Arc<CryptoProvider>) -> Result<Loaded> {
                     by_name.insert(name.to_string(), key.clone());
                 }
             }
-            Err(e) => eprintln!("posthold serve: {}: no certificate yet ({e})", plan.domain),
+            Err(e) => {
+                // Until Let's Encrypt issues one, browsers get a warning and then the
+                // site, not a failed handshake.
+                eprintln!("posthold serve: {}: no certificate yet, using a self-signed one ({e})", plan.domain);
+                let key = self_signed(&plan, provider)?;
+                for name in &plan.names {
+                    by_name.insert(name.to_string(), key.clone());
+                }
+            }
         }
     }
     let mut tls = ServerConfig::builder_with_provider(provider.clone())
@@ -224,6 +232,16 @@ fn certified_key(domain: &Fqdn, provider: &CryptoProvider) -> Result<Arc<Certifi
     CertifiedKey::from_der(chain, key, provider).map(Arc::new).map_err(|e| e.to_string())
 }
 
+/// A throwaway certificate for `plan`, made fresh on each load.
+fn self_signed(plan: &CertPlan, provider: &CryptoProvider) -> Result<Arc<CertifiedKey>> {
+    let mut params = rcgen::CertificateParams::new(plan.names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    params.distinguished_name.push(rcgen::DnType::CommonName, plan.domain.as_str());
+    let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
+    let key = PrivateKeyDer::try_from(key.serialize_der()).map_err(|e| e.to_string())?;
+    CertifiedKey::from_der(vec![cert.der().clone()], key, provider).map(Arc::new).map_err(|e| e.to_string())
+}
+
 /// The certificate for each name this daemon decrypts.
 #[derive(Debug)]
 struct Certs(HashMap<String, Arc<CertifiedKey>>);
@@ -231,5 +249,25 @@ struct Certs(HashMap<String, Arc<CertifiedKey>>);
 impl ResolvesServerCert for Certs {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.0.get(&hello.server_name()?.to_ascii_lowercase()).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::self_signed;
+    use crate::{config::Fqdn, web::CertPlan};
+
+    #[test]
+    fn self_signed_covers_the_plan() {
+        let name = |s: &str| Fqdn::try_from(s.to_string()).unwrap();
+        let plan = CertPlan { domain: name("example.org"), names: vec![name("example.org"), name("www.example.org")] };
+        let key = self_signed(&plan, &rustls::crypto::aws_lc_rs::default_provider()).unwrap();
+        let info = crate::acme::parse(pem(key.end_entity_cert().unwrap()).as_bytes()).unwrap();
+        assert!(info.covers(&plan));
+    }
+
+    fn pem(der: &[u8]) -> String {
+        use base64::Engine;
+        format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", base64::engine::general_purpose::STANDARD.encode(der))
     }
 }

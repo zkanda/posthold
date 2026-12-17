@@ -1,10 +1,11 @@
 # posthold
 
 One command that turns a fresh Debian 13 server into a mail host: Stalwart for
-mail, calendars and contacts, Knot DNS as its own DNSSEC-signed nameserver, and
-Bulwark webmail. Design: the doc "Posthold: design".
+mail, calendars and contacts, Knot DNS as its own DNSSEC-signed nameserver,
+Bulwark webmail, and a static website per domain. Design: the doc
+"Posthold: design".
 
-Early work: install, apply, check, migrate, backup and restore run end to end
+Early work: install, apply, check, migrate, backup, restore and the websites run end to end
 in a Debian 13 container. Not yet tested on a real server with a real domain.
 
 ```
@@ -15,6 +16,8 @@ posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 posthold backup setup         add an off-site copy in an S3 bucket with object lock
 posthold backup               back up now (the nightly timer runs this)
 posthold restore              rebuild a fresh server from its newest backup
+posthold serve                the web server on ports 443 and 80 (run by systemd)
+posthold renew                order due certificates (the hourly timer runs this)
 posthold --version            print the version and the pinned Stalwart version
 ```
 
@@ -49,7 +52,7 @@ the files from the release page instead and copy them to the server.
    knot, nftables, unattended-upgrades.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.0 and verifies its pinned SHA-256.
-6. Writes the nftables ruleset (25, 53, 443, 465, 993 and sshd's ports),
+6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports),
    daily security upgrades, and `stalwart.service`; sets the system hostname and its `127.0.1.1` line in `/etc/hosts`, and tells cloud-init to keep both.
 7. Renders `knot.conf`, restarting Knot when its listen settings change, and
    creates each zone with SOA, NS and A records through Knot's control socket.
@@ -59,14 +62,56 @@ the files from the release page instead and copy them to the server.
    DKIM2 policy are not), makes `postmaster@` each domain a list forwarding to
    the admin email, sends mail over IPv4 only, installs Bulwark at
    `/webmail`, removes the POP3 and ManageSieve listeners and stops advertising
-   them (SRV records, autoconfig), binds HTTP to loopback, restarts Stalwart,
-   and deletes SRV records from Knot that Stalwart no longer generates.
-10. Writes `/etc/posthold/posthold.toml`, repeats the delegation steps, prints
-    the DS record with when to add it (24 to 48 hours after the nameserver
-    change), waits up to a minute for a DKIM key to become active, and runs
-    `check`.
+   them (SRV records, autoconfig), binds HTTP to loopback and HTTPS to
+   `127.0.0.1:8443` behind `posthold serve`, restarts Stalwart, and deletes SRV
+   records from Knot that Stalwart no longer generates.
+10. Writes `/etc/posthold/posthold.toml`, creates each website's directory,
+    orders the websites' certificates, and starts `posthold serve` and the
+    hourly renewal timer (see Websites).
+11. Repeats the delegation steps, prints the DS record with when to add it
+    (24 to 48 hours after the nameserver change), waits up to a minute for a
+    DKIM key to become active, and runs `check`.
 
 Every step is idempotent: a failed install can be run again.
+
+## Websites
+
+`posthold serve` owns ports 443 and 80. It reads the server name a client
+asks for before decrypting anything:
+
+```
+port 443 ──name──┬─ the hostname, autoconfig.*, autodiscover.*,  ─▶ Stalwart, 127.0.0.1:8443
+                 │  mta-sts.*, ua-auto-config.*, unknown or none     still encrypted, PROXY v2 header
+                 ├─ <domain>                                     ─▶ /var/lib/posthold/www/<domain>
+                 └─ www.<domain>                                 ─▶ 308 to https://<domain>
+port 80  ────────── any name above                               ─▶ 308 to https
+```
+
+Mail, webmail and Stalwart's admin are untouched: their connections pass
+through and Stalwart terminates TLS with its own certificate. The PROXY header
+gives Stalwart the client's real address.
+
+Each domain gets a website. To publish one, upload its files to
+`/var/lib/posthold/www/<domain>/` over SFTP; `index.html` is the home page.
+Until there is one, `/` shows a placeholder page. Files are served as they
+are: no scripts run, only GET and HEAD are answered, and dotfiles (`.git`,
+`.env`) are never served. A domain that is also the mail hostname gets no
+website.
+
+Certificates come from Let's Encrypt, one per domain covering `<domain>` and
+`www.<domain>`, proved with a DNS record that Posthold writes into Knot (no
+port 80 challenge). They are ordered once the domain's nameservers point to
+this server. Until then, and if ordering fails, the site uses a self-signed
+certificate: browsers warn, then show it. `posthold-renew.timer` runs
+`posthold renew` hourly; it renews with a third of the lifetime left and
+reloads `posthold serve`. `check` fails when a certificate has a sixth of its
+lifetime left, when one is missing although the domain is delegated, and when
+a site does not answer with its stored certificate.
+
+`posthold serve` runs as root with only the capability to bind ports below
+1024, and sees read-only copies of `posthold.toml`, the websites and the
+certificates; Stalwart's and Knot's data are hidden from it. `systemctl reload
+posthold-serve` rereads the configuration and certificates.
 
 ## Backups
 
@@ -74,13 +119,15 @@ Every night, one encrypted [restic](https://restic.net) snapshot, written by
 rustic's library, into two repositories: one on this server (on by default),
 and one in an S3 bucket once `posthold backup setup` has run. A snapshot holds mail,
 calendars, contacts, accounts and settings (Stalwart's own backup), the
-signed zones and DNSSEC keys (Knot's zone backup), and `/etc/posthold`.
+signed zones and DNSSEC keys (Knot's zone backup), `/etc/posthold`, and the
+websites. Certificates are not kept: a restored server orders new ones.
 
 ```
 posthold-backup.timer, 03:30 (+0-30 min)
   -> Stalwart backup ----\                                 /-> /var/backups/posthold (always)
   -> Knot zone backup ----+-> /var/lib/posthold/staging --+
-  -> /etc/posthold ------/      deleted afterwards          \-> S3 bucket with object lock
+  -> /etc/posthold ------+      deleted afterwards          \-> S3 bucket with object lock
+  -> websites -----------/
 ```
 
 Each repository keeps 7 daily, 4 weekly and 12 monthly snapshots. `check`
@@ -139,8 +186,10 @@ posthold restore    # answer /srv/backup
 | Path | Owner |
 | --- | --- |
 | `/etc/posthold/posthold.toml` | the admin |
-| `/etc/posthold/stalwart.tsig`, `stalwart-admin.toml`, `backup.toml` | posthold (root only) |
-| `/etc/systemd/system/posthold-backup.{service,timer}` | generated by posthold |
+| `/etc/posthold/stalwart.tsig`, `stalwart-admin.toml`, `backup.toml`, `acme-account.json` | posthold (root only) |
+| `/var/lib/posthold/www/<domain>/` | the admin: each website's files |
+| `/var/lib/posthold/certs/` | the websites' certificates (root only) |
+| `/etc/systemd/system/posthold-backup.{service,timer}`, `posthold-serve.service`, `posthold-renew.{service,timer}` | generated by posthold |
 | `/var/backups/posthold` | the local backup repository (root only) |
 | `/var/cache/posthold/rustic` | the backup repositories' index cache |
 | `/etc/knot/knot.conf`, `/etc/nftables.conf`, `/etc/systemd/system/stalwart.service` | generated by posthold |
@@ -157,6 +206,9 @@ posthold restore    # answer /srv/backup
 - `src/release.rs`, `src/paths.rs`: pinned versions and the fixed file layout
 - `src/backup.rs`: `backup`, `backup setup` and `restore`
 - `src/s3.rs`: the bucket's object lock, lifecycle and retention calls
+- `src/web.rs`: `Routes`, the typed table of which name goes where on port 443
+- `src/serve/`: `posthold serve`: name routing, the passthrough to Stalwart, websites, redirects, and `check`'s probes
+- `src/acme.rs`: Let's Encrypt certificates by DNS-01 through Knot
 - `src/miab.rs`: Mail-in-a-Box migration (users, aliases, Maildir, Nextcloud DAV)
 - `tests/make_miab_fixture.py`: builds a synthetic Mail-in-a-Box data directory
 

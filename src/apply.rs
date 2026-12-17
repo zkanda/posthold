@@ -583,6 +583,17 @@ pub fn web(cfg: &Config) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
         system::run("chmod", &[mode, dir])?;
     }
+    // A directory per site, so uploading means filling it in. Existing ones are left as they are.
+    for (_, route) in web::routes(cfg).iter() {
+        if let web::Route::Site(domain) = route {
+            let dir = std::path::Path::new(paths::WWW_DIR).join(domain.as_str());
+            if !dir.exists() {
+                std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                system::run("chmod", &["0755", &dir.to_string_lossy()])?;
+                println!("web: created {} for the {domain} website", dir.display());
+            }
+        }
+    }
     let issued = certificates(cfg).0;
 
     let unit = system::write_file(paths::SERVE_UNIT, &serve_unit(), 0o644, system::ROOT)?;

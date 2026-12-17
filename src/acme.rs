@@ -66,7 +66,7 @@ pub fn read(domain: &Fqdn) -> Result<Option<CertInfo>> {
 }
 
 /// The first certificate of a PEM chain.
-fn parse(pem: &[u8]) -> Result<CertInfo> {
+pub(crate) fn parse(pem: &[u8]) -> Result<CertInfo> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(pem).map_err(|e| e.to_string())?;
     let cert = pem.parse_x509().map_err(|e| e.to_string())?;
     let mut names = BTreeSet::new();
