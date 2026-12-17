@@ -16,8 +16,11 @@ use crate::{
 };
 use registry::schema::{
     enums::{DnsRecordType, NetworkListenerProtocol, ServiceProtocol},
-    enums::{DkimRotationStage, MtaIpStrategy},
-    structs::{Application, DkimSignature, DnsManagement, DnsManagementProperties, DnsServer, Domain, MailingList, MtaRoute, NetworkListener},
+    enums::{AcmeChallengeType, DkimRotationStage, MtaIpStrategy},
+    structs::{
+        AcmeProvider, Application, CertificateManagement, CertificateManagementProperties, DkimSignature, DnsManagement,
+        DnsManagementProperties, DnsServer, Domain, MailingList, MtaRoute, NetworkListener,
+    },
 };
 use serde_json::json;
 use std::net::SocketAddr;
@@ -461,6 +464,63 @@ pub fn caa(cfg: &Config) -> Result<()> {
 
 // ---------- Stalwart ----------
 
+/// Stalwart's own certificate, for the hostname's domain: an ACME provider
+/// (DNS-01 through Knot), and that domain on automatic certificates. Bootstrap
+/// sets up both, but only when its account registration succeeds; this
+/// repairs an install where it did not. Stalwart registers the account when
+/// the provider is created, and orders as soon as the domain points at it.
+fn stalwart_certificate(cfg: &Config, s: &Stalwart) -> Result<()> {
+    let host = &cfg.hostname;
+    let Some(zone) = cfg.domains.iter().find(|d| host.is_in(d)) else { return Ok(()) };
+    let domains = s.get::<Domain>("Domain")?;
+    let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { return Ok(()) };
+    if matches!(domain.value.certificate_management, CertificateManagement::Automatic(_)) {
+        return Ok(());
+    }
+
+    // Ids only: the provider's account key stays in Stalwart.
+    let resp = s.call(json!([["x:AcmeProvider/get", {"properties": ["directory"]}, "0"]]))?;
+    let existing = resp[0]["list"][0]["id"].as_str().map(str::to_string);
+    let provider_id = match existing {
+        Some(id) => id,
+        None => {
+            let directory = acme::directory();
+            let provider = AcmeProvider {
+                challenge_type: AcmeChallengeType::Dns01,
+                contact: registry::schema::prelude::Map::new(vec![format!("postmaster@{zone}")]),
+                description: format!("Posthold: {}", acme::caa_issuer(&directory)),
+                directory,
+                ..Default::default()
+            };
+            // Stalwart fills these when it registers the account; sending them is refused.
+            let mut provider = serde_json::to_value(&provider).map_err(|e| e.to_string())?;
+            if let Some(m) = provider.as_object_mut() {
+                for k in ["accountKey", "accountUri", "accountHashPrefix", "caaIdentities", "issuerDomainNames"] {
+                    m.remove(k);
+                }
+            }
+            match s.create("AcmeProvider", &provider) {
+                Ok(id) => {
+                    println!("stalwart: registered an ACME account for its own certificate");
+                    id
+                }
+                Err(e) => {
+                    // Not fatal: the rest of apply still runs, check reports it, and the next apply retries.
+                    println!("stalwart: could not register an ACME account, so {host} has no certificate yet: {e}");
+                    return Ok(());
+                }
+            }
+        }
+    };
+    // The pin for the new account first, so the first order is not refused by CAA.
+    caa(cfg)?;
+    let acme_provider_id: registry::schema::prelude::Id = serde_json::from_str(&json!(provider_id).to_string()).map_err(|e| e.to_string())?;
+    let automatic = CertificateManagement::Automatic(CertificateManagementProperties { acme_provider_id, subject_alternative_names: Default::default() });
+    s.update("Domain", &domain.id, json!({ "certificateManagement": automatic }))?;
+    println!("stalwart: {zone}: certificates ordered automatically; {host}'s follows within minutes");
+    Ok(())
+}
+
 /// Domains, webmail and listeners. Restarts Stalwart when listeners change:
 /// a reload does not apply them.
 pub fn stalwart(cfg: &Config) -> Result<()> {
@@ -491,6 +551,8 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
             Some(_) => {}
         }
     }
+
+    stalwart_certificate(cfg, &s)?;
 
     // postmaster@ each domain: required by RFC 5321, and where DMARC, TLS-RPT
     // and CAA reports go. A list forwarding to admin_email. Stalwart 1.3.0 does
@@ -794,7 +856,7 @@ fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, report: &mut impl FnMu
     let zone = cfg.domains.iter().find(|d| host.is_in(d)).unwrap_or(host);
     let delegated = dns::ns(zone.as_str()).is_ok_and(|ns| ns.contains(&host.child("ns1").to_string()));
     if no_provider {
-        report(false, format!("stalwart: {host} has no trusted certificate ({why}): Stalwart has no ACME provider, so it orders none; its registration failed at install, see `journalctl -u stalwart`"));
+        report(false, format!("stalwart: {host} has no trusted certificate ({why}): Stalwart has no ACME provider; `posthold apply` registers one"));
     } else if !delegated {
         println!("wait stalwart: {host}: the certificate waits until resolvers see this server's nameservers");
     } else {

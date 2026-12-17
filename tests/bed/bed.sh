@@ -47,7 +47,7 @@ up() {
   # a running one is kept, or the servers' stored ACME accounts and backups
   # would point at state that no longer exists.
   say "Pebble ($pebble_ip): ACME, checking DNS-01 through fakenet"
-  start_once pebble --network $pub_net:ip=$pebble_ip -e PEBBLE_VA_NOSLEEP=1 \
+  start_once pebble --network $pub_net:ip=$pebble_ip -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 \
     ghcr.io/letsencrypt/pebble:latest -config test/config/pebble-config.json -dnsserver $fakenet_ip:53
 
   say "moto ($moto_ip): S3 with object lock"
@@ -102,6 +102,13 @@ server() {
   podman cp "$bin" "$name:/usr/local/bin/posthold"
   podman cp "$(stalwart_binary)" "$name:/usr/local/bin/stalwart"
   podman cp pebble:/test/certs/pebble.minica.pem "$name:/root/pebble.minica.pem"
+  # Stalwart's ACME client and check's trust test use the system store: Pebble's
+  # API certificate (minica) and the root it issues under, which is new each
+  # time Pebble starts.
+  podman exec "$name" sh -c '
+    cp /root/pebble.minica.pem /usr/local/share/ca-certificates/pebble-minica.crt &&
+    curl -fsS --cacert /root/pebble.minica.pem https://pebble:15000/roots/0 > /usr/local/share/ca-certificates/pebble-root.crt &&
+    update-ca-certificates >/dev/null'
   # The hourly renewal orders from Pebble too, once install writes its unit.
   local dropin=/etc/systemd/system/posthold-renew.service.d
   podman exec "$name" mkdir -p $dropin

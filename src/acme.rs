@@ -158,7 +158,9 @@ struct StoredAccount {
 }
 
 /// The ACME directory in use: Let's Encrypt, unless a test points elsewhere.
-fn directory() -> String {
+/// The ACME directory both Posthold and Stalwart order from: Let's Encrypt,
+/// unless `POSTHOLD_ACME_DIRECTORY` names another (the test bed's Pebble).
+pub fn directory() -> String {
     std::env::var(DIRECTORY_ENV).unwrap_or_else(|_| LetsEncrypt::Production.url().to_string())
 }
 
