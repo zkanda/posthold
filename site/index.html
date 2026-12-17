@@ -33,6 +33,7 @@
       <span class="wordmark">posthold</span>
     </a>
     <nav class="site-nav" aria-label="Sections">
+      <a href="#panel">Panel</a>
       <a href="#features">Features</a>
       <a href="#miab">Mail-in-a-Box</a>
       <a href="#giants">Built on</a>
@@ -77,6 +78,60 @@
   </div>
 </section>
 
+<section id="panel" class="panel-section">
+  <div class="wrap stack">
+    <div class="intro">
+      <h2>A panel that tells the truth</h2>
+      <p>Your server checks itself every night and shows the result at admin.yourdomain: problems first, in plain words, each with the fix. Add DNS records, see every website and its certificate, and watch both backup copies, from one place. Sign in with your mail administrator account.</p>
+    </div>
+    <figure class="shot shot-main">
+      <div class="shot-bar" aria-hidden="true"><span class="shot-dots"><i></i><i></i><i></i></span><span class="shot-url">admin.example.org</span></div>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="screenshots/status-dark-1280.webp 1280w, screenshots/status-dark-2560.webp 2560w" sizes="(min-width: 75rem) 71rem, 100vw">
+        <img src="screenshots/status-1280.webp" srcset="screenshots/status-1280.webp 1280w, screenshots/status-2560.webp 2560w" sizes="(min-width: 75rem) 71rem, 100vw" width="1280" height="810" alt="The panel's Status page: Everything checks out, with each domain's DS record for the registrar and 17 passing checks.">
+      </picture>
+    </figure>
+    <div class="shots">
+      <figure class="shot-tile">
+        <div class="shot">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="screenshots/status-problems-dark-1280.webp">
+            <img src="screenshots/status-problems-1280.webp" width="1280" height="800" alt="The Status page with two problems: the off-site copy is 61 hours old, with the command that shows why, and the server's address is on a blocklist, with a link to ask for removal." loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <figcaption><strong>Problems in plain words.</strong> What went wrong, why it matters, and the fix to run or the page to open.</figcaption>
+      </figure>
+      <figure class="shot-tile">
+        <div class="shot">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="screenshots/dns-dark-1280.webp">
+            <img src="screenshots/dns-1280.webp" width="1280" height="800" alt="The DNS records page: your own records with a form to add one, and the records Posthold and Stalwart keep for you." loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <figcaption><strong>DNS records.</strong> Add your own; the ones mail needs are kept for you, and the form refuses anything that would break them.</figcaption>
+      </figure>
+      <figure class="shot-tile">
+        <div class="shot">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="screenshots/websites-dark-1280.webp">
+            <img src="screenshots/websites-1280.webp" width="1280" height="800" alt="The Websites page: each domain's site, its Let's Encrypt certificate and days left, the names it answers, and the command to upload it." loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <figcaption><strong>Websites.</strong> Each domain's site and certificate, and the one command to upload it.</figcaption>
+      </figure>
+      <figure class="shot-tile">
+        <div class="shot">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="screenshots/backups-dark-1280.webp">
+            <img src="screenshots/backups-1280.webp" width="1280" height="800" alt="The Backups page: the copy on this server and the off-site copy, each saved 4 hours ago, and the recent nightly runs." loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <figcaption><strong>Backups.</strong> Both copies, when each last saved, and every recent run. Back up now with one click.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
 <section id="miab" class="band-section">
   <div class="wrap stack">
     <div class="intro">
@@ -93,7 +148,7 @@
           <tr><th scope="row">Webmail</th><td>Roundcube</td><td>Bulwark</td></tr>
           <tr><th scope="row">Nameserver</th><td>nsd, DNSSEC</td><td>Knot DNS, DNSSEC</td></tr>
           <tr><th scope="row">Backups</th><td>duplicity, local or remote</td><td>restic format, local and S3 with object lock</td></tr>
-          <tr><th scope="row">Settings</th><td>Changed in the control panel</td><td>One file, <code>posthold.toml</code>; <code>apply</code> and <code>check</code></td></tr>
+          <tr><th scope="row">Settings</th><td>Changed in the control panel</td><td>One file, <code>posthold.toml</code>, edited by hand or from the panel; <code>apply</code> and <code>check</code></td></tr>
           <tr><th scope="row">System</th><td>Ubuntu 22.04</td><td>Debian 13</td></tr>
         </tbody>
       </table>
@@ -171,8 +226,8 @@
     </article>
     <article class="card feature">
       <svg class="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><path d="M4 13l4 4L20 5"/></svg>
-      <h3>A panel that tells the truth</h3>
-      <p>admin.yourdomain shows every check, problems first, in plain words with the fix. Sign in with your mail administrator account.</p>
+      <h3>Checked every night</h3>
+      <p>DNS, certificates, DKIM, blocklists, backups and the firewall, every night. You get an email when something changes, and another when it’s fixed.</p>
     </article>
   </div>
 </section>
@@ -223,7 +278,7 @@ chmod +x posthold-x86_64-linux
   </svg>
   <div class="missing-text">
     <h2>Missing something?</h2>
-    <p>Posthold is young. If Mail-in-a-Box does something you rely on and Posthold doesn’t, or you want something neither does, say so. Known gaps today: editing websites and backups from the panel (they live in <code>posthold.toml</code> for now), and sending mail over IPv6.</p>
+    <p>Posthold is young. If Mail-in-a-Box does something you rely on and Posthold doesn’t, or you want something neither does, say so. Known gaps today: adding a domain from the panel (it’s a line in <code>posthold.toml</code> for now), a second nameserver, and sending mail over IPv6.</p>
     <div class="actions">
       <a class="button button-primary" href="mailto:hello@posthold.org?subject=Posthold%20feature">Suggest a feature</a>
       <a class="button" href="/changelog.txt">Read the changelog</a>
