@@ -336,7 +336,16 @@ pub(crate) fn stalwart_user() -> Result<()> {
     if system::run("id", &["-u", "stalwart"]).is_err() {
         system::run(
             "useradd",
-            &["--system", "--user-group", "--home-dir", "/var/lib/stalwart", "--no-create-home", "--shell", "/usr/sbin/nologin", "stalwart"],
+            &[
+                "--system",
+                "--user-group",
+                "--home-dir",
+                "/var/lib/stalwart",
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                "stalwart",
+            ],
         )?;
     }
     std::fs::create_dir_all("/etc/stalwart").map_err(|e| e.to_string())?;
@@ -380,7 +389,8 @@ fn handoff(cfg: &Config) -> Result<()> {
     // Stalwart publishes its records to Knot shortly after it starts.
     let s = Stalwart::local()?;
     let published = system::wait_for("Stalwart's DNS records in Knot", 120, || {
-        let missing: usize = apply::dns_status(cfg, &s)?.iter().map(|(_, missing, total)| if *total == 0 { 1 } else { missing.len() }).sum();
+        let missing: usize =
+            apply::dns_status(cfg, &s)?.iter().map(|(_, missing, total)| if *total == 0 { 1 } else { missing.len() }).sum();
         if missing == 0 { Ok(()) } else { Err(format!("{missing} RRsets not served yet")) }
     });
     if let Err(e) = published {
@@ -403,9 +413,14 @@ fn handoff(cfg: &Config) -> Result<()> {
 
     // Stalwart activates DKIM keys once it sees their DNS records: seconds when
     // the delegation is already visible, hours when resolvers cache old records.
-    let signed = system::wait_for("an active DKIM key", 60, || {
-        if apply::dkim_unsigned(cfg, &s)? { Err("keys pending".to_string()) } else { Ok(()) }
-    });
+    let signed =
+        system::wait_for(
+            "an active DKIM key",
+            60,
+            || {
+                if apply::dkim_unsigned(cfg, &s)? { Err("keys pending".to_string()) } else { Ok(()) }
+            },
+        );
     println!("\nBefore sending mail:");
     if signed.is_err() {
         println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");

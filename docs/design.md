@@ -455,7 +455,7 @@ Redesigned on 17 December 2026; mockup in the Posthold panel design canvas. The 
 
 No entrance animation on the findings: the page reloads every 3 seconds while a check runs, and rows sliding in each time would distract. To be checked in the bed: whether the timed refresh counts as a reload, which view transitions skip, and if so whether a refresh to `/` by URL keeps the fade.
 
-**Tests.** Unit tests: help is dropped on passing checks, an old `check.json` loads, the page renders problems, waiting items, DS records and the grouped passing checks from a sample report, and only the known assets are served. Still to do in the bed: the page with a failing S3 copy, a pending certificate and a clean run, in light and dark.
+**Tests.** Unit tests: help is dropped on passing checks, an old `check.json` loads, the page renders problems, waiting items, DS records and the grouped passing checks from a sample report, and only the known assets are served. The bed run on 17 December 2026 rendered the page in Chromium for a fresh install, a clean run, a pending certificate and DKIM keys, and an unreachable bucket, in light and dark. It found one problem: an unreachable bucket showed three failures (the copy, its lock, its lifecycle) and its error twice. Now `check` asks the bucket first and stops there when it fails, with one problem in plain words by the kind of failure (`s3::S3Error`): it doesn't answer, it refuses the key, it is gone, it is in another region, or another error. The raw error stays in the small line.
 
 **Later.** DNS, Websites and Backups pages (mocked up on the same canvas) need the queue to carry more than `check`: `apply`, "back up now" and "retry certificate". Tabs arrive with the second page.
 

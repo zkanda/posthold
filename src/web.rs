@@ -139,7 +139,14 @@ mod tests {
         let r = routes(&cfg("mail.example.org", &["example.org", "example.net"]));
         assert_eq!(r.route(Some("example.org")), &Route::Site(name("example.org")));
         assert_eq!(r.route(Some("WWW.Example.Net.")), &Route::RedirectToApex(name("example.net")));
-        for stalwart in [Some("mail.example.org"), Some("mta-sts.example.net"), Some("autoconfig.example.org"), Some("unknown.example.org"), Some("not a name"), None] {
+        for stalwart in [
+            Some("mail.example.org"),
+            Some("mta-sts.example.net"),
+            Some("autoconfig.example.org"),
+            Some("unknown.example.org"),
+            Some("not a name"),
+            None,
+        ] {
             assert_eq!(r.route(stalwart), &Route::Stalwart, "{stalwart:?}");
         }
         assert_eq!(r.route(Some("admin.example.org")), &Route::Panel(name("example.org")));

@@ -87,12 +87,8 @@ pub fn zone_of<'a>(cfg: &'a Config, name: &RecordName) -> Option<&'a Fqdn> {
 /// an RRset Posthold publishes itself (`apply::own_records`, the one list of
 /// them), a CNAME beside other data, a bad TTL.
 pub fn validate(cfg: &Config) -> Result<()> {
-    let ours: BTreeSet<(String, &str)> = cfg
-        .domains
-        .iter()
-        .flat_map(|z| crate::apply::own_records(cfg, z))
-        .map(|r| (r.owner.to_string(), r.rdata.rtype()))
-        .collect();
+    let ours: BTreeSet<(String, &str)> =
+        cfg.domains.iter().flat_map(|z| crate::apply::own_records(cfg, z)).map(|r| (r.owner.to_string(), r.rdata.rtype())).collect();
     for r in &cfg.records {
         let name = r.name.as_str();
         if zone_of(cfg, &r.name).is_none() {
@@ -125,7 +121,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
 /// Refuses records that would collide with an RRset Stalwart publishes, given
 /// its intended (owner, type) pairs. TXT at a name Stalwart does not own, such
 /// as the apex, may sit beside Stalwart's, except a second SPF record.
-pub fn stalwart_conflict(r: &DnsRecord, intended: &[(String, String)], owns_txt: impl Fn(&str) -> bool) -> Option<String> {
+pub fn stalwart_conflict(r: &DnsRecord, intended: &[crate::apply::Rrset], owns_txt: impl Fn(&str) -> bool) -> Option<String> {
     let name = r.name.as_str();
     let at_name: Vec<&str> = intended.iter().filter(|(o, _)| o == name).map(|(_, t)| t.as_str()).collect();
     if at_name.is_empty() {
@@ -261,11 +257,7 @@ pub fn status(cfg: &Config) -> Vec<(Fqdn, usize, Vec<String>)> {
         if mine.is_empty() {
             continue;
         }
-        let missing = mine
-            .iter()
-            .filter(|r| !served(zone, &r.name, &r.data))
-            .map(|r| r.to_string())
-            .collect();
+        let missing = mine.iter().filter(|r| !served(zone, &r.name, &r.data)).map(|r| r.to_string()).collect();
         out.push((zone.clone(), mine.len(), missing));
     }
     out

@@ -370,7 +370,10 @@ impl Config {
         }
         // postmaster@ of each hosted domain forwards to admin_email.
         if self.domains.iter().any(|d| self.admin_email.as_str().eq_ignore_ascii_case(&format!("postmaster@{d}"))) {
-            return Err(format!("admin_email {} would forward to itself: postmaster@ of a hosted domain forwards to admin_email", self.admin_email));
+            return Err(format!(
+                "admin_email {} would forward to itself: postmaster@ of a hosted domain forwards to admin_email",
+                self.admin_email
+            ));
         }
         crate::records::validate(self)
     }
@@ -419,7 +422,12 @@ mod tests {
 
     #[test]
     fn s3_endpoint() {
-        for ok in ["https://fsn1.your-objectstorage.com", "https://s3.eu-central-1.amazonaws.com/", "http://10.0.0.5:9000", "https://minio.lan:9000"] {
+        for ok in [
+            "https://fsn1.your-objectstorage.com",
+            "https://s3.eu-central-1.amazonaws.com/",
+            "http://10.0.0.5:9000",
+            "https://minio.lan:9000",
+        ] {
             assert!(S3Endpoint::try_from(ok.to_string()).is_ok(), "{ok}");
         }
         for bad in ["http://s3.amazonaws.com", "http://45.10.20.30:9000", "s3.amazonaws.com", "ftp://x.example.com", "https://"] {
@@ -437,9 +445,25 @@ mod tests {
             assert!(PublicIpv4::try_from(ok.to_string()).is_ok(), "{ok}");
         }
         for bad in [
-            "0.1.2.3", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.255", "192.0.0.8",
-            "192.0.2.1", "192.168.1.1", "198.18.0.1", "198.19.255.1", "198.51.100.1", "203.0.113.1", "224.0.0.1",
-            "240.0.0.1", "255.255.255.255", "1.2.3", "mail",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "1.2.3",
+            "mail",
         ] {
             assert!(PublicIpv4::try_from(bad.to_string()).is_err(), "{bad}");
         }

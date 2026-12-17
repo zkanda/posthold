@@ -85,7 +85,9 @@ async fn headers(mut res: Response) -> Response {
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
     );
     h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     res
@@ -237,7 +239,15 @@ impl StatusPage {
                 let n = problems.len();
                 (format!("{} {} you", count(n), if n == 1 { "thing needs" } else { "things need" }), when, "fail")
             } else if !waiting.is_empty() {
-                ("Almost there".to_string(), format!("Nothing needs you; {} still {}. {when}", count(waiting.len()).to_lowercase(), if waiting.len() == 1 { "waits" } else { "wait" }), "wait")
+                (
+                    "Almost there".to_string(),
+                    format!(
+                        "Nothing needs you; {} still {}. {when}",
+                        count(waiting.len()).to_lowercase(),
+                        if waiting.len() == 1 { "waits" } else { "wait" }
+                    ),
+                    "wait",
+                )
             } else {
                 ("Everything checks out".to_string(), format!("All {passing} checks pass. {when}"), "ok")
             }
@@ -339,7 +349,8 @@ struct Done {
 /// Stalwart sends the browser back here with a code.
 async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done): Query<Done>) -> Response {
     let Some(key) = &p.key else { return not_set_up() };
-    let attempt: Option<Attempt> = read_cookie(&headers, SIGNIN_COOKIE).and_then(|c| open(key, SIGNIN_COOKIE, c)).filter(|a: &Attempt| a.expires > panel::now());
+    let attempt: Option<Attempt> =
+        read_cookie(&headers, SIGNIN_COOKIE).and_then(|c| open(key, SIGNIN_COOKIE, c)).filter(|a: &Attempt| a.expires > panel::now());
     let clear = cookie(SIGNIN_COOKIE, "", "/signin", 0);
     let fail = |text: &str| {
         eprintln!("posthold serve: panel: sign-in refused: {text}");
@@ -401,7 +412,11 @@ async fn run_check(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): 
             Ok(()) => eprintln!("posthold serve: panel: {} asked for a check", session.user),
             Err(e) => {
                 eprintln!("posthold serve: panel: cannot queue a check: {e}");
-                return message(StatusCode::INTERNAL_SERVER_ERROR, "Check not started", "The request could not be queued; see `journalctl -u posthold-serve`.");
+                return message(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Check not started",
+                    "The request could not be queued; see `journalctl -u posthold-serve`.",
+                );
             }
         }
     }
@@ -461,7 +476,11 @@ impl Panel {
     /// stale page is not mistaken for a click that did nothing.
     fn refused(&self, headers: &HeaderMap) -> Response {
         match self.session(headers) {
-            Some(_) => message(StatusCode::FORBIDDEN, "Form expired", "The page was out of date or came from another site. Reload the panel and try again."),
+            Some(_) => message(
+                StatusCode::FORBIDDEN,
+                "Form expired",
+                "The page was out of date or came from another site. Reload the panel and try again.",
+            ),
             None => Redirect::to("/").into_response(),
         }
     }
@@ -564,7 +583,8 @@ mod tests {
 
     #[test]
     fn posts_need_the_session_csrf_and_origin() {
-        let p = Panel { server: name("mail.example.org"), name: name("admin.example.org"), key: Some(b"key".to_vec()), queue: PathBuf::new() };
+        let p =
+            Panel { server: name("mail.example.org"), name: name("admin.example.org"), key: Some(b"key".to_vec()), queue: PathBuf::new() };
         let c = seal(b"key", SESSION_COOKIE, &Session { user: "admin".into(), expires: u64::MAX });
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, HeaderValue::from_str(&format!("other=1; {SESSION_COOKIE}={c}")).unwrap());
@@ -602,11 +622,15 @@ mod tests {
         r.ds("posthold.org", "23131 13 2 ABCDEF");
         r.check(true, "stalwart", "certificate for mail.posthold.org, 74 days left");
         r.check(true, "dkim", "posthold.org: key 202612r active");
-        r.push(Level::Wait, "dkim", "example.org: key 202612e pending; mail from example.org is unsigned until a key is active")
-            .help("example.org's signing key is pending", "Mail from example.org goes out unsigned until Stalwart sees the key in DNS and turns it on.");
+        r.push(Level::Wait, "dkim", "example.org: key 202612e pending; mail from example.org is unsigned until a key is active").help(
+            "example.org's signing key is pending",
+            "Mail from example.org goes out unsigned until Stalwart sees the key in DNS and turns it on.",
+        );
         r.check(true, "web", "posthold serve running");
-        r.push(Level::Wait, "web", "example.org: the certificate waits until resolvers see this server's nameservers")
-            .help("example.org's certificate waits for its nameservers", "Resolvers don't see this server as example.org's nameserver yet.");
+        r.push(Level::Wait, "web", "example.org: the certificate waits until resolvers see this server's nameservers").help(
+            "example.org's certificate waits for its nameservers",
+            "Resolvers don't see this server as example.org's nameserver yet.",
+        );
         r.check(true, "backup", "local: newest snapshot is 13 h old (limit 26 h)");
         r.check(false, "backup", "S3: newest snapshot is 61 h old (limit 26 h)")
             .help("The off-site copy is 61 hours old", "The nightly backup should keep it under 26 hours. Its log says why it didn't.")
@@ -632,7 +656,10 @@ mod tests {
         assert_eq!(p.mood, "fail");
         let titles: Vec<&str> = p.problems.iter().map(|i| i.title.as_str()).collect();
         // Failures before warnings; without help, the raw line is the title.
-        assert_eq!(titles, ["The off-site copy is 61 hours old", "firewall: posthold ruleset loaded", "5.222.127.119 is on the PSBL blocklist"]);
+        assert_eq!(
+            titles,
+            ["The off-site copy is 61 hours old", "firewall: posthold ruleset loaded", "5.222.127.119 is on the PSBL blocklist"]
+        );
         assert_eq!(p.problems[0].command.as_deref(), Some("journalctl -u posthold-backup"));
         assert!(p.problems[0].show_raw && !p.problems[1].show_raw);
         assert_eq!(p.problems[2].url.as_deref(), Some("https://psbl.org/"));
@@ -688,10 +715,19 @@ mod tests {
         }
         let mut clear = sample();
         clear.report.findings.retain(|f| matches!(f.level, Level::Ok | Level::Info));
-        for (name, p) in [("problems", page(false, Some(sample()))), ("running", page(true, Some(sample()))), ("clear", page(false, Some(clear))), ("never", page(false, None))] {
+        for (name, p) in [
+            ("problems", page(false, Some(sample()))),
+            ("running", page(true, Some(sample()))),
+            ("clear", page(false, Some(clear))),
+            ("never", page(false, None)),
+        ] {
             std::fs::write(dir.join(format!("{name}.html")), p.render().unwrap()).unwrap();
         }
-        std::fs::write(dir.join("message.html"), MessagePage { title: "Not signed in", text: "admin@example.net is not an administrator of this server." }.render().unwrap()).unwrap();
+        std::fs::write(
+            dir.join("message.html"),
+            MessagePage { title: "Not signed in", text: "admin@example.net is not an administrator of this server." }.render().unwrap(),
+        )
+        .unwrap();
     }
 
     fn name(s: &str) -> Fqdn {

@@ -31,9 +31,21 @@ struct List {
 
 const LISTS: [List; 5] = [
     List { name: "Spamhaus ZEN", zone: "zen.spamhaus.org", kind: Kind::Ip, test: "127.0.0.2", removal: "https://check.spamhaus.org/" },
-    List { name: "Barracuda", zone: "b.barracudacentral.org", kind: Kind::Ip, test: "127.0.0.2", removal: "https://www.barracudacentral.org/rbl/removal-request" },
+    List {
+        name: "Barracuda",
+        zone: "b.barracudacentral.org",
+        kind: Kind::Ip,
+        test: "127.0.0.2",
+        removal: "https://www.barracudacentral.org/rbl/removal-request",
+    },
     List { name: "PSBL", zone: "psbl.surriel.com", kind: Kind::Ip, test: "127.0.0.2", removal: "https://psbl.org/" },
-    List { name: "Spamhaus DBL", zone: "dbl.spamhaus.org", kind: Kind::Domain, test: "dbltest.com", removal: "https://check.spamhaus.org/" },
+    List {
+        name: "Spamhaus DBL",
+        zone: "dbl.spamhaus.org",
+        kind: Kind::Domain,
+        test: "dbltest.com",
+        removal: "https://check.spamhaus.org/",
+    },
     List { name: "URIBL", zone: "multi.uribl.com", kind: Kind::Domain, test: "test.uribl.com", removal: "https://admin.uribl.com/" },
 ];
 

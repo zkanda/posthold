@@ -57,10 +57,7 @@ impl Ruleset {
 
 /// Ports from `sshd -T`; 22 when sshd is absent or reports none.
 fn ssh_ports() -> Vec<u16> {
-    let ports: Vec<u16> = system::run("sshd", &["-T"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.strip_prefix("port ")?.trim().parse().ok())
-        .collect();
+    let ports: Vec<u16> =
+        system::run("sshd", &["-T"]).unwrap_or_default().lines().filter_map(|l| l.strip_prefix("port ")?.trim().parse().ok()).collect();
     if ports.is_empty() { vec![22] } else { ports }
 }
