@@ -41,9 +41,9 @@ use serde_json::json;
 use std::{path::Path, sync::Arc};
 
 /// Kept snapshots: one a day for a week, one a week for a month, one a month for a year.
-const KEEP_DAILY: i32 = 7;
-const KEEP_WEEKLY: i32 = 4;
-const KEEP_MONTHLY: i32 = 12;
+pub const KEEP_DAILY: i32 = 7;
+pub const KEEP_WEEKLY: i32 = 4;
+pub const KEEP_MONTHLY: i32 = 12;
 /// `check` fails when the newest snapshot is older than this.
 pub const MAX_AGE_HOURS: i64 = 26;
 /// The repository's directory inside the bucket.
@@ -245,26 +245,137 @@ fn ask_target(endpoint: S3Endpoint, old: Option<&BackupTarget>) -> Result<(Backu
 // ---------- backup ----------
 
 /// `posthold backup`: one snapshot now, into the local repository and the
-/// bucket, then the retention policy. The nightly timer runs this.
+/// bucket, then the retention policy. The nightly timer runs this. Each run
+/// is recorded for the panel's Backups page, whatever its outcome.
 pub fn run(cfg: &Config) -> Result<()> {
     if cfg.backup.is_off() {
         println!("backup: off (local = false under [backup], and no bucket)");
         return Ok(());
     }
-    ensure_secrets()?;
-    let secrets = BackupSecrets::load()?;
-    let result = stage(cfg).and_then(|()| {
+    let at = crate::panel::now();
+    let mut copies = Vec::new();
+    let result = ensure_secrets().and_then(|()| BackupSecrets::load()).and_then(|secrets| {
+        stage(cfg)?;
         // Both copies are attempted; either failing fails the run.
-        let local = if cfg.backup.local { upload(cfg, &Store::Local(paths::LOCAL_REPO), &secrets) } else { Ok(()) };
-        let remote = match &cfg.backup.s3 {
-            Some(target) => upload(cfg, &Store::S3(target), &secrets).and_then(|()| extend_locks(target, &secrets)),
-            None => Ok(()),
-        };
-        local.and(remote)
+        let local = cfg.backup.local.then(|| {
+            let saved = upload(cfg, &Store::Local(paths::LOCAL_REPO), &secrets);
+            copies.push(CopyRun::new(Copy::Local, saved.clone(), Ok(None)));
+            saved.map(|_| ())
+        });
+        let remote = cfg.backup.s3.as_ref().map(|target| {
+            let saved = upload(cfg, &Store::S3(target), &secrets);
+            let lock = if saved.is_ok() { extend_locks(target, &secrets).map(Some) } else { Ok(None) };
+            let result = saved.as_ref().map(|_| ()).map_err(Clone::clone).and(lock.clone().map(|_| ()));
+            copies.push(CopyRun::new(Copy::OffSite, saved, lock));
+            result
+        });
+        local.unwrap_or(Ok(())).and(remote.unwrap_or(Ok(())))
     });
     // The staged copy holds every mailbox; never leave it lying around.
     let _ = std::fs::remove_dir_all(paths::BACKUP_STAGING);
+    if let Err(e) = save_run(Run { at, error: result.clone().err(), copies }) {
+        println!("backup: not recorded for the panel: {e}");
+    }
     result
+}
+
+/// One run of `posthold backup`, for the panel. The run's result, like
+/// `check.json`: not a copy of the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    /// Unix seconds, when it started.
+    pub at: u64,
+    /// Why the run failed, if it did; also when no copy was reached.
+    pub error: Option<String>,
+    /// Each copy it tried, in order.
+    pub copies: Vec<CopyRun>,
+}
+
+/// Which copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Copy {
+    /// The repository in /var/backups/posthold.
+    Local,
+    /// The repository in the S3 bucket.
+    OffSite,
+}
+
+/// How one copy went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyRun {
+    pub copy: Copy,
+    /// The snapshot, once stored.
+    pub saved: Option<Saved>,
+    /// The bucket's default lock, read while extending the locks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<SavedLock>,
+    /// Why this copy failed.
+    pub error: Option<String>,
+}
+
+impl CopyRun {
+    fn new(copy: Copy, saved: Result<Saved>, lock: Result<Option<Lock>>) -> CopyRun {
+        let (saved, mut error) = match saved {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(e)),
+        };
+        let lock = match lock {
+            Ok(l) => l.map(|l| SavedLock { mode: l.mode, days: l.days }),
+            Err(e) => {
+                error = Some(e);
+                None
+            }
+        };
+        CopyRun { copy, saved, lock, error }
+    }
+}
+
+/// One snapshot as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    /// The snapshot id's first 8 hex digits, as `rustic` shows it.
+    pub snapshot: String,
+    /// Bytes new in the repository, packed.
+    pub added: u64,
+    /// Bytes the snapshot covers.
+    pub total: u64,
+    /// Snapshots the repository keeps after retention.
+    pub kept: usize,
+}
+
+/// The bucket's default object lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedLock {
+    pub mode: String,
+    pub days: u32,
+}
+
+/// Runs kept, newest first.
+const RUNS_KEPT: usize = 30;
+
+fn save_run(run: Run) -> Result<()> {
+    let mut runs = load_runs();
+    runs.insert(0, run);
+    runs.truncate(RUNS_KEPT);
+    let json = serde_json::to_string_pretty(&runs).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(paths::PANEL_DIR).map_err(|e| format!("{}: {e}", paths::PANEL_DIR))?;
+    system::write_file(paths::PANEL_BACKUPS, &json, 0o600, ROOT).map(|_| ())
+}
+
+/// The latest runs, newest first.
+pub fn load_runs() -> Vec<Run> {
+    std::fs::read_to_string(paths::PANEL_BACKUPS).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// "4.2 GiB", for people.
+pub fn bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GiB", n as f64 / f64::from(1u32 << 30)),
+        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20)),
+        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
+        n => format!("{n} B"),
+    }
 }
 
 /// Writes the three parts into the staging directory.
@@ -364,7 +475,7 @@ fn stalwart_backup_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Stores the staging directory as one snapshot, then forgets and prunes.
-fn upload(cfg: &Config, store: &Store, secrets: &BackupSecrets) -> Result<()> {
+fn upload(cfg: &Config, store: &Store, secrets: &BackupSecrets) -> Result<Saved> {
     let repo = open_or_init(store, secrets)?.to_indexed_ids().map_err(rustic_err("reading the backup index"))?;
     let snap = SnapshotOptions::default().host(cfg.hostname.to_string()).to_snapshot().map_err(rustic_err("snapshot"))?;
     let source = PathList::from_string(paths::BACKUP_STAGING)
@@ -373,25 +484,18 @@ fn upload(cfg: &Config, store: &Store, secrets: &BackupSecrets) -> Result<()> {
         .map_err(|e| format!("snapshot source: {e:?}"))?;
     let snap = repo.backup(&BackupOptions::default(), &source, snap).map_err(rustic_err("uploading the backup"))?;
     let summary = snap.summary.as_ref();
-    println!(
-        "backup: snapshot {} in {} ({} new, {} in total)",
-        &snap.id.to_string()[..8],
-        store.name(),
-        bytes(summary.map_or(0, |s| s.data_added_packed)),
-        bytes(summary.map_or(0, |s| s.total_bytes_processed)),
-    );
+    let (id, added, total) =
+        (snap.id.to_string()[..8].to_string(), summary.map_or(0, |s| s.data_added_packed), summary.map_or(0, |s| s.total_bytes_processed));
+    println!("backup: snapshot {} in {} ({} new, {} in total)", id, store.name(), bytes(added), bytes(total),);
 
     // Retention, then prune what no snapshot needs any more.
     let repo = repo.drop_index();
     let keep = KeepOptions::default().keep_daily(KEEP_DAILY).keep_weekly(KEEP_WEEKLY).keep_monthly(KEEP_MONTHLY);
     let now = Zoned::now();
-    let forget: Vec<_> = keep
-        .apply(repo.get_all_snapshots().map_err(rustic_err("listing snapshots"))?, &now)
-        .map_err(rustic_err("retention"))?
-        .into_iter()
-        .filter(|s| !s.keep)
-        .map(|s| s.snapshot.id)
-        .collect();
+    let all = repo.get_all_snapshots().map_err(rustic_err("listing snapshots"))?;
+    let count = all.len();
+    let forget: Vec<_> =
+        keep.apply(all, &now).map_err(rustic_err("retention"))?.into_iter().filter(|s| !s.keep).map(|s| s.snapshot.id).collect();
     if !forget.is_empty() {
         repo.delete_snapshots(&forget).map_err(rustic_err("forgetting old snapshots"))?;
         let opts = PruneOptions::default();
@@ -399,17 +503,17 @@ fn upload(cfg: &Config, store: &Store, secrets: &BackupSecrets) -> Result<()> {
         repo.prune(&opts, plan).map_err(rustic_err("pruning"))?;
         println!("backup: {}: forgot {} old snapshot(s) and pruned unused data", store.name(), forget.len());
     }
-    Ok(())
+    Ok(Saved { snapshot: id, added, total, kept: count - forget.len() })
 }
 
 /// Keeps every object the repository still uses locked for at least
 /// LOCK_REFRESH_DAYS more days. New objects get the bucket's default lock;
 /// old ones (most of the mail, unchanged for months) would otherwise lose
 /// theirs 30 days after upload.
-fn extend_locks(target: &BackupTarget, secrets: &BackupSecrets) -> Result<()> {
+fn extend_locks(target: &BackupTarget, secrets: &BackupSecrets) -> Result<Lock> {
     let bucket = secrets.bucket(target)?;
-    let mode = match bucket.lock()? {
-        LockState::Default(lock) => lock.mode,
+    let lock = match bucket.lock()? {
+        LockState::Default(lock) => lock,
         LockState::NoDefault => {
             return Err(format!("bucket {}: object lock has no default retention; run `posthold backup setup`", target.bucket));
         }
@@ -426,23 +530,14 @@ fn extend_locks(target: &BackupTarget, secrets: &BackupSecrets) -> Result<()> {
             continue;
         }
         if bucket.retention(&key)?.is_none_or(|t| t < soon) {
-            bucket.set_retention(&key, &mode, until)?;
+            bucket.set_retention(&key, &lock.mode, until)?;
             extended += 1;
         }
     }
     if extended > 0 {
         println!("backup: extended the lock on {extended} object(s) in {} by {LOCK_DAYS} days", target.bucket);
     }
-    Ok(())
-}
-
-fn bytes(n: u64) -> String {
-    match n {
-        n if n >= 1 << 30 => format!("{:.1} GiB", n as f64 / f64::from(1u32 << 30)),
-        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20)),
-        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
-        n => format!("{n} B"),
-    }
+    Ok(lock)
 }
 
 /// Hours since the newest snapshot in `store`, or `None` when there is none.

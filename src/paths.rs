@@ -84,5 +84,7 @@ pub const PANEL_STATUS: &str = "/var/lib/posthold/panel/check.json";
 pub const PANEL_QUEUE: &str = "/var/lib/posthold/panel/queue";
 /// How the panel's latest changes ended, newest first.
 pub const PANEL_RESULTS: &str = "/var/lib/posthold/panel/results.json";
+/// The latest backup runs, newest first, for the panel.
+pub const PANEL_BACKUPS: &str = "/var/lib/posthold/panel/backups.json";
 pub const QUEUE_PATH: &str = "/etc/systemd/system/posthold-queue.path";
 pub const QUEUE_SERVICE: &str = "/etc/systemd/system/posthold-queue.service";
