@@ -12,7 +12,7 @@ use crate::{
     paths, system,
     web::{self, CertPlan},
 };
-use instant_acme::{Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus, RetryPolicy};
+use instant_acme::{Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder, Order, OrderStatus, Problem, RetryPolicy};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 
@@ -152,8 +152,42 @@ struct StoredAccount {
     credentials: AccountCredentials,
 }
 
+/// The ACME directory in use: Let's Encrypt, unless a test points elsewhere.
+fn directory() -> String {
+    std::env::var(DIRECTORY_ENV).unwrap_or_else(|_| LetsEncrypt::Production.url().to_string())
+}
+
+/// The CAA issuer name for an ACME directory: its host's last two labels,
+/// `letsencrypt.org` for Let's Encrypt, as Stalwart derives it.
+pub fn caa_issuer(directory: &str) -> String {
+    let host = directory.split("://").nth(1).unwrap_or(directory).split(['/', ':']).next().unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').collect();
+    labels[labels.len().saturating_sub(2)..].join(".")
+}
+
+/// Posthold's account URI and CAA issuer, if the account exists already.
+pub fn stored_account() -> Option<(String, String)> {
+    let text = std::fs::read_to_string(paths::ACME_ACCOUNT).ok()?;
+    let stored: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let directory = directory();
+    if stored["directory"].as_str() != Some(directory.as_str()) {
+        return None;
+    }
+    Some((stored["credentials"]["id"].as_str()?.to_string(), caa_issuer(&directory)))
+}
+
+/// Posthold's account URI and CAA issuer, registering the account first if needed.
+pub fn ensure_account() -> Result<(String, String)> {
+    if let Some(known) = stored_account() {
+        return Ok(known);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let account = runtime.block_on(account()).map_err(|e| format!("ACME account: {e}"))?;
+    Ok((account.id().to_string(), caa_issuer(&directory())))
+}
+
 async fn account() -> Result<Account> {
-    let directory = std::env::var(DIRECTORY_ENV).unwrap_or_else(|_| LetsEncrypt::Production.url().to_string());
+    let directory = directory();
     let builder = || match std::env::var(ROOT_ENV) {
         Ok(root) => Account::builder_with_root(root),
         Err(_) => Account::builder(),
@@ -196,7 +230,7 @@ async fn issue(account: &Account, plan: &CertPlan) -> Result<(String, String)> {
         let policy = RetryPolicy::new().timeout(Duration::from_secs(120));
         let status = order.poll_ready(&policy).await.map_err(|e| e.to_string())?;
         if status != OrderStatus::Ready {
-            return Err(format!("order is {status:?}: Let's Encrypt could not see the _acme-challenge records"));
+            return Err(format!("order is {status:?}: {}", why_not_ready(&mut order).await));
         }
         let key = order.finalize().await.map_err(|e| e.to_string())?;
         let chain = order.poll_certificate(&policy).await.map_err(|e| e.to_string())?;
@@ -207,6 +241,32 @@ async fn issue(account: &Account, plan: &CertPlan) -> Result<(String, String)> {
         let _ = Knot.remove(&plan.domain, &owner, "TXT");
     }
     result
+}
+
+/// What the CA said about an order that did not become ready: the order's
+/// own error, else each failed challenge's, such as a CAA refusal.
+async fn why_not_ready(order: &mut Order) -> String {
+    let mut reasons: Vec<String> = order.state().error.iter().map(problem_text).collect();
+    if reasons.is_empty() {
+        let mut auths = order.authorizations();
+        while let Some(Ok(mut auth)) = auths.next().await {
+            if let Ok(state) = auth.refresh().await {
+                reasons.extend(state.challenges.iter().filter_map(|c| c.error.as_ref()).map(problem_text));
+            }
+        }
+    }
+    reasons.dedup();
+    if reasons.is_empty() { "the CA gave no reason".into() } else { reasons.join("; ") }
+}
+
+fn problem_text(p: &Problem) -> String {
+    let mut text = p.detail.clone().or_else(|| p.r#type.clone()).unwrap_or_else(|| "unknown problem".into());
+    for sub in &p.subproblems {
+        if let Some(detail) = &sub.detail {
+            text.push_str(&format!("; {detail}"));
+        }
+    }
+    text
 }
 
 /// Writes the chain and key, root only, the key first.
