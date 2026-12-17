@@ -523,7 +523,7 @@ Files are uploaded over SFTP with the server’s SSH login; the panel has no fil
 
 `apply` publishes A records for each bare domain and www. A custom A, AAAA or CNAME record on a name replaces Posthold’s record, and the daemon stops serving that name (Mail-in-a-Box’s rule in `management/web_update.py`).
 
-The daemon answers GET and HEAD only, and never serves dotfiles such as `.git` or `.env`. `www.<domain>` and port 80 answer with a 308 redirect; port 80 answers 404 for names the server does not host.
+The daemon answers GET and HEAD only, and never serves dotfiles such as `.git` or `.env`. Text files are sent as UTF-8: the file server names a type from the extension but no charset, and browsers would otherwise guess one. `www.<domain>` and port 80 answer with a 308 redirect; port 80 answers 404 for names the server does not host.
 
 Website certificates come from Let’s Encrypt through DNS-01: Posthold writes the `_acme-challenge` TXT record into Knot itself, so no port 80 challenge is needed. It orders one once the domain’s nameservers include `ns1` under the hostname. `posthold-renew.timer` runs `posthold renew` hourly, which renews with a third of the lifetime left; `check` fails with a sixth left. Until a certificate exists, the daemon presents a self-signed one, so browsers warn and then show the site. Certificates live in `/var/lib/posthold/certs`, root only, and are not backed up.
 

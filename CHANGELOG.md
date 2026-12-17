@@ -12,9 +12,12 @@ request renames that section to the new version.
 - The panel's Backups page: each copy and its latest run, problems from the latest check, recent runs, "Back up now", and a switch for the copy on this server.
 
 ### Changed
-- The install commands download from posthold.org/releases, as `posthold upgrade` does, instead of GitHub.
+- The install commands download from posthold.org/releases, as `posthold upgrade` does.
 - `posthold backup` records each run's result for the panel, in `/var/lib/posthold/panel/backups.json`.
 - The panel won't turn off the copy on this server while there is no off-site copy: that would stop backups.
+
+### Fixed
+- Websites send text files (`.txt`, `.css`, `.js`) as UTF-8, so text beyond ASCII is no longer garbled.
 
 ## [0.0.13] - 2026-12-17
 
