@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.14] - 2026-12-18
+
 ### Added
 - The panel's Websites page: each domain's site, its certificate and why one is missing, the upload command, and "Retry certificate now".
 - The panel's Backups page: each copy and its latest run, problems from the latest check, recent runs, "Back up now", and a switch for the copy on this server.
