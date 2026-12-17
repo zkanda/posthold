@@ -1,78 +1,105 @@
 {% extends "panel/layout.html" %}
-{% block head %}{% if running %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block head %}{% if running %}<meta http-equiv="refresh" content="3; url=/">{% endif %}{% endblock %}
 {% block title %}Status{% endblock %}
 {% block nav %}
-<nav>
-  <a href="/webmail">Webmail</a>
-  <a href="/users">Users</a>
-  <a href="/account">Account</a>
-  <form method="post" action="/signout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Sign out {{ user }}</button></form>
+<nav class="account" aria-label="Account">
+  <a class="account-link" href="/webmail">Webmail <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a>
+  <a class="account-link" href="/users" title="Users, aliases and quotas, in Stalwart">Users <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a>
+  <span class="account-rule" aria-hidden="true"></span>
+  <a class="account-link account-user" href="/account" title="Your account: password and two-factor sign-in">{{ user }}</a>
+  <form class="account-form" method="post" action="/signout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button">Sign out</button></form>
 </nav>
 {% endblock %}
 {% block main %}
-<h1>Status</h1>
-<p class="muted">
-  {% match checked %}
-  {% when Some with (when) %}Checked {{ when }}.
-  {% when None %}Not checked yet.
-  {% endmatch %}
-</p>
-
-<div class="summary">
-  {% if running %}
-  <span class="pill">A check is running…</span>
-  {% else %}
-    {% if checked.is_some() %}
-      {% if problems.is_empty() && error.is_none() %}
-      <span class="pill good">All checks pass</span>
-      {% else %}
-      <span class="pill bad">{{ problems.len() }} problem{% if problems.len() != 1 %}s{% endif %}</span>
-      {% endif %}
-    {% endif %}
-  {% endif %}
+<div class="status-hero{% if running %} status-running{% endif %}">
+  <svg class="pigeon pigeon-mood-{{ mood }}" viewBox="0 0 160 160" role="img" aria-label="{{ mood_label }}">
+    <path d="M76 122v14m-6 2h12M96 122v14m-6 2h12" stroke="#E0708A" stroke-width="4" stroke-linecap="round" fill="none"/>
+    <path class="pigeon-line" d="M112 86L150 74L144 104Z" fill="#B7AEC2" stroke-width="3" stroke-linejoin="round"/>
+    <ellipse class="pigeon-line" cx="86" cy="96" rx="40" ry="30" fill="#E8E2EC" stroke-width="3"/>
+    <path class="pigeon-line" d="M80 90C98 78 124 86 124 100C114 114 92 112 80 102Z" fill="#CBC2D6" stroke-width="3" stroke-linejoin="round"/>
+    <rect class="pigeon-line" x="100" y="94" width="20" height="14" rx="2" fill="#fff" stroke-width="2.5"/>
+    <path class="pigeon-line" d="M100 96l10 6 10-6" stroke-width="2" fill="none" stroke-linejoin="round"/>
+    <rect class="pigeon-line" x="94" y="104" width="32" height="22" rx="5" fill="#1D5B9E" stroke-width="3"/>
+    <path class="pigeon-line" d="M94 111h32" stroke-width="2.5"/>
+    <path d="M66 74C80 88 94 98 104 104" stroke="#1D5B9E" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <path d="M44 68C52 82 70 84 80 74" stroke="#3FA796" stroke-width="7" fill="none" stroke-linecap="round"/>
+    <circle class="pigeon-line" cx="56" cy="52" r="24" fill="#E8E2EC" stroke-width="3"/>
+    <path class="pigeon-line" d="M58 28C58 20 66 18 71 23" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path class="pigeon-line" d="M34 52L19 58L34 62Z" fill="#F2A23A" stroke-width="2.5" stroke-linejoin="round"/>
+    <ellipse cx="61" cy="62" rx="5" ry="3" fill="#F4A7B9"/>
+    <g class="pigeon-ok"><path class="pigeon-line" d="M42 50q6-8 12 0" stroke-width="3.5" fill="none" stroke-linecap="round"/><path class="pigeon-line" d="M14 26l3 6 6 1-5 4 1 6-5-3-5 3 1-6-5-4 6-1z" fill="#F2C94C" stroke-width="1.5" stroke-linejoin="round"/></g>
+    <g class="pigeon-eye"><circle cx="48" cy="49" r="6" fill="#1C1A17"/><circle cx="46" cy="47" r="2" fill="#fff"/></g>
+    <g class="pigeon-dots"><circle cx="84" cy="22" r="3.5" fill="#8A8175"/><circle cx="96" cy="18" r="3.5" fill="#8A8175"/><circle cx="108" cy="14" r="3.5" fill="#8A8175"/></g>
+    <g class="pigeon-tear"><path class="pigeon-line" d="M38 38l15 5" stroke-width="3" stroke-linecap="round"/><path class="pigeon-line" d="M80 32q6 9 0 13q-6-4 0-13z" fill="#8FD0F2" stroke-width="2" stroke-linejoin="round"/></g>
+  </svg>
+  <div class="status-hero-text">
+    <h1 class="status-headline">{{ headline }}</h1>
+    <p class="status-subline" role="status">{{ subline }}</p>
+  </div>
   <form method="post" action="/check">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button class="button"{% if running %} disabled{% endif %}>Run check now</button>
+    <button class="button button-primary"{% if running %} disabled{% endif %}>{% if running %}Checking…{% else %}Run check now{% endif %}</button>
   </form>
 </div>
 
 {% if let Some(error) = error %}
-<p class="error">The check stopped early: {{ error }}</p>
+<section class="section" aria-labelledby="stopped">
+  <h2 id="stopped">Why the check stopped</h2>
+  <div class="card findings"><div class="status-stopped">{{ error }}</div></div>
+</section>
 {% endif %}
 
 {% if !problems.is_empty() %}
-<h2>Needs attention</h2>
-<ul class="findings">
-  {% for f in problems %}
-  <li class="{{ f.class }}"><span class="level">{{ f.level }}</span><span><span class="component">{{ f.component }}:</span> {{ f.message }}</span></li>
-  {% endfor %}
-</ul>
+<section class="section" aria-labelledby="needs">
+  <h2 id="needs">Needs you</h2>
+  <div class="card findings">
+    {% for p in problems %}{% include "panel/item.html" %}{% endfor %}
+  </div>
+</section>
 {% endif %}
 
 {% if !waiting.is_empty() %}
-<h2>Waiting</h2>
-<ul class="findings">
-  {% for f in waiting %}
-  <li class="{{ f.class }}"><span class="level">{{ f.level }}</span><span><span class="component">{{ f.component }}:</span> {{ f.message }}</span></li>
-  {% endfor %}
-</ul>
+<section class="section" aria-labelledby="waiting">
+  <div><h2 id="waiting">Waiting, nothing to do</h2><p class="section-note">These finish on their own. Each check retries hourly.</p></div>
+  <div class="card findings">
+    {% for p in waiting %}{% include "panel/item.html" %}{% endfor %}
+  </div>
+</section>
 {% endif %}
 
-<h2>Apps</h2>
-<div class="apps">
-  <a href="/webmail"><b>Webmail</b><span class="muted">Read and send mail</span></a>
-  <a href="/users"><b>Users and aliases</b><span class="muted">Stalwart's administration</span></a>
-  <a href="/account"><b>Your account</b><span class="muted">Password and two-factor sign-in</span></a>
-</div>
+{% if !registrar.is_empty() %}
+<section class="card registrar" aria-labelledby="registrar">
+  <div><h2 id="registrar">For your registrar</h2><p class="section-note">The DS record that turns on DNSSEC for each domain. Paste it once at the registrar, and again only after a key rollover.</p></div>
+  {% for d in registrar %}
+  <div class="registrar-row"><span class="registrar-domain">{{ d.domain }}</span><code class="copyable">{{ d.record }}</code></div>
+  {% endfor %}
+</section>
+{% endif %}
 
-{% if !all.is_empty() %}
-<details>
-  <summary>Every check ({{ all.len() }})</summary>
-  <ul class="findings">
-    {% for f in all %}
-    <li class="{{ f.class }}"><span class="level">{{ f.level }}</span><span><span class="component">{{ f.component }}:</span> {{ f.message }}</span></li>
+{% if !areas.is_empty() %}
+<details class="passing">
+  <summary class="passing-summary"><h2>{{ passing_title }}</h2><span class="button" aria-hidden="true"></span></summary>
+  <div class="areas">
+    {% for a in areas %}
+    <div class="card area">
+      <h3>{{ a.label }}</h3>
+      <ul class="area-lines">
+        {% for line in a.lines %}
+        <li class="area-line">{% if line.ok %}<svg class="area-ok" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke-width="3" aria-hidden="true"><path d="M4 12l5 5L20 6"/></svg>{% else %}<svg class="area-note" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>{% endif %}<span>{% if !line.ok %}<span class="visually-hidden">Note: </span>{% endif %}{{ line.text }}</span></li>
+        {% endfor %}
+      </ul>
+    </div>
     {% endfor %}
-  </ul>
+  </div>
 </details>
 {% endif %}
+
+<section class="section" aria-labelledby="stalwart">
+  <div><h2 id="stalwart">In Stalwart</h2><p class="section-note">Mail accounts live in Stalwart; these open it.</p></div>
+  <div class="apps">
+    <a class="card card-link" href="/webmail"><span class="card-link-title">Webmail</span><span class="card-link-note">Read and send mail</span></a>
+    <a class="card card-link" href="/users"><span class="card-link-title">Users and aliases</span><span class="card-link-note">Add people, aliases and quotas</span></a>
+    <a class="card card-link" href="/account"><span class="card-link-title">Your account</span><span class="card-link-note">Password and two-factor sign-in</span></a>
+  </div>
+</section>
 {% endblock %}

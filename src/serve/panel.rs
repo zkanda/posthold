@@ -13,7 +13,7 @@
 
 use crate::{
     config::Fqdn,
-    findings::{Finding, Level},
+    findings::{Ds, Finding, Fix, Level},
     panel::{self, Request},
     paths,
     stalwart::Stalwart,
@@ -68,6 +68,7 @@ pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
         .route("/webmail", app("/webmail"))
         .route("/users", app("/admin"))
         .route("/account", app("/account"))
+        .route("/assets/{*path}", get(asset))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(axum::middleware::map_response(headers))
         .with_state(panel)
@@ -76,14 +77,15 @@ pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
 /// No framing, no caching, nothing loaded from elsewhere.
 async fn headers(mut res: Response) -> Response {
     let h = res.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Fonts set their own; every page is fresh.
+    h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     // Not no-referrer: with it, browsers send `Origin: null` on the panel's own form posts.
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        HeaderValue::from_static("default-src 'none'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
     );
     h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     res
@@ -94,43 +96,174 @@ async fn headers(mut res: Response) -> Response {
 #[derive(Template)]
 #[template(path = "panel/status.html")]
 struct StatusPage {
-    server: String,
     user: String,
     csrf: String,
-    checked: Option<String>,
     running: bool,
+    headline: String,
+    subline: String,
+    /// The pigeon: `ok`, `wait` or `fail`.
+    mood: &'static str,
+    mood_label: &'static str,
     error: Option<String>,
-    problems: Vec<Line>,
-    waiting: Vec<Line>,
-    all: Vec<Line>,
+    problems: Vec<Item>,
+    waiting: Vec<Item>,
+    registrar: Vec<Ds>,
+    passing_title: String,
+    areas: Vec<Area>,
 }
 
 #[derive(Template)]
 #[template(path = "panel/message.html")]
 struct MessagePage<'a> {
-    server: &'a str,
     title: &'a str,
     text: &'a str,
 }
 
-/// One finding as the page shows it.
-struct Line {
+/// A finding that needs the admin or waits, in plain words where its check has them.
+struct Item {
     class: &'static str,
     level: &'static str,
-    component: String,
-    message: String,
+    title: String,
+    detail: Option<String>,
+    /// The line `check` prints, shown under the title unless it is the title.
+    raw: String,
+    show_raw: bool,
+    command: Option<String>,
+    url: Option<String>,
 }
 
-impl From<&Finding> for Line {
-    fn from(f: &Finding) -> Line {
+impl From<&Finding> for Item {
+    fn from(f: &Finding) -> Item {
         let (class, level) = match f.level {
-            Level::Ok => ("ok", "ok"),
-            Level::Fail => ("fail", "fail"),
-            Level::Warn => ("warn", "warn"),
-            Level::Wait => ("wait", "wait"),
-            Level::Info => ("info", "info"),
+            Level::Fail => ("fail", "FAIL"),
+            Level::Warn => ("warn", "WARN"),
+            Level::Wait => ("wait", "WAIT"),
+            Level::Ok => ("ok", "OK"),
+            Level::Info => ("info", "INFO"),
         };
-        Line { class, level, component: f.component.clone(), message: f.message.clone() }
+        let raw = format!("{}: {}", f.component, f.message);
+        let (title, detail, fix) = match &f.help {
+            Some(h) => (h.title.clone(), Some(h.detail.clone()), h.fix.clone()),
+            None => (raw.clone(), None, None),
+        };
+        let (command, url) = match fix {
+            Some(Fix::Run { command }) => (Some(command), None),
+            Some(Fix::Open { url }) => (None, Some(url)),
+            None => (None, None),
+        };
+        Item { class, level, show_raw: f.help.is_some(), title, detail, raw, command, url }
+    }
+}
+
+/// The checks that pass, by area, behind "Show all".
+struct Area {
+    label: &'static str,
+    lines: Vec<AreaLine>,
+}
+
+struct AreaLine {
+    /// A passing check; otherwise an `info` note.
+    ok: bool,
+    text: String,
+}
+
+/// Where a finding's component belongs on the page. Components that are a
+/// domain name are its DS line, which [`Report::ds`] also records.
+fn area(component: &str) -> &'static str {
+    match component {
+        "dns" | "dnssec" => "DNS",
+        "stalwart" | "dkim" => "Mail",
+        "web" => "Websites",
+        "backup" => "Backups",
+        "panel" => "Panel",
+        "blocklist" => "Reputation",
+        _ => "System",
+    }
+}
+
+const AREAS: [&str; 7] = ["DNS", "Mail", "Websites", "Backups", "Panel", "Reputation", "System"];
+
+/// One, two, … nine: a headline reads better in words.
+fn count(n: usize) -> String {
+    const WORDS: [&str; 10] = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+    WORDS.get(n).map_or_else(|| n.to_string(), |w| w.to_string())
+}
+
+impl StatusPage {
+    fn new(user: String, csrf: String, running: bool, saved: Option<panel::Status>, now: u64) -> StatusPage {
+        let (mut problems, mut waiting, mut registrar) = (Vec::new(), Vec::new(), Vec::new());
+        let mut areas: Vec<Area> = AREAS.iter().map(|&label| Area { label, lines: Vec::new() }).collect();
+        let mut passing = 0;
+        let mut error = None;
+        if let Some(s) = &saved {
+            for f in &s.report.findings {
+                match f.level {
+                    Level::Fail | Level::Warn => problems.push(Item::from(f)),
+                    Level::Wait => waiting.push(Item::from(f)),
+                    Level::Ok | Level::Info => {
+                        let is_ds = f.level == Level::Info && s.report.registrar.iter().any(|d| d.domain == f.component);
+                        if is_ds {
+                            continue;
+                        }
+                        passing += usize::from(f.level == Level::Ok);
+                        let label = area(&f.component);
+                        if let Some(a) = areas.iter_mut().find(|a| a.label == label) {
+                            a.lines.push(AreaLine { ok: f.level == Level::Ok, text: f.message.clone() });
+                        }
+                    }
+                }
+            }
+            // Failures first, then warnings.
+            problems.sort_by_key(|i| i.class != "fail");
+            registrar = s.report.registrar.clone();
+            error = s.report.error.clone();
+        }
+        areas.retain(|a| !a.lines.is_empty());
+
+        let when = saved.as_ref().map(|s| {
+            let by = match s.by {
+                Some(panel::By::Nightly) => ", by the nightly check",
+                Some(panel::By::Panel) => ", from this panel",
+                None => "",
+            };
+            format!("Checked {}{by}.", ago(now.saturating_sub(s.at)))
+        });
+        let (headline, subline, mood) = if running {
+            ("Checking your server…".to_string(), "About half a minute. This page updates when it is done.".to_string(), "wait")
+        } else if let Some(when) = when {
+            if error.is_some() {
+                ("The check stopped early".to_string(), when, "fail")
+            } else if !problems.is_empty() {
+                let n = problems.len();
+                (format!("{} {} you", count(n), if n == 1 { "thing needs" } else { "things need" }), when, "fail")
+            } else if !waiting.is_empty() {
+                ("Almost there".to_string(), format!("Nothing needs you; {} still {}. {when}", count(waiting.len()).to_lowercase(), if waiting.len() == 1 { "waits" } else { "wait" }), "wait")
+            } else {
+                ("Everything checks out".to_string(), format!("All {passing} checks pass. {when}"), "ok")
+            }
+        } else {
+            ("Not checked yet".to_string(), "The nightly check runs at 04:30, server time. Or run one now.".to_string(), "wait")
+        };
+        let mood_label = match mood {
+            "ok" => "A happy pigeon",
+            "fail" => "A worried pigeon",
+            _ => "A waiting pigeon",
+        };
+        StatusPage {
+            user,
+            csrf,
+            running,
+            headline,
+            subline,
+            mood,
+            mood_label,
+            error,
+            problems,
+            waiting,
+            registrar,
+            passing_title: format!("{passing} check{} pass{}", if passing == 1 { "" } else { "s" }, if passing == 1 { "es" } else { "" }),
+            areas,
+        }
     }
 }
 
@@ -141,48 +274,41 @@ fn render(t: impl Template) -> Response {
     }
 }
 
-fn message(p: &Panel, status: StatusCode, title: &str, text: &str) -> Response {
-    (status, render(MessagePage { server: p.server.as_str(), title, text })).into_response()
+fn message(status: StatusCode, title: &str, text: &str) -> Response {
+    (status, render(MessagePage { title, text })).into_response()
 }
 
 // ---------- handlers ----------
 
 async fn status(State(p): State<Arc<Panel>>, headers: HeaderMap) -> Response {
     let Some((session, cookie)) = p.session(&headers) else { return Redirect::to("/signin").into_response() };
-    let running = panel::busy(&p.queue);
-    let saved = panel::load_status();
-    let now = panel::now();
-    let (mut problems, mut waiting, mut all) = (Vec::new(), Vec::new(), Vec::new());
-    if let Some(s) = &saved {
-        for f in &s.report.findings {
-            match f.level {
-                Level::Fail | Level::Warn => problems.push(Line::from(f)),
-                Level::Wait => waiting.push(Line::from(f)),
-                _ => {}
-            }
-            all.push(Line::from(f));
-        }
-        // Failures first, then warnings.
-        problems.sort_by_key(|l| l.level != "fail");
-    }
-    render(StatusPage {
-        server: p.server.to_string(),
-        user: session.user,
-        csrf: p.csrf(&cookie),
-        checked: saved.as_ref().map(|s| ago(now.saturating_sub(s.at))),
-        running,
-        error: saved.and_then(|s| s.report.error),
-        problems,
-        waiting,
-        all,
-    })
+    let csrf = p.csrf(&cookie);
+    render(StatusPage::new(session.user, csrf, panel::busy(&p.queue), panel::load_status(), panel::now()))
+}
+
+/// Changes with each release, so browsers fetch the new stylesheet.
+pub const ASSET_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The stylesheet and fonts, compiled in. The fonts are under the SIL Open
+/// Font License 1.1; their licenses are beside them in `assets/fonts`.
+async fn asset(axum::extract::Path(path): axum::extract::Path<String>) -> Response {
+    let (bytes, kind): (&'static [u8], &str) = match path.as_str() {
+        "panel.css" => (include_bytes!("../../assets/panel.css"), "text/css; charset=utf-8"),
+        "fonts/alegreya-sans-400.woff2" => (include_bytes!("../../assets/fonts/alegreya-sans-400.woff2"), "font/woff2"),
+        "fonts/alegreya-sans-700.woff2" => (include_bytes!("../../assets/fonts/alegreya-sans-700.woff2"), "font/woff2"),
+        "fonts/alegreya-sans-800.woff2" => (include_bytes!("../../assets/fonts/alegreya-sans-800.woff2"), "font/woff2"),
+        "fonts/fraunces.woff2" => (include_bytes!("../../assets/fonts/fraunces.woff2"), "font/woff2"),
+        "fonts/gwendolyn-700.woff2" => (include_bytes!("../../assets/fonts/gwendolyn-700.woff2"), "font/woff2"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=604800")], bytes).into_response()
 }
 
 /// Sends the browser to Stalwart's login page.
 async fn signin(State(p): State<Arc<Panel>>) -> Response {
-    let Some(key) = &p.key else { return not_set_up(&p) };
+    let Some(key) = &p.key else { return not_set_up() };
     let (Ok(state), Ok(verifier)) = (panel::random::<16>(), panel::random::<32>()) else {
-        return message(&p, StatusCode::INTERNAL_SERVER_ERROR, "Sign-in failed", "No random source.");
+        return message(StatusCode::INTERNAL_SERVER_ERROR, "Sign-in failed", "No random source.");
     };
     let attempt = Attempt { state: B64.encode(state), verifier: B64.encode(verifier), expires: panel::now() + SIGNIN_SECS };
     let challenge = B64.encode(Sha256::digest(attempt.verifier.as_bytes()));
@@ -212,12 +338,12 @@ struct Done {
 
 /// Stalwart sends the browser back here with a code.
 async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done): Query<Done>) -> Response {
-    let Some(key) = &p.key else { return not_set_up(&p) };
+    let Some(key) = &p.key else { return not_set_up() };
     let attempt: Option<Attempt> = read_cookie(&headers, SIGNIN_COOKIE).and_then(|c| open(key, SIGNIN_COOKIE, c)).filter(|a: &Attempt| a.expires > panel::now());
     let clear = cookie(SIGNIN_COOKIE, "", "/signin", 0);
     let fail = |text: &str| {
         eprintln!("posthold serve: panel: sign-in refused: {text}");
-        ([(header::SET_COOKIE, clear.clone())], message(&p, StatusCode::FORBIDDEN, "Not signed in", text)).into_response()
+        ([(header::SET_COOKIE, clear.clone())], message(StatusCode::FORBIDDEN, "Not signed in", text)).into_response()
     };
     if let Some(error) = &done.error {
         return fail(&format!("Stalwart ended the sign-in ({error})."));
@@ -265,7 +391,7 @@ async fn signout(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Fo
         return p.refused(&headers);
     }
     let clear = cookie(SESSION_COOKIE, "", "/", 0);
-    ([(header::SET_COOKIE, clear)], message(&p, StatusCode::OK, "Signed out", "You are signed out of the panel.")).into_response()
+    ([(header::SET_COOKIE, clear)], message(StatusCode::OK, "Signed out", "You are signed out of the panel.")).into_response()
 }
 
 async fn run_check(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Form<Csrf>) -> Response {
@@ -275,15 +401,15 @@ async fn run_check(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): 
             Ok(()) => eprintln!("posthold serve: panel: {} asked for a check", session.user),
             Err(e) => {
                 eprintln!("posthold serve: panel: cannot queue a check: {e}");
-                return message(&p, StatusCode::INTERNAL_SERVER_ERROR, "Check not started", "The request could not be queued; see `journalctl -u posthold-serve`.");
+                return message(StatusCode::INTERNAL_SERVER_ERROR, "Check not started", "The request could not be queued; see `journalctl -u posthold-serve`.");
             }
         }
     }
     Redirect::to("/").into_response()
 }
 
-fn not_set_up(p: &Panel) -> Response {
-    message(p, StatusCode::SERVICE_UNAVAILABLE, "Panel not set up", "Run `posthold apply` on the server.")
+fn not_set_up() -> Response {
+    message(StatusCode::SERVICE_UNAVAILABLE, "Panel not set up", "Run `posthold apply` on the server.")
 }
 
 // ---------- sessions ----------
@@ -335,7 +461,7 @@ impl Panel {
     /// stale page is not mistaken for a click that did nothing.
     fn refused(&self, headers: &HeaderMap) -> Response {
         match self.session(headers) {
-            Some(_) => message(self, StatusCode::FORBIDDEN, "Form expired", "The page was out of date or came from another site. Reload the panel and try again."),
+            Some(_) => message(StatusCode::FORBIDDEN, "Form expired", "The page was out of date or came from another site. Reload the panel and try again."),
             None => Redirect::to("/").into_response(),
         }
     }
@@ -465,6 +591,107 @@ mod tests {
         assert_eq!(ago(61), "1 minute ago");
         assert_eq!(ago(7200), "2 hours ago");
         assert_eq!(ago(3 * 86400), "3 days ago");
+    }
+
+    /// A server with one failing backup, a pending certificate and DKIM key, and the rest passing.
+    fn sample() -> panel::Status {
+        use crate::findings::{Fix, Report};
+        let mut r = Report::default();
+        r.check(true, "dns", "posthold.org NS served");
+        r.check(true, "dns", "Knot answers on 5.222.127.119 over UDP");
+        r.ds("posthold.org", "23131 13 2 ABCDEF");
+        r.check(true, "stalwart", "certificate for mail.posthold.org, 74 days left");
+        r.check(true, "dkim", "posthold.org: key 202612r active");
+        r.push(Level::Wait, "dkim", "example.org: key 202612e pending; mail from example.org is unsigned until a key is active")
+            .help("example.org's signing key is pending", "Mail from example.org goes out unsigned until Stalwart sees the key in DNS and turns it on.");
+        r.check(true, "web", "posthold serve running");
+        r.push(Level::Wait, "web", "example.org: the certificate waits until resolvers see this server's nameservers")
+            .help("example.org's certificate waits for its nameservers", "Resolvers don't see this server as example.org's nameserver yet.");
+        r.check(true, "backup", "local: newest snapshot is 13 h old (limit 26 h)");
+        r.check(false, "backup", "S3: newest snapshot is 61 h old (limit 26 h)")
+            .help("The off-site copy is 61 hours old", "The nightly backup should keep it under 26 hours. Its log says why it didn't.")
+            .fix(Fix::run("journalctl -u posthold-backup"));
+        r.push(Level::Warn, "blocklist", "5.222.127.119 is listed on PSBL; ask for removal at https://psbl.org/")
+            .help("5.222.127.119 is on the PSBL blocklist", "Some receivers reject mail from listed addresses.")
+            .fix(Fix::Open { url: "https://psbl.org/".into() });
+        r.check(false, "firewall", "posthold ruleset loaded");
+        r.push(Level::Info, "blocklist", "could not check URIBL: timed out");
+        r.check(true, "system", "hostname is mail.posthold.org");
+        panel::Status { at: 1000, by: Some(panel::By::Nightly), report: r }
+    }
+
+    fn page(running: bool, saved: Option<panel::Status>) -> StatusPage {
+        StatusPage::new("admin@posthold.org".into(), "token".into(), running, saved, 1000 + 3 * 3600)
+    }
+
+    #[test]
+    fn status_puts_problems_first_in_plain_words() {
+        let p = page(false, Some(sample()));
+        assert_eq!(p.headline, "Three things need you");
+        assert_eq!(p.subline, "Checked 3 hours ago, by the nightly check.");
+        assert_eq!(p.mood, "fail");
+        let titles: Vec<&str> = p.problems.iter().map(|i| i.title.as_str()).collect();
+        // Failures before warnings; without help, the raw line is the title.
+        assert_eq!(titles, ["The off-site copy is 61 hours old", "firewall: posthold ruleset loaded", "5.222.127.119 is on the PSBL blocklist"]);
+        assert_eq!(p.problems[0].command.as_deref(), Some("journalctl -u posthold-backup"));
+        assert!(p.problems[0].show_raw && !p.problems[1].show_raw);
+        assert_eq!(p.problems[2].url.as_deref(), Some("https://psbl.org/"));
+        assert_eq!(p.waiting.len(), 2);
+        assert_eq!(p.registrar, [Ds { domain: "posthold.org".into(), record: "23131 13 2 ABCDEF".into() }]);
+        // DS lines go to the registrar box, not the list; info notes do not count as passing.
+        assert_eq!(p.passing_title, "7 checks pass");
+        let labels: Vec<&str> = p.areas.iter().map(|a| a.label).collect();
+        assert_eq!(labels, ["DNS", "Mail", "Websites", "Backups", "Reputation", "System"]);
+        assert!(p.areas.iter().all(|a| a.lines.iter().all(|l| !l.text.starts_with("DS "))));
+        let html = p.render().unwrap();
+        assert!(html.contains("journalctl -u posthold-backup") && html.contains("For your registrar") && !html.contains("style="));
+    }
+
+    #[test]
+    fn status_headlines() {
+        assert_eq!(page(true, Some(sample())).headline, "Checking your server…");
+        assert_eq!(page(false, None).headline, "Not checked yet");
+        let mut waiting = sample();
+        waiting.report.findings.retain(|f| !matches!(f.level, Level::Fail | Level::Warn));
+        assert_eq!(page(false, Some(waiting.clone())).headline, "Almost there");
+        waiting.report.findings.retain(|f| f.level != Level::Wait);
+        let clear = page(false, Some(waiting));
+        assert_eq!((clear.headline.as_str(), clear.mood), ("Everything checks out", "ok"));
+        let mut stopped = sample();
+        stopped.report.error = Some("JMAP request failed".into());
+        stopped.by = None;
+        let p = page(false, Some(stopped));
+        assert_eq!((p.headline.as_str(), p.subline.as_str()), ("The check stopped early", "Checked 3 hours ago."));
+    }
+
+    #[tokio::test]
+    async fn assets_are_served_and_others_are_not() {
+        let css = asset(axum::extract::Path("panel.css".into())).await;
+        assert_eq!(css.headers()[header::CONTENT_TYPE], "text/css; charset=utf-8");
+        let font = asset(axum::extract::Path("fonts/fraunces.woff2".into())).await;
+        assert_eq!(font.headers()[header::CONTENT_TYPE], "font/woff2");
+        assert_eq!(asset(axum::extract::Path("../Cargo.toml".into())).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Writes the status page in each state, with its assets, for a look in a
+    /// browser: `POSTHOLD_PREVIEW=/some/dir cargo test preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn preview() {
+        let Ok(dir) = std::env::var("POSTHOLD_PREVIEW") else { return };
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir.join("assets/fonts")).unwrap();
+        std::fs::copy("assets/panel.css", dir.join("assets/panel.css")).unwrap();
+        for f in std::fs::read_dir("assets/fonts").unwrap() {
+            let f = f.unwrap();
+            std::fs::copy(f.path(), dir.join("assets/fonts").join(f.file_name())).unwrap();
+        }
+        let mut clear = sample();
+        clear.report.findings.retain(|f| matches!(f.level, Level::Ok | Level::Info));
+        for (name, p) in [("problems", page(false, Some(sample()))), ("running", page(true, Some(sample()))), ("clear", page(false, Some(clear))), ("never", page(false, None))] {
+            std::fs::write(dir.join(format!("{name}.html")), p.render().unwrap()).unwrap();
+        }
+        std::fs::write(dir.join("message.html"), MessagePage { title: "Not signed in", text: "admin@example.net is not an administrator of this server." }.render().unwrap()).unwrap();
     }
 
     fn name(s: &str) -> Fqdn {

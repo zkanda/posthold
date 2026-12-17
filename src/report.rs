@@ -23,7 +23,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     let report = apply::check_report(cfg, Report::default());
     let found = problems(&report);
     // The panel's status page shows the night's check until someone runs a newer one.
-    if let Err(e) = panel::save_status(report) {
+    if let Err(e) = panel::save_status(report, panel::By::Nightly) {
         println!("report: status page not updated: {e}");
     }
     let state = fingerprint(&found);
