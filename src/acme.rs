@@ -68,7 +68,12 @@ pub fn read(domain: &Fqdn) -> Result<Option<CertInfo>> {
 /// The first certificate of a PEM chain.
 pub(crate) fn parse(pem: &[u8]) -> Result<CertInfo> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(pem).map_err(|e| e.to_string())?;
-    let cert = pem.parse_x509().map_err(|e| e.to_string())?;
+    parse_der(&pem.contents)
+}
+
+/// One certificate, DER.
+pub(crate) fn parse_der(der: &[u8]) -> Result<CertInfo> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).map_err(|e| e.to_string())?;
     let mut names = BTreeSet::new();
     if let Ok(Some(san)) = cert.subject_alternative_name() {
         for n in &san.value.general_names {

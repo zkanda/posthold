@@ -37,4 +37,5 @@ hyper-util = { version = "0.1.22", features = ["tokio", "server", "server-auto",
 hyper = "1.13.1"
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "aws-lc-rs", "rcgen"] }
 x509-parser = "0.18.1"
+rustls-native-certs = "0.8.5"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }

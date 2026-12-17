@@ -12,7 +12,7 @@ mod probe;
 mod proxy;
 mod site;
 
-pub use probe::{leaf_der, probe, probe_http};
+pub use probe::{leaf_der, probe, probe_http, tls_chain};
 
 use crate::{
     acme,
