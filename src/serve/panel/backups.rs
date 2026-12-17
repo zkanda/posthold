@@ -36,6 +36,8 @@ struct BackupsPage {
     local: CopyCard,
     /// Whether the local switch may turn it off: not when it is the only copy.
     can_turn_off: bool,
+    /// Whether "Back up now" has a copy to back up into.
+    can_back_up: bool,
     /// Where the copy on this server lives.
     local_dir: &'static str,
     off_site: CopyCard,
@@ -86,7 +88,14 @@ fn card(copy: Copy, on: bool, runs: &[Run], now: u64) -> CopyCard {
     if !on {
         return CopyCard { on, class: "none", title: "Off".into(), detail: String::new() };
     }
-    let latest = runs.iter().find_map(|r| r.copies.iter().find(|c| c.copy == copy).map(|c| (r, c)));
+    // A run that stopped before copying failed every copy; a run without
+    // this copy otherwise is one from while it was off.
+    let latest = runs.iter().find(|r| r.copies.is_empty() || r.copies.iter().any(|c| c.copy == copy));
+    if let Some(run) = latest.filter(|r| r.copies.is_empty()) {
+        let detail = run.error.clone().unwrap_or_default();
+        return CopyCard { on, class: "fail", title: format!("Failed {}", ago(now.saturating_sub(run.at))), detail };
+    }
+    let latest = latest.and_then(|r| r.copies.iter().find(|c| c.copy == copy).map(|c| (r, c)));
     let Some((run, c)) = latest else {
         return CopyCard {
             on,
@@ -163,6 +172,7 @@ impl BackupsPage {
             local: card(Copy::Local, cfg.backup.local, runs, now),
             local_dir: paths::LOCAL_REPO,
             can_turn_off: Request::SetLocalBackup { on: false }.refused(cfg).is_none(),
+            can_back_up: Request::Backup.refused(cfg).is_none(),
             off_site: card(Copy::OffSite, cfg.backup.s3.is_some(), runs, now),
             bucket: cfg.backup.s3.as_ref().map(|t| format!("{} at {} ({})", t.bucket, t.endpoint, t.region)),
             problems,
@@ -303,6 +313,16 @@ mod tests {
         assert_eq!((off.class, off.title.as_str(), off.detail.as_str()), ("fail", "Failed 3 hours ago", "bucket refused"));
         assert_eq!(card(Copy::Local, false, &runs, now).title, "Off");
         assert_eq!(card(Copy::OffSite, true, &[], now).title, "No backup yet");
+
+        // A newer run that stopped before copying failed both copies.
+        let stopped = [vec![Run { at: now - 60, error: Some("stalwart: down".into()), copies: vec![] }], runs.clone()].concat();
+        let local = card(Copy::Local, true, &stopped, now);
+        assert_eq!((local.class, local.title.as_str(), local.detail.as_str()), ("fail", "Failed 1 minute ago", "stalwart: down"));
+        // A newer run made while the off-site copy was off does not hide its latest.
+        let only_local =
+            Run { at: now - 60, error: None, copies: vec![CopyRun { copy: Copy::Local, saved: saved(1, 1), lock: None, error: None }] };
+        let later = [vec![only_local], runs.clone()].concat();
+        assert_eq!(card(Copy::OffSite, true, &later, now).title, "Failed 3 hours ago");
 
         let locked = [Run {
             at: now,

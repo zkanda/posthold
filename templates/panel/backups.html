@@ -11,10 +11,12 @@
     <h1>Backups</h1>
     <p class="section-note">One encrypted snapshot a night at 03:30: mail, settings, DNS zones and websites. {{ keeps }}</p>
   </div>
+  {% if can_back_up %}
   <form method="post" action="/backups/run">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <button class="button button-primary"{% if running.is_some() %} disabled{% endif %}>Back up now</button>
   </form>
+  {% endif %}
 </div>
 
 {% if let Some(refused) = refused %}

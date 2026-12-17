@@ -95,6 +95,9 @@ impl Request {
     /// same edit and validation, on a copy. The panel's forms ask first, so
     /// a refusal shows in the form instead of after a trip through the queue.
     pub fn refused(&self, cfg: &Config) -> Option<String> {
+        if *self == Request::Backup && cfg.backup.is_off() {
+            return Some("both copies are off (local = false under [backup], and no bucket), so there is nothing to back up into".into());
+        }
         let mut copy = cfg.clone();
         match self.edit(&mut copy)? {
             Ok(()) => copy.validate().err(),
@@ -108,7 +111,10 @@ impl Request {
             // The timers' own services: one code path, one journal, and a
             // run the timer started meanwhile is joined, not doubled.
             Request::Renew => system::systemctl(&["start", "posthold-renew.service"]),
-            Request::Backup => system::systemctl(&["start", "posthold-backup.service"]),
+            Request::Backup => Config::load().and_then(|cfg| match self.refused(&cfg) {
+                Some(why) => Err(why),
+                None => system::systemctl(&["start", "posthold-backup.service"]),
+            }),
             _ => change_config(|cfg| self.edit(cfg).unwrap_or(Ok(()))),
         }
     }
@@ -410,6 +416,9 @@ mod tests {
         cfg.backup.s3 = None;
         assert!(off.refused(&cfg).unwrap().contains("only one"));
         assert_eq!(Request::SetLocalBackup { on: true }.refused(&cfg), None);
+        assert_eq!(Request::Backup.refused(&cfg), None);
+        cfg.backup.local = false;
+        assert!(Request::Backup.refused(&cfg).unwrap().contains("both copies are off"));
     }
 
     #[test]

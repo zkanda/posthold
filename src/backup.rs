@@ -252,11 +252,10 @@ pub fn run(cfg: &Config) -> Result<()> {
         println!("backup: off (local = false under [backup], and no bucket)");
         return Ok(());
     }
-    ensure_secrets()?;
-    let secrets = BackupSecrets::load()?;
     let at = crate::panel::now();
     let mut copies = Vec::new();
-    let result = stage(cfg).and_then(|()| {
+    let result = ensure_secrets().and_then(|()| BackupSecrets::load()).and_then(|secrets| {
+        stage(cfg)?;
         // Both copies are attempted; either failing fails the run.
         let local = cfg.backup.local.then(|| {
             let saved = upload(cfg, &Store::Local(paths::LOCAL_REPO), &secrets);
