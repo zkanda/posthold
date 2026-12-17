@@ -1,6 +1,7 @@
 //! A minimal DNS client. Install's network checks run before any package is
 //! installed: PTR and MX lookups over UDP through /etc/resolv.conf. `check`
-//! asks Knot directly over UDP and TCP.
+//! asks Knot directly over UDP and TCP, and blocklists at their own
+//! nameservers (`a_at`).
 
 use std::{
     fmt,
@@ -11,6 +12,7 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
+const A: u16 = 1;
 pub const SOA: u16 = 6;
 const NS: u16 = 2;
 const PTR: u16 = 12;
@@ -27,6 +29,28 @@ pub fn mx(domain: &str) -> Result<Vec<String>> {
     let mut answers = query(domain, MX)?;
     answers.sort();
     Ok(answers.into_iter().map(|(_, n)| n).collect())
+}
+
+/// The IPv4 addresses of `name`; empty if it has none.
+pub fn a(name: &str) -> Result<Vec<Ipv4Addr>> {
+    Ok(query(name, A)?.into_iter().filter_map(|(_, a)| a.parse().ok()).collect())
+}
+
+/// The A records `server` holds for `name`, asked without recursion; empty
+/// for NXDOMAIN. An answer the server is not authoritative for, such as a
+/// referral, is an error.
+pub fn a_at(server: Ipv4Addr, name: &str) -> Result<Vec<Ipv4Addr>> {
+    let id = random_id()?;
+    let mut packet = encode(id, name, A);
+    packet[2] = 0; // no recursion
+    let reply = ask(&SocketAddr::new(server.into(), 53), &packet).map_err(|e| describe(&e))?;
+    if reply.get(..2) != Some(&id.to_be_bytes()[..]) {
+        return Err("mismatched reply".into());
+    }
+    if be16(&reply, 2)? & 0x0400 == 0 {
+        return Err("not authoritative".into());
+    }
+    Ok(parse(&reply, A)?.into_iter().filter_map(|(_, a)| a.parse().ok()).collect())
 }
 
 /// The nameservers `domain` is delegated to, lowercase, as resolvers see them.
@@ -175,7 +199,11 @@ fn parse(m: &[u8], qtype: u16) -> Result<Vec<(u16, String)>> {
         if m.len() < rdata + len {
             return Err("short reply".into());
         }
-        if rtype == qtype {
+        if rtype == qtype && qtype == A {
+            if let Some(b) = m.get(rdata..rdata + 4).filter(|_| len == 4) {
+                out.push((0, Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()));
+            }
+        } else if rtype == qtype {
             out.push(if qtype == MX { (be16(m, rdata)?, read_name(m, rdata + 2)?) } else { (0, read_name(m, rdata)?) });
         }
         i = rdata + len;
@@ -261,6 +289,13 @@ mod tests {
     fn servfail_is_error() {
         let q = encode(7, "gmail.com", MX);
         assert!(parse(&reply(&q, 2, &[]), MX).is_err());
+    }
+
+    #[test]
+    fn a_answer() {
+        let q = encode(7, "2.0.0.127.zen.spamhaus.org", A);
+        let m = reply(&q, 0, &[(A, vec![127, 0, 0, 2]), (A, vec![127, 0, 0, 10])]);
+        assert_eq!(parse(&m, A).unwrap(), vec![(0, "127.0.0.2".to_string()), (0, "127.0.0.10".to_string())]);
     }
 
     #[test]

@@ -16,6 +16,7 @@
 mod acme;
 mod apply;
 mod backup;
+mod blocklist;
 mod rustic_s3;
 mod s3;
 mod config;
