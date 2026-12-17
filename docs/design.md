@@ -87,7 +87,7 @@ Stalwart's management types are generated Rust (`crates/registry/src/schema/stru
 
 The prototype found four rules for using the crate:
 
-- **Rust 1.98 or newer.** Stalwart 1.3.0's dependencies need it.
+- **Rust 1.98 or newer.** Stalwart 1.3.1's dependencies need it.
 - **Parse from JSON text, not from a parsed value.** Dates, IP addresses and ids deserialize from borrowed strings, so `serde_json::from_value` fails and `from_str` works.
 - **Strip server-set properties before a create.** The types carry `createdAt` and `credentialId`, which Stalwart refuses in a create ("Cannot modify server set property").
 - **Build without the `enterprise` feature.** The release binary sends three enterprise-only fields (`memberTenantId`, `directoryId`, `allowScimProvisioning`). Posthold leaves them at their defaults and never writes them, and the drift check lists them separately instead of failing.
@@ -120,7 +120,7 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 | `posthold domain add example.org` | Planned: edits `posthold.toml`, then `apply` |
 | `posthold check` | Runs every status check and prints the report |
 | `posthold backup` / `posthold restore` | Back up to this server and the bucket, or rebuild a fresh server from either |
-| `posthold upgrade` | Planned: installs the next Posthold release and its pinned versions, backing up first |
+| `posthold upgrade` | Installs the newest Posthold release, backing up first, then runs its `apply` |
 | `posthold backup setup` | Adds the S3 bucket with object lock, then backs up |
 | `posthold serve` | The daemon on ports 443 and 80, run by systemd |
 | `posthold renew` | Orders due website certificates and refreshes CAA; an hourly timer runs it |
@@ -128,6 +128,17 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 | `posthold migrate <dir>` | Imports a Mail-in-a-Box data directory |
 
 Upgrades move the whole server from one release to the next. A Posthold release pins exactly one Stalwart version (see the typing model), so upgrading Stalwart separately is unsupported.
+
+`apply` installs the Stalwart version its release pins, and restarts Stalwart when it replaces the binary. So the new release's `apply` brings the new Stalwart.
+
+`posthold upgrade` changes nothing until each step passes:
+1. It reads the newest version from `releases/latest`. If this binary is that version, it stops.
+2. It downloads the binary and its `.sha256`, and checks the digest.
+3. It stages the binary beside `/usr/local/bin/posthold` and runs its `--version`, which must name the expected version.
+4. It takes a backup. If the backup fails, it stops.
+5. It renames the staged binary over the old one and runs the new binary's `apply`.
+
+Releases are static files on posthold.org's website, served by `posthold serve`: `releases/latest` holds the version, and `releases/<version>/` the binary and its `.sha256`, as the release workflow writes them. The GitHub repository is private, so servers cannot download from it. The address lives in one place, `release.rs`. Integrity is the SHA-256 over HTTPS. Signing releases with a key compiled into the binary is the planned step before other people's servers upgrade from it.
 
 `posthold install` ran end to end in a Debian 13 container under systemd in 53 seconds, and `posthold check` passed. A second `apply` changed nothing, and adding a domain to `posthold.toml` took one `apply`. Debian 13 ships Knot 3.4.6, which accepts every option Posthold renders, so CZ.NIC's own repository is not needed. A field test on a real server followed.
 

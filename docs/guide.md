@@ -25,6 +25,7 @@ posthold backup               back up now (the nightly timer runs this)
 posthold restore              rebuild a fresh server from its newest backup
 posthold serve                the web server on ports 443 and 80 (run by systemd)
 posthold renew                order due certificates (the hourly timer runs this)
+posthold upgrade              back up, install the newest release, then apply
 posthold --version            print the version and the pinned Stalwart version
 ```
 
@@ -43,7 +44,7 @@ posthold --version            print the version and the pinned Stalwart version
 3. Copies itself to `/usr/local/bin/posthold`, then installs Debian packages:
    knot, nftables, unattended-upgrades.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
-5. Downloads Stalwart 1.3.0 and verifies its pinned SHA-256.
+5. Downloads Stalwart 1.3.1 and verifies its pinned SHA-256.
 6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports),
    daily security upgrades, and `stalwart.service`; sets the system hostname and its `127.0.1.1` line in `/etc/hosts`, and tells cloud-init to keep both.
 7. Renders `knot.conf`, restarting Knot when its listen settings change, and
@@ -277,7 +278,7 @@ Details and test results: [design.md, Migration from Mail-in-a-Box](design.md#mi
 ## Known limitations
 
 - **Mail forwarded from `postmaster@` fails SPF at the admin's mailbox.**
-  Stalwart 1.3.0 does not rewrite the envelope sender (SRS), so a forwarded
+  Stalwart 1.3.1 does not rewrite the envelope sender (SRS), so a forwarded
   message arrives only if its sender signed it with DKIM, as Gmail's and
   Microsoft's DMARC reports are. Spam sent to `postmaster@` is forwarded too,
   from this server's IP.

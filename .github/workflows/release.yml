@@ -1,7 +1,8 @@
 name: Release
 
 # A tag vX.Y.Z publishes a GitHub release with the posthold binary for
-# x86_64 Linux and its SHA-256. Run by hand to build without releasing.
+# x86_64 Linux and its SHA-256, with that version's CHANGELOG.md section as
+# its notes. Run by hand to build without releasing.
 on:
   push:
     tags: ["v*"]
@@ -28,6 +29,17 @@ jobs:
             exit 1
           fi
 
+      - name: Release notes from CHANGELOG.md
+        if: github.ref_type == 'tag'
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v h="## [$version]" 'index($0,h)==1{p=1;next} /^## \[/{p=0} /^\[[^]]*\]: /{p=0} p' CHANGELOG.md \
+            | sed '/./,$!d' > notes.md
+          if ! grep -q . notes.md; then
+            echo "CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+
       - name: Formatting
         run: cargo fmt --check
 
@@ -51,4 +63,4 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Posthold $GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Posthold $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

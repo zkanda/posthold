@@ -57,6 +57,14 @@ DNSSEC, and runs a full check. Every step can be run again if one fails.
 Then open `https://admin.<your domain>` and sign in with the admin account.
 [What install does, step by step](docs/guide.md#what-install-does).
 
+## Upgrade
+
+```
+posthold upgrade
+```
+
+It backs up first, installs the newest release, then runs `posthold apply`.
+
 ## Coming from Mail-in-a-Box
 
 `posthold migrate` imports a Mail-in-a-Box server's users (with their
