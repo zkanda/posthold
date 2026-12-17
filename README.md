@@ -5,9 +5,9 @@ into a complete mail host, and keeps it that way.
 
 ![The panel's status page: problems first, in plain words, with the command that fixes each](docs/screenshots/status-problems.png)
 
-It is a spiritual successor to [Mail-in-a-Box](https://mailinabox.email):
-the same promise of sane defaults and one command, on a newer stack with
-fewer moving parts. Website: [posthold.org](https://posthold.org).
+Inspired by [Mail-in-a-Box](https://mailinabox.email), which showed that
+running your own mail can be one command and a set of sane defaults. Posthold
+tries that idea on a different stack. Website: [posthold.org](https://posthold.org).
 
 ## What you get
 
