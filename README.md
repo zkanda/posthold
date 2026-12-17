@@ -1,12 +1,19 @@
 # posthold
 
-One command that turns a fresh Debian 13 server into a mail host: Stalwart for
-mail, calendars and contacts, Knot DNS as its own DNSSEC-signed nameserver,
-Bulwark webmail, and a static website per domain. Design: the doc
-"Posthold: design".
+Your own mail server, in one command. Posthold turns a fresh Debian 13 server
+into a mail host: Stalwart for mail, calendars and contacts, Knot DNS as its
+own DNSSEC-signed nameserver, Bulwark webmail, a static website per domain,
+nightly backups on the server and in an S3 bucket with object lock, and a
+panel that checks all of it. It is a spiritual successor to
+[Mail-in-a-Box](https://mailinabox.email), and can import one.
 
-Early work: install, apply, check, migrate, backup, restore and the websites run end to end
-in a Debian 13 container. Not yet tested on a real server with a real domain.
+Website: [posthold.org](https://posthold.org). Design: [docs/design.md](docs/design.md).
+
+![The panel's status page: problems first, in plain words, with the command that fixes each](docs/screenshots/status-problems.png)
+
+**Early software.** It runs mail.posthold.org, and every change runs end to end
+in a Debian 13 test bed before release. Expect changes between releases, and
+read the release notes before upgrading.
 
 ```
 posthold install              set up this server; asks four questions
@@ -35,9 +42,6 @@ sha256sum -c posthold-x86_64-linux.sha256
 chmod +x posthold-x86_64-linux
 ./posthold-x86_64-linux install    # copies itself to /usr/local/bin/posthold
 ```
-
-While the repository is private, these URLs need a GitHub token; download
-the files from the release page instead and copy them to the server.
 
 ## What `install` does
 
@@ -83,9 +87,14 @@ account with the administrator role. Stalwart's own login page asks for the
 password; the panel never sees it.
 
 - **Status:** the latest check, from the nightly report or from "Run check
-  now". Problems come first.
+  now". Problems come first, in plain words, each with the command or page
+  that fixes it; then what is still waiting, the DS record for your
+  registrar, and every passing check by area. It follows the system's light
+  or dark setting.
 - **Webmail, Users, Account:** links to Stalwart's webmail, its
   administration (users, aliases, quotas) and your own account.
+
+![The status page in dark mode, with every check passing](docs/screenshots/status-clear-dark.png)
 
 A sign-in lasts 12 hours. The panel runs as an unprivileged part of
 `posthold serve`: it asks root to run a check through a queue, and changes
@@ -285,3 +294,12 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
   limited, that includes the key on this server.
 - **Restore needs a fresh server.** It does not merge into a running
   install.
+
+## License
+
+Posthold is free software under the [GNU Affero General Public License,
+version 3](LICENSE) (`AGPL-3.0-only`). Its release binary includes Stalwart's
+crates, which are under the same license. The panel's fonts are under the SIL
+Open Font License 1.1; their licenses are in `assets/fonts/`.
+
+To report a security problem, see [SECURITY.md](SECURITY.md).
