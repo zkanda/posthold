@@ -1,0 +1,344 @@
+//! The Websites page: per hosted domain, what its site serves, its
+//! certificate and the names it answers, and who answers each name on port
+//! 443. `serve` reads all of it itself: `posthold.toml`, the site folders and
+//! the certificates are in its read-only view. Why a certificate is missing
+//! comes from the latest check, which knows whether the domain is delegated.
+//! "Retry certificate now" queues [`Request::Renew`].
+
+use super::{Panel, ago, message, render, wait_for};
+use crate::{
+    acme::{self, CertInfo},
+    config::{Config, Fqdn},
+    findings::{Finding, Level},
+    panel::{self, Outcome, Request},
+    paths,
+    web::{self, CertPlan, Route},
+};
+use askama::Template;
+use axum::{
+    Form,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+};
+use serde::Deserialize;
+use std::{path::Path, sync::Arc};
+
+#[derive(Template)]
+#[template(path = "panel/websites.html")]
+struct WebsitesPage {
+    user: String,
+    csrf: String,
+    running: Option<&'static str>,
+    /// Why "Retry certificate now" was refused.
+    refused: Option<String>,
+    /// The latest certificate retry.
+    last: Option<Last>,
+    sites: Vec<SiteCard>,
+    routes: Vec<RouteRow>,
+}
+
+struct Last {
+    ok: bool,
+    text: String,
+}
+
+struct SiteCard {
+    domain: Fqdn,
+    /// An `index.html` is in the folder; else the placeholder shows.
+    uploaded: bool,
+    cert: CertState,
+    /// The other names under this certificate, with what they do.
+    also: Vec<(Fqdn, &'static str)>,
+    folder: String,
+    upload: String,
+}
+
+/// A certificate in words: `ok`, `wait` or `fail`, a title and a detail.
+#[derive(Debug, PartialEq, Eq)]
+struct CertState {
+    class: &'static str,
+    title: String,
+    detail: String,
+    /// Offer "Retry certificate now".
+    retry: bool,
+}
+
+struct RouteRow {
+    name: Fqdn,
+    goes_to: String,
+    cert_from: &'static str,
+}
+
+/// The certificate of `plan` as `serve` presents it: the stored one, or a
+/// self-signed one until there is one. `finding` is the latest check's line
+/// about it, which says why one is missing.
+fn cert_state(plan: &CertPlan, stored: Result<Option<CertInfo>, String>, finding: Option<&Finding>, now: i64) -> CertState {
+    let missing: Vec<&str> = match &stored {
+        Ok(Some(info)) => plan.names.iter().map(|n| n.as_str()).filter(|n| !info.names.contains(*n)).collect(),
+        _ => Vec::new(),
+    };
+    let fail = |title: String, detail: String| CertState { class: "fail", title, detail, retry: true };
+    match stored {
+        Err(e) => fail("The certificate can't be read".into(), e),
+        Ok(Some(_)) if !missing.is_empty() => {
+            fail(format!("Misses {}", missing.join(", ")), "Visitors to a missing name see a warning. Ordering a new one adds it.".into())
+        }
+        Ok(Some(info)) if now >= info.not_after => {
+            fail("Expired".into(), "Renewing has failed; visitors see a warning. `journalctl -u posthold-renew` says why.".into())
+        }
+        Ok(Some(info)) if now >= info.overdue_after() => fail(
+            format!("{} days left, not renewing", info.days_left(now)),
+            "Renewing has failed for weeks. `journalctl -u posthold-renew` says why.".into(),
+        ),
+        Ok(Some(info)) => {
+            let renew = (info.renew_after() - now) / 86_400;
+            let detail = if renew > 0 { format!("Renews by itself in {renew} days.") } else { "Renewing now, by the hourly run.".into() };
+            CertState {
+                class: "ok",
+                title: format!("{}, {} days left", or_unknown(&info.issuer), info.days_left(now)),
+                detail,
+                retry: false,
+            }
+        }
+        Ok(None) => {
+            let (class, why) = match finding.and_then(|f| f.help.as_ref().map(|h| (f.level, h))) {
+                Some((Level::Wait, h)) => ("wait", format!("{}. {}", h.title, h.detail)),
+                Some((_, h)) => ("fail", format!("{}. {}", h.title, h.detail)),
+                None => ("wait", "Let's Encrypt is tried every hour; visitors see a warning until then.".into()),
+            };
+            CertState { class, title: "Self-signed for now".into(), detail: why, retry: true }
+        }
+    }
+}
+
+fn or_unknown(issuer: &str) -> &str {
+    if issuer.is_empty() { "Unknown issuer" } else { issuer }
+}
+
+/// The latest check's line about `domain`'s certificate, if it was not `ok`.
+fn finding<'a>(saved: Option<&'a panel::Status>, domain: &Fqdn) -> Option<&'a Finding> {
+    let prefix = format!("{domain}: ");
+    saved?.report.findings.iter().find(|f| f.component == "web" && f.level != Level::Ok && f.message.starts_with(&prefix))
+}
+
+fn last(outcomes: &[Outcome], now: u64) -> Option<Last> {
+    let o = outcomes.iter().find(|o| o.request == Request::Renew)?;
+    let when = ago(now.saturating_sub(o.at));
+    Some(match &o.error {
+        None => Last { ok: true, text: format!("Certificates checked and ordered where due, {when}.") },
+        Some(e) => Last { ok: false, text: format!("Ordering certificates failed, {when}: {e}") },
+    })
+}
+
+impl WebsitesPage {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        user: String,
+        csrf: String,
+        cfg: &Config,
+        www: &Path,
+        read: impl Fn(&Fqdn) -> Result<Option<CertInfo>, String>,
+        running: Option<Request>,
+        outcomes: &[Outcome],
+        saved: Option<&panel::Status>,
+        now: u64,
+    ) -> WebsitesPage {
+        let routes = web::routes(cfg);
+        let sites = routes
+            .certs()
+            .into_iter()
+            .filter(|plan| routes.route(Some(plan.domain.as_str())) == &Route::Site(plan.domain.clone()))
+            .map(|plan| {
+                let folder = www.join(plan.domain.as_str());
+                let also = plan
+                    .names
+                    .iter()
+                    .filter(|n| **n != plan.domain)
+                    .map(|n| {
+                        let what = match routes.route(Some(n.as_str())) {
+                            Route::RedirectToApex(_) => "Redirects here",
+                            Route::Panel(_) => "This panel",
+                            _ => "Website",
+                        };
+                        (n.clone(), what)
+                    })
+                    .collect();
+                SiteCard {
+                    uploaded: folder.join("index.html").is_file(),
+                    cert: cert_state(&plan, read(&plan.domain), finding(saved, &plan.domain), now as i64),
+                    also,
+                    // Root-owned and readable by all: `serve` runs as root without the
+                    // capability to read other users' files, so `-a`'s owners and modes could hide them.
+                    upload: format!("rsync -rlv --chown=root:root --chmod=D755,F644 ./ root@{}:{}/", cfg.hostname, folder.display()),
+                    folder: format!("{}/", folder.display()),
+                    domain: plan.domain,
+                }
+            })
+            .collect();
+        let rows = routes
+            .iter()
+            .filter(|(name, route)| **route != Route::Stalwart || **name == cfg.hostname)
+            .map(|(name, route)| {
+                let (goes_to, cert_from) = match route {
+                    Route::Stalwart => ("Stalwart: webmail, its admin, mail clients' setup".to_string(), "Stalwart"),
+                    Route::Site(d) => (format!("The website in {}/{d}/", www.display()), "Posthold"),
+                    Route::RedirectToApex(d) => (format!("308 to https://{d}/"), "Posthold"),
+                    Route::Panel(_) => ("This panel".to_string(), "Posthold"),
+                };
+                RouteRow { name: name.clone(), goes_to, cert_from }
+            })
+            .collect();
+        WebsitesPage {
+            user,
+            csrf,
+            running: running.as_ref().map(Request::doing),
+            refused: None,
+            last: last(outcomes, now),
+            sites,
+            routes: rows,
+        }
+    }
+}
+
+pub(super) async fn page(State(p): State<Arc<Panel>>, headers: HeaderMap) -> Response {
+    let Some((session, cookie)) = p.session(&headers) else { return Redirect::to("/signin").into_response() };
+    match load(&p, session.user, p.csrf(&cookie)) {
+        Ok(page) => render(page),
+        Err(r) => r,
+    }
+}
+
+fn load(p: &Panel, user: String, csrf: String) -> Result<WebsitesPage, Response> {
+    let cfg = Config::load().map_err(|e| {
+        eprintln!("posthold serve: panel: {e}");
+        message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-serve`.")
+    })?;
+    let saved = panel::load_status();
+    Ok(WebsitesPage::new(
+        user,
+        csrf,
+        &cfg,
+        Path::new(paths::WWW_DIR),
+        acme::read,
+        panel::running(&p.queue),
+        &panel::load_outcomes(),
+        saved.as_ref(),
+        panel::now(),
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Csrf {
+    csrf: String,
+}
+
+pub(super) async fn renew(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Form<Csrf>) -> Response {
+    let Some(session) = p.post_session(&headers, &form.csrf) else { return p.refused(&headers) };
+    if let Some(why) = wait_for(panel::running(&p.queue).as_ref()) {
+        let csrf = p.session(&headers).map(|(_, cookie)| p.csrf(&cookie)).unwrap_or_default();
+        return match load(&p, session.user, csrf) {
+            Ok(mut page) => {
+                page.refused = Some(format!("Not retried: {why}"));
+                (StatusCode::CONFLICT, render(page)).into_response()
+            }
+            Err(r) => r,
+        };
+    }
+    if let Err(e) = panel::enqueue(&p.queue, &session.user, Request::Renew) {
+        eprintln!("posthold serve: panel: cannot queue a renewal: {e}");
+        return message(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Not retried",
+            "The request could not be queued; see `journalctl -u posthold-serve`.",
+        );
+    }
+    eprintln!("posthold serve: panel: {} asked to order certificates", session.user);
+    Redirect::to("/websites").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::findings::Report;
+
+    fn cfg() -> Config {
+        toml::from_str(include_str!("../../../posthold.example.toml")).unwrap()
+    }
+
+    fn name(s: &str) -> Fqdn {
+        s.to_string().try_into().unwrap()
+    }
+
+    const DAY: i64 = 86_400;
+
+    fn cert(names: &[&str], now: i64, days_left: i64) -> CertInfo {
+        CertInfo {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            issuer: "Let's Encrypt".into(),
+            not_before: now + days_left * DAY - 90 * DAY,
+            not_after: now + days_left * DAY,
+        }
+    }
+
+    #[test]
+    fn certificates_in_words() {
+        let now = 1_000 * DAY;
+        let plan = CertPlan { domain: name("example.org"), names: vec![name("example.org"), name("www.example.org")] };
+        let both = ["example.org", "www.example.org"];
+        let s = cert_state(&plan, Ok(Some(cert(&both, now, 61))), None, now);
+        assert_eq!(
+            (s.class, s.title.as_str(), s.detail.as_str(), s.retry),
+            ("ok", "Let's Encrypt, 61 days left", "Renews by itself in 31 days.", false)
+        );
+        assert_eq!(cert_state(&plan, Ok(Some(cert(&both, now, 20))), None, now).detail, "Renewing now, by the hourly run.");
+        assert_eq!(cert_state(&plan, Ok(Some(cert(&both, now, 10))), None, now).class, "fail");
+        assert_eq!(cert_state(&plan, Ok(Some(cert(&both, now, -1))), None, now).title, "Expired");
+        assert_eq!(cert_state(&plan, Ok(Some(cert(&["example.org"], now, 61))), None, now).title, "Misses www.example.org");
+        assert_eq!(cert_state(&plan, Err("bad".into()), None, now).class, "fail");
+
+        // Missing: why comes from the check.
+        let none = cert_state(&plan, Ok(None), None, now);
+        assert_eq!((none.class, none.retry), ("wait", true));
+        let mut r = Report::default();
+        r.push(Level::Wait, "web", "example.org: the certificate waits until resolvers see this server's nameservers")
+            .help("example.org's certificate waits for its nameservers", "Resolvers don't see this server yet.");
+        let waits = cert_state(&plan, Ok(None), r.findings.first(), now);
+        assert_eq!(waits.class, "wait");
+        assert!(waits.detail.starts_with("example.org's certificate waits"), "{}", waits.detail);
+    }
+
+    #[test]
+    fn page_lists_each_site_and_who_answers() {
+        let c = cfg();
+        let www = std::env::temp_dir().join(format!("posthold-websites-page-{}", std::process::id()));
+        std::fs::create_dir_all(www.join("example.com")).unwrap();
+        std::fs::write(www.join("example.com/index.html"), "hi").unwrap();
+        let now = 1_000 * DAY as u64;
+        let read = |d: &Fqdn| {
+            Ok(if d.as_str() == "example.com" {
+                Some(cert(&["example.com", "www.example.com", "admin.example.com"], now as i64, 61))
+            } else {
+                None
+            })
+        };
+        let outcomes = [Outcome { at: now - 120, user: "a".into(), request: Request::Renew, error: Some("boom".into()) }];
+        let page = WebsitesPage::new("a".into(), "t".into(), &c, &www, read, None, &outcomes, None, now);
+        std::fs::remove_dir_all(&www).unwrap();
+
+        let sites: Vec<(&str, bool, &str)> = page.sites.iter().map(|s| (s.domain.as_str(), s.uploaded, s.cert.class)).collect();
+        assert_eq!(sites, [("example.com", true, "ok"), ("example.org", false, "wait")]);
+        let also: Vec<(&str, &str)> = page.sites[0].also.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+        assert_eq!(also, [("admin.example.com", "This panel"), ("www.example.com", "Redirects here")]);
+        assert!(
+            page.sites[1].upload.starts_with("rsync -rlv --chown=root:root --chmod=D755,F644 ./ root@mail.example.com:")
+                && page.sites[1].upload.ends_with("/example.org/")
+        );
+        // The mail host, and the names serve answers; not Stalwart's other names.
+        let names: Vec<&str> = page.routes.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["admin.example.com", "example.com", "example.org", "mail.example.com", "www.example.com", "www.example.org"]);
+        assert!(page.last.as_ref().is_some_and(|l| !l.ok && l.text.contains("2 minutes ago: boom")));
+        let html = page.render().unwrap();
+        assert!(html.contains("Retry certificate now") && html.contains("Placeholder page"));
+    }
+}

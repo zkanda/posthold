@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Added
+- The panel's Websites page: each domain's site, its certificate and why one is missing, the upload command, and "Retry certificate now".
+
 ### Changed
 - The install commands download from posthold.org/releases, as `posthold upgrade` does, instead of GitHub.
 
