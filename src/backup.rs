@@ -301,6 +301,10 @@ fn stage(cfg: &Config) -> Result<()> {
         let name = Path::new(file).file_name().unwrap_or_default();
         std::fs::copy(file, Path::new(paths::STAGED_POSTHOLD).join(name)).map_err(|e| format!("{file}: {e}"))?;
     }
+    // The websites, as uploaded. Certificates are not kept: a restored server orders its own.
+    if Path::new(paths::WWW_DIR).is_dir() {
+        system::run("cp", &["-a", paths::WWW_DIR, paths::STAGED_WWW])?;
+    }
     Ok(())
 }
 
@@ -580,6 +584,14 @@ pub fn restore() -> Result<()> {
     apply::stalwart(&cfg)?;
     remove_backup_tasks(&s)?;
     cfg.save()?;
+
+    install::step("Restoring the websites");
+    let www = format!("{}/posthold/www", paths::BACKUP_RESTORE);
+    if Path::new(&www).is_dir() {
+        let _ = std::fs::remove_dir_all(paths::WWW_DIR);
+        system::run("cp", &["-a", &www, paths::WWW_DIR])?;
+    }
+    apply::web(&cfg)?;
     let _ = std::fs::remove_dir_all(paths::BACKUP_RESTORE);
     let _ = std::fs::remove_dir_all(paths::BACKUP_STAGING);
 

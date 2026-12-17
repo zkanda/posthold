@@ -12,6 +12,7 @@ use std::{
 pub type Result<T> = std::result::Result<T, String>;
 
 pub const SOA: u16 = 6;
+const NS: u16 = 2;
 const PTR: u16 = 12;
 const MX: u16 = 15;
 
@@ -26,6 +27,11 @@ pub fn mx(domain: &str) -> Result<Vec<String>> {
     let mut answers = query(domain, MX)?;
     answers.sort();
     Ok(answers.into_iter().map(|(_, n)| n).collect())
+}
+
+/// The nameservers `domain` is delegated to, lowercase, as resolvers see them.
+pub fn ns(domain: &str) -> Result<Vec<String>> {
+    Ok(query(domain, NS)?.into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect())
 }
 
 #[derive(Debug, Clone, Copy)]

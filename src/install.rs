@@ -48,8 +48,11 @@ pub fn install() -> Result<()> {
     bootstrap(&cfg)?;
     step("Configuring Stalwart");
     apply::stalwart(&cfg)?;
-    // Written last: its presence marks a finished install, so a failed one can be re-run.
+    // Written before the websites: `posthold serve` reads it. Its presence
+    // marks a finished install, so a failed one can be re-run.
     cfg.save()?;
+    step("Websites, and port 443");
+    apply::web(&cfg)?;
     step("Done");
     handoff(&cfg)
 }
@@ -408,10 +411,12 @@ fn handoff(cfg: &Config) -> Result<()> {
         println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");
         println!("    DNS record is visible; `posthold check` shows each key's stage.");
     }
-    println!("  - The Let's Encrypt certificate arrives once the nameserver change is visible.");
+    println!("  - The Let's Encrypt certificates arrive once the nameserver change is visible.");
     println!("    Stalwart retries on its own; until then it serves a self-signed certificate.");
+    println!("    The websites' certificates are retried every hour.");
 
     println!("\nStalwart admin and webmail: https://{}/admin and https://{}/webmail", cfg.hostname, cfg.hostname);
+    println!("Websites: upload each to {}/<domain>/ over SFTP; until then a placeholder page shows.", paths::WWW_DIR);
     println!("Administrator credentials: {}", paths::STALWART_ADMIN);
     println!("Backup password: {} (keep a copy outside this server)\n", paths::BACKUP_SECRETS);
 

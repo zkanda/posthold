@@ -5,7 +5,7 @@
 //! system files, Knot, then Stalwart. Each part only writes differences.
 
 use crate::{
-    backup, s3,
+    acme, backup, s3, serve, web,
     config::{Config, Fqdn},
     firewall::Ruleset,
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
@@ -24,14 +24,24 @@ use std::net::SocketAddr;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// One Stalwart listener Posthold keeps.
+struct Listener {
+    name: &'static str,
+    protocol: NetworkListenerProtocol,
+    bind: &'static str,
+    /// Where PROXY headers are accepted from: `posthold serve`, on loopback.
+    proxy_from: Option<&'static str>,
+}
+
 /// The listeners Posthold allows, by name. All others are removed.
 /// Posthold itself talks to Stalwart over the loopback-only HTTP listener.
-const LISTENERS: [(&str, NetworkListenerProtocol, &str); 5] = [
-    ("smtp", NetworkListenerProtocol::Smtp, "[::]:25"),
-    ("submissions", NetworkListenerProtocol::Smtp, "[::]:465"),
-    ("imaps", NetworkListenerProtocol::Imap, "[::]:993"),
-    ("https", NetworkListenerProtocol::Http, "[::]:443"),
-    ("http", NetworkListenerProtocol::Http, "127.0.0.1:8080"),
+/// HTTPS is behind `posthold serve`, which owns port 443.
+const LISTENERS: [Listener; 5] = [
+    Listener { name: "smtp", protocol: NetworkListenerProtocol::Smtp, bind: "[::]:25", proxy_from: None },
+    Listener { name: "submissions", protocol: NetworkListenerProtocol::Smtp, bind: "[::]:465", proxy_from: None },
+    Listener { name: "imaps", protocol: NetworkListenerProtocol::Imap, bind: "[::]:993", proxy_from: None },
+    Listener { name: "https", protocol: NetworkListenerProtocol::Http, bind: paths::STALWART_HTTPS, proxy_from: Some("127.0.0.1") },
+    Listener { name: "http", protocol: NetworkListenerProtocol::Http, bind: "127.0.0.1:8080", proxy_from: None },
 ];
 
 /// Fields behind Stalwart's `enterprise` feature (Stalwart Enterprise License).
@@ -105,6 +115,7 @@ pub fn apply(cfg: &Config) -> Result<()> {
     system_files(cfg)?;
     knot(cfg)?;
     stalwart(cfg)?;
+    web(cfg)?;
     println!("apply: done");
     Ok(())
 }
@@ -308,7 +319,12 @@ pub fn own_records(cfg: &Config, zone: &Fqdn) -> Vec<Record> {
         Record { owner: zone.clone(), ttl: 3600, rdata: Rdata::Ns(ns1.clone()) },
         Record { owner: zone.clone(), ttl: 3600, rdata: Rdata::Ns(ns2.clone()) },
     ];
-    for name in [&cfg.hostname, &ns1, &ns2] {
+    let routes = web::routes(cfg);
+    let mut names: Vec<&Fqdn> = vec![&cfg.hostname, &ns1, &ns2];
+    names.extend(routes.daemon_names());
+    names.sort();
+    names.dedup();
+    for name in names {
         if name.is_in(zone) {
             r.push(Record { owner: name.clone(), ttl: 3600, rdata: Rdata::A(cfg.ipv4.addr()) });
         }
@@ -447,18 +463,25 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
 
     // Listeners: exactly the five Posthold allows.
     for l in s.get::<NetworkListener>("NetworkListener")? {
-        match LISTENERS.iter().find(|(name, _, _)| *name == l.value.name) {
+        match LISTENERS.iter().find(|want| want.name == l.value.name) {
             None => {
                 s.destroy("NetworkListener", &l.id)?;
                 println!("stalwart: removed listener {} ({:?})", l.value.name, l.value.protocol);
                 restart = true;
             }
-            Some((_, proto, bind)) => {
-                let addr: SocketAddr = bind.parse().expect("valid address");
-                let want = json!({ addr.to_string(): true });
-                if l.value.protocol != *proto || serde_json::to_value(&l.value.bind).ok() != Some(want) {
-                    s.update("NetworkListener", &l.id, json!({ "bind": { bind.to_string(): true } }))?;
-                    println!("stalwart: listener {} bound to {bind}", l.value.name);
+            Some(want) => {
+                let addr: SocketAddr = want.bind.parse().expect("valid address");
+                let bind = json!({ addr.to_string(): true });
+                let proxy = want.proxy_from.map_or(json!({}), |ip| json!({ ip: true }));
+                if l.value.protocol != want.protocol
+                    || serde_json::to_value(&l.value.bind).ok() != Some(bind.clone())
+                    || serde_json::to_value(&l.value.override_proxy_trusted_networks).ok() != Some(proxy.clone())
+                {
+                    s.update("NetworkListener", &l.id, json!({ "bind": bind, "overrideProxyTrustedNetworks": proxy }))?;
+                    match want.proxy_from {
+                        Some(ip) => println!("stalwart: listener {} bound to {addr}, behind posthold serve (PROXY headers from {ip})", l.value.name),
+                        None => println!("stalwart: listener {} bound to {addr}", l.value.name),
+                    }
                     restart = true;
                 }
             }
@@ -474,6 +497,210 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
         println!("knot: removed {owner} SRV, which Stalwart no longer advertises");
     }
     Ok(())
+}
+
+// ---------- websites ----------
+
+/// `posthold serve`: root, but with every capability dropped except binding
+/// ports 443 and 80, and a read-only view of the system that hides the
+/// secrets and the backup staging. It sees only `posthold.toml`, the sites
+/// and their certificates. The version line restarts it after an upgrade.
+fn serve_unit() -> String {
+    format!(
+        "# Generated by posthold {version}. Run `posthold apply` to regenerate.\n\
+         [Unit]\n\
+         Description=Posthold web server: websites, and port 443 for Stalwart\n\
+         After=network-online.target stalwart.service\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} serve\n\
+         ExecReload=/bin/kill -HUP $MAINPID\n\
+         Restart=always\n\
+         RestartSec=2\n\
+         CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n\
+         AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
+         NoNewPrivileges=yes\n\
+         ProtectSystem=strict\n\
+         ProtectHome=yes\n\
+         PrivateTmp=yes\n\
+         PrivateDevices=yes\n\
+         ProtectKernelTunables=yes\n\
+         ProtectKernelModules=yes\n\
+         ProtectKernelLogs=yes\n\
+         ProtectControlGroups=yes\n\
+         ProtectClock=yes\n\
+         ProtectHostname=yes\n\
+         RestrictNamespaces=yes\n\
+         RestrictRealtime=yes\n\
+         RestrictSUIDSGID=yes\n\
+         LockPersonality=yes\n\
+         MemoryDenyWriteExecute=yes\n\
+         RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n\
+         SystemCallArchitectures=native\n\
+         SystemCallFilter=@system-service\n\
+         TemporaryFileSystem={secrets}:ro {state}:ro\n\
+         BindReadOnlyPaths={config} {www} {certs}\n\
+         InaccessiblePaths=-/var/lib/stalwart -/var/lib/knot -/etc/stalwart -{local_repo}\n\
+         LimitNOFILE=65536\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        version = env!("CARGO_PKG_VERSION"),
+        bin = paths::POSTHOLD_BIN,
+        secrets = paths::SECRETS_DIR,
+        state = paths::STATE_DIR,
+        config = paths::CONFIG,
+        www = paths::WWW_DIR,
+        certs = paths::CERTS_DIR,
+        local_repo = paths::LOCAL_REPO,
+    )
+}
+
+const RENEW_SERVICE_UNIT: &str = "# Generated by posthold.\n\
+[Unit]\n\
+Description=Posthold website certificates\n\
+After=network-online.target knot.service\n\
+Wants=network-online.target\n\n\
+[Service]\n\
+Type=oneshot\n\
+ExecStart=/usr/local/bin/posthold renew\n";
+
+/// Hourly: a no-op while every certificate is current, and quick to catch a
+/// domain whose nameserver change has just become visible.
+const RENEW_TIMER_UNIT: &str = "# Generated by posthold.\n\
+[Unit]\n\
+Description=Posthold website certificates, hourly\n\n\
+[Timer]\n\
+OnCalendar=hourly\n\
+RandomizedDelaySec=20m\n\
+Persistent=true\n\n\
+[Install]\n\
+WantedBy=timers.target\n";
+
+/// Websites: their directories, certificates, the daemon and the renewal timer.
+pub fn web(cfg: &Config) -> Result<()> {
+    for (dir, mode) in [(paths::WWW_DIR, "0755"), (paths::CERTS_DIR, "0700")] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+        system::run("chmod", &[mode, dir])?;
+    }
+    let issued = certificates(cfg).0;
+
+    let unit = system::write_file(paths::SERVE_UNIT, &serve_unit(), 0o644, system::ROOT)?;
+    let a = system::write_file(paths::RENEW_SERVICE, RENEW_SERVICE_UNIT, 0o644, system::ROOT)?;
+    let b = system::write_file(paths::RENEW_TIMER, RENEW_TIMER_UNIT, 0o644, system::ROOT)?;
+    if unit || a || b {
+        system::systemctl(&["daemon-reload"])?;
+    }
+    if a || b || system::run("systemctl", &["is-enabled", "--quiet", "posthold-renew.timer"]).is_err() {
+        system::systemctl(&["enable", "--now", "posthold-renew.timer"])?;
+        println!("web: hourly certificate renewal enabled");
+    }
+    let active = system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok();
+    if unit || !active {
+        system::systemctl(&["enable", "posthold-serve"])?;
+        system::systemctl(&["restart", "posthold-serve"])?;
+        println!("web: posthold serve {} on ports 443 and 80", if active { "restarted" } else { "started" });
+    } else {
+        // Routes and certificates may have changed: a reload is cheap.
+        system::systemctl(&["reload", "posthold-serve"])?;
+        if issued {
+            println!("web: posthold serve reloaded with the new certificates");
+        }
+    }
+    system::wait_for("posthold serve on port 443", 30, || {
+        std::net::TcpStream::connect_timeout(&"127.0.0.1:443".parse().expect("valid address"), std::time::Duration::from_secs(2)).map(|_| ()).map_err(|e| e.to_string())
+    })
+}
+
+/// Orders missing or due certificates and says what happened.
+/// Returns whether any was issued, and the domains that failed.
+fn certificates(cfg: &Config) -> (bool, Vec<Fqdn>) {
+    let (mut issued, mut failed) = (false, Vec::new());
+    let now = acme::now();
+    for (domain, outcome) in acme::ensure(cfg) {
+        match outcome {
+            acme::Outcome::Current => {}
+            acme::Outcome::Issued(info) => {
+                issued = true;
+                println!("web: {domain}: certificate issued for {}, valid {} days", info.names.iter().cloned().collect::<Vec<_>>().join(", "), info.days_left(now));
+            }
+            acme::Outcome::NotDelegated => {
+                println!("web: {domain}: the certificate waits until resolvers see this server's nameservers; retried hourly")
+            }
+            acme::Outcome::Failed(e) => {
+                println!("web: {domain}: certificate not issued: {e}; retried hourly");
+                failed.push(domain);
+            }
+        }
+    }
+    (issued, failed)
+}
+
+/// `posthold renew`, hourly: certificates only, then a reload if any is new.
+pub fn renew(cfg: &Config) -> Result<()> {
+    let (issued, failed) = certificates(cfg);
+    if issued && system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok() {
+        system::systemctl(&["reload", "posthold-serve"])?;
+        println!("web: posthold serve reloaded with the new certificates");
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("{} certificate(s) not issued", failed.len())) }
+}
+
+/// The daemon, each website's certificate, and what port 443 and 80 answer.
+fn check_web(cfg: &Config, report: &mut impl FnMut(bool, String)) {
+    let running = system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok();
+    report(running, "web: posthold serve running".into());
+    report(system::run("systemctl", &["is-enabled", "--quiet", "posthold-renew.timer"]).is_ok(), "web: hourly certificate renewal enabled".into());
+    let routes = web::routes(cfg);
+    let now = acme::now();
+    let mut served = Vec::new();
+    for plan in routes.certs() {
+        let names = plan.names.iter().map(Fqdn::as_str).collect::<Vec<_>>().join(", ");
+        match acme::read(&plan.domain) {
+            Ok(Some(info)) if !info.covers(&plan) => report(false, format!("web: {}: certificate does not cover {names}; `posthold renew` orders a new one", plan.domain)),
+            Ok(Some(info)) => {
+                let ok = now < info.overdue_after();
+                report(ok, format!("web: {}: certificate for {names}, {} days left{}", plan.domain, info.days_left(now), if ok { "" } else { "; renewal is failing, see `journalctl -u posthold-renew`" }));
+                served.push(plan);
+            }
+            Ok(None) => match dns::ns(plan.domain.as_str()) {
+                Ok(ns) if ns.contains(&cfg.hostname.child("ns1").to_string()) => {
+                    report(false, format!("web: {}: no certificate yet; see `journalctl -u posthold-renew`", plan.domain))
+                }
+                _ => println!("wait web: {}: the certificate waits until resolvers see this server's nameservers", plan.domain),
+            },
+            Err(e) => report(false, format!("web: {}: {e}", plan.domain)),
+        }
+    }
+    if !running {
+        return;
+    }
+    // What port 443 answers: Stalwart for the hostname, the right certificate and page for each site.
+    match serve::probe(cfg.hostname.as_str(), "/") {
+        Ok(_) => report(true, format!("web: {} reaches Stalwart through port 443", cfg.hostname)),
+        Err(e) => report(false, format!("web: {} through port 443: {e}", cfg.hostname)),
+    }
+    for plan in served {
+        let (crt, _) = acme::files(&plan.domain);
+        let want = std::fs::read(&crt).ok().and_then(|pem| serve::leaf_der(&pem));
+        for name in &plan.names {
+            let expect = match routes.route(Some(name.as_str())) {
+                web::Route::Site(_) => 200,
+                _ => 308,
+            };
+            match serve::probe(name.as_str(), "/") {
+                Ok(p) => report(
+                    p.status == expect && Some(&p.leaf) == want.as_ref(),
+                    format!("web: https://{name}/ answers {}{}", p.status, if Some(&p.leaf) == want.as_ref() { "" } else { " with a different certificate than the stored one" }),
+                ),
+                Err(e) => report(false, format!("web: https://{name}/: {e}")),
+            }
+        }
+    }
+    match serve::probe_http(cfg.primary().as_str()) {
+        Ok(location) => report(location == format!("https://{}/", cfg.primary()), format!("web: http://{}/ redirects to {location}", cfg.primary())),
+        Err(e) => report(false, format!("web: http://{}/: {e}", cfg.primary())),
+    }
 }
 
 // ---------- check ----------
@@ -586,6 +813,9 @@ pub fn check(cfg: &Config) -> Result<()> {
 
     let hosts = std::fs::read_to_string(paths::ETC_HOSTS).unwrap_or_default();
     report(hosts_file(&hosts, &cfg.hostname) == hosts, format!("system: /etc/hosts names {} at 127.0.1.1", cfg.hostname));
+
+    // Websites and port 443.
+    check_web(cfg, &mut report);
 
     // Backups: a snapshot from the last night, here and in the bucket.
     if cfg.backup.is_off() {

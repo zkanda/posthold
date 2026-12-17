@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, net::Ipv4Addr};
 
 /// A lowercase, absolute-free DNS name, validated at parse time.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Fqdn(String);
 

@@ -254,6 +254,22 @@ impl Knot {
             .collect()
     }
 
+    /// Sets one TXT RRset to `value`, replacing it, in its own transaction.
+    /// Takes owners `Fqdn` rejects, such as `_acme-challenge.` names.
+    pub fn set_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
+        let (o, ttl, quoted) = (format!("{owner}."), ttl.to_string(), format!("\"{value}\""));
+        self.knotc(&["zone-begin", zone.as_str()])?;
+        let _ = self.knotc(&["zone-unset", zone.as_str(), &o, "TXT"]);
+        let result = self
+            .knotc(&["zone-set", zone.as_str(), &o, &ttl, "TXT", &quoted])
+            .and_then(|_| self.knotc(&["zone-commit", zone.as_str()]));
+        if let Err(e) = result {
+            let _ = self.knotc(&["zone-abort", zone.as_str()]);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Deletes one RRset, in its own transaction.
     pub fn remove(&self, zone: &Fqdn, owner: &str, rtype: &str) -> Result<()> {
         self.knotc(&["zone-begin", zone.as_str()])?;
