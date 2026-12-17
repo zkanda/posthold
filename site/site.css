@@ -161,6 +161,14 @@
     background: var(--night-deep); border: 1px solid var(--night-line); border-radius: var(--radius-l);
   }
   .terminal code { font-size: inherit; user-select: all; }
+  .terminal-box { position: relative; }
+  .terminal-box .terminal { padding-inline-end: 6.5rem; }
+  .copy {
+    position: absolute; inset-block-start: .875rem; inset-inline-end: .875rem;
+    padding: .375rem .875rem; font: inherit; font-size: .875rem; font-weight: 700; cursor: pointer;
+    color: var(--night-fg); background: var(--night); border: 1px solid var(--night-line); border-radius: var(--radius-s);
+  }
+  .copy:hover, .copy:focus-visible { border-color: var(--accent); }
 
   /* Missing something? */
   .missing { display: flex; flex-wrap: wrap; align-items: center; gap: 2rem; }

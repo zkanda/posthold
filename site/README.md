@@ -34,10 +34,12 @@ repository root:
 ```bash
 rsync -rtv --chown=root:root --exclude README.md --exclude og.html site/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/
 rsync -rtv --chown=root:root --mkpath assets/fonts/*.woff2 root@mail.posthold.org:/var/lib/posthold/www/posthold.org/fonts/
+rsync -tv --chown=root:root CHANGELOG.md root@mail.posthold.org:/var/lib/posthold/www/posthold.org/changelog.txt
 ```
 
-`--chown=root:root` keeps your local user's id off the server, and neither
-command deletes, so `releases/` stays.
+`--chown=root:root` keeps your local user's id off the server, and none of
+the commands deletes, so `releases/` stays. The changelog is served as
+plain text without a charset, so keep `CHANGELOG.md` to ASCII.
 
 ## Releases
 

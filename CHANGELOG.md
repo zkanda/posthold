@@ -24,7 +24,7 @@ request renames that section to the new version.
 - `migrate` leaves out Nextcloud's system address book, which held no one's contacts.
 - `backup setup` restarts `posthold serve` itself after saving `posthold.toml`.
 - Saving `posthold.toml` (`backup setup`, `restore`, the panel) keeps your comments and changes only what differs. Before, it rewrote the whole file.
-- The Status page says what the panel is running, such as "Backing up…", not only a check.
+- The Status page says what the panel is running, such as "Backing up...", not only a check.
 - `check` saves the records Posthold and Stalwart keep, for the DNS records page.
 - The README is for newcomers; the operator's detail moved to `docs/guide.md`.
 
