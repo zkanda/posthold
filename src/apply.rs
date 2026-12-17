@@ -1740,11 +1740,20 @@ fn managed(cfg: &Config, zone: &Fqdn, intended: &[Rrset]) -> Vec<Managed> {
         zone: zone.to_string(),
         name: name.clone(),
         rtype: rtype.clone(),
-        values: Knot.rrset(zone, name, rtype).into_iter().collect(),
+        values: without_custom(cfg, name, rtype, Knot.rrset(zone, name, rtype)),
         by,
     };
     let theirs = intended.iter().filter(|r| !ours.contains(r)).map(|r| entry(r, Keeper::Stalwart));
     ours.iter().map(|r| entry(r, Keeper::Posthold)).chain(theirs).collect()
+}
+
+/// `served` without the values `[[record]]` asks for at `name` and `rtype`:
+/// a custom TXT can share an RRset with Stalwart's SPF, and it is the
+/// admin's, listed under their records, not kept for them.
+fn without_custom(cfg: &Config, name: &str, rtype: &str, served: std::collections::BTreeSet<String>) -> Vec<String> {
+    let custom: Vec<String> =
+        cfg.records.iter().filter(|r| r.name.as_str() == name && r.data.rtype() == rtype).map(|r| r.data.rdata().text()).collect();
+    served.into_iter().filter(|v| !custom.contains(v)).collect()
 }
 
 fn in_zone(owner: &str, zone: &str) -> bool {
@@ -1796,6 +1805,16 @@ fn intended_rrsets(zone_file: &str) -> Vec<Rrset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_leaves_out_the_admins_own_values() {
+        let records = "\n[[record]]\nname = \"example.com\"\ntype = \"TXT\"\nvalue = \"verify=1\"\n";
+        let cfg: Config = toml::from_str(&format!("{}{records}", include_str!("../posthold.example.toml"))).unwrap();
+        let served: std::collections::BTreeSet<String> = ["\"verify=1\"", "\"v=spf1 mx -all\""].map(String::from).into();
+        assert_eq!(without_custom(&cfg, "example.com", "TXT", served.clone()), ["\"v=spf1 mx -all\""]);
+        assert_eq!(without_custom(&cfg, "example.org", "TXT", served.clone()).len(), 2);
+        assert_eq!(without_custom(&cfg, "example.com", "MX", served).len(), 2);
+    }
 
     #[test]
     fn bucket_problems_by_kind() {

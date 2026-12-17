@@ -40,7 +40,10 @@ struct DnsPage {
     /// The latest add or delete in this zone.
     last: Option<Last>,
     records: Vec<Row>,
+    /// Why the add form was refused.
     error: Option<String>,
+    /// Why a Delete was refused.
+    refused: Option<String>,
     form: AddForm,
     types: [&'static str; 6],
     ttls: [(u32, &'static str); 3],
@@ -135,6 +138,13 @@ impl AddForm {
         let mut value = self.value.trim().to_string();
         if matches!(*rtype, "CNAME" | "MX" | "SRV") {
             value = value.trim_end_matches('.').to_string();
+        }
+        // Providers show TXT values quoted, as zone files write them; the
+        // quotes are not part of the value.
+        if *rtype == "TXT"
+            && let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        {
+            value = inner.to_string();
         }
         if value.is_empty() {
             return Err("Enter a value.".into());
@@ -270,6 +280,7 @@ impl DnsPage {
             last: last(outcomes, cfg, zone, now),
             records,
             error: None,
+            refused: None,
             form: AddForm::default(),
             types: TYPES,
             ttls: TTLS,
@@ -311,28 +322,21 @@ pub(super) async fn add(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(fo
         Err(e) => return no_config(e),
     };
     let zone = pick(&cfg, Some(&form.zone)).clone();
+    let running = panel::running(&p.queue);
     let request = form.record(&zone).map(|record| Request::AddRecord { record });
     let refused = match &request {
-        Ok(r) => r.refused(&cfg),
+        Ok(r) => wait_for(running.as_ref()).or_else(|| r.refused(&cfg)),
         Err(e) => Some(e.clone()),
     };
-    if let Some(error) = refused {
-        let csrf = read_csrf(&p, &headers);
-        let mut page = DnsPage::new(
-            session.user,
-            csrf,
-            &cfg,
-            &zone,
-            panel::running(&p.queue),
-            &panel::load_outcomes(),
-            panel::load_status(),
-            panel::now(),
-        );
-        page.error = Some(error);
-        page.form = form;
-        return (StatusCode::UNPROCESSABLE_ENTITY, render(page)).into_response();
+    match (refused, request) {
+        (None, Ok(request)) => queue(&p, &session.user, request, &zone),
+        (error, _) => {
+            let mut page = again(&p, &headers, session.user, &cfg, &zone, running);
+            page.error = error;
+            page.form = form;
+            (StatusCode::UNPROCESSABLE_ENTITY, render(page)).into_response()
+        }
     }
-    queue(&p, &session.user, request.expect("not refused"), &zone)
 }
 
 pub(super) async fn remove(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Form<RemoveForm>) -> Response {
@@ -345,38 +349,46 @@ pub(super) async fn remove(State(p): State<Arc<Panel>>, headers: HeaderMap, Form
         return message(StatusCode::BAD_REQUEST, "Not deleted", "The form did not name a record. Reload the page and try again.");
     };
     let zone = records::zone_of(&cfg, &record.name).cloned().unwrap_or_else(|| pick(&cfg, None).clone());
+    let running = panel::running(&p.queue);
     let request = Request::RemoveRecord { record };
-    if let Some(error) = request.refused(&cfg) {
-        return message(StatusCode::CONFLICT, "Not deleted", &error);
-    }
-    queue(&p, &session.user, request, &zone)
-}
-
-/// The CSRF token for a page re-rendered after a form post.
-fn read_csrf(p: &Panel, headers: &HeaderMap) -> String {
-    p.session(headers).map(|(_, cookie)| p.csrf(&cookie)).unwrap_or_default()
-}
-
-/// Queues a change and goes back to its zone's page. One change at a time:
-/// while another runs, the page's forms are disabled, and a post from a
-/// stale page is dropped.
-fn queue(p: &Panel, user: &str, request: Request, zone: &Fqdn) -> Response {
-    if !panel::busy(&p.queue) {
-        let what = format!(
-            "{} {}",
-            request.doing().trim_end_matches('…').to_lowercase(),
-            about(&request).map(|(_, r)| r.to_string()).unwrap_or_default()
-        );
-        if let Err(e) = panel::enqueue(&p.queue, user, request) {
-            eprintln!("posthold serve: panel: cannot queue a change: {e}");
-            return message(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Not changed",
-                "The request could not be queued; see `journalctl -u posthold-serve`.",
-            );
+    match wait_for(running.as_ref()).or_else(|| request.refused(&cfg)) {
+        None => queue(&p, &session.user, request, &zone),
+        Some(error) => {
+            let mut page = again(&p, &headers, session.user, &cfg, &zone, running);
+            page.refused = Some(format!("Not deleted: {error}"));
+            (StatusCode::CONFLICT, render(page)).into_response()
         }
-        eprintln!("posthold serve: panel: {user} asked for {what}");
     }
+}
+
+/// One change at a time: a form posted while another request waits or runs
+/// is refused, and says so, rather than dropped.
+fn wait_for(running: Option<&Request>) -> Option<String> {
+    running.map(|r| format!("Another request is running ({}). Try again when it is done.", r.doing()))
+}
+
+/// The page again after a refused form post.
+fn again(p: &Panel, headers: &HeaderMap, user: String, cfg: &Config, zone: &Fqdn, running: Option<Request>) -> DnsPage {
+    let csrf = p.session(headers).map(|(_, cookie)| p.csrf(&cookie)).unwrap_or_default();
+    DnsPage::new(user, csrf, cfg, zone, running, &panel::load_outcomes(), panel::load_status(), panel::now())
+}
+
+/// Queues a change and goes back to its zone's page.
+fn queue(p: &Panel, user: &str, request: Request, zone: &Fqdn) -> Response {
+    let what = format!(
+        "{} {}",
+        request.doing().trim_end_matches('…').to_lowercase(),
+        about(&request).map(|(_, r)| r.to_string()).unwrap_or_default()
+    );
+    if let Err(e) = panel::enqueue(&p.queue, user, request) {
+        eprintln!("posthold serve: panel: cannot queue a change: {e}");
+        return message(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Not changed",
+            "The request could not be queued; see `journalctl -u posthold-serve`.",
+        );
+    }
+    eprintln!("posthold serve: panel: {user} asked for {what}");
     Redirect::to(&format!("/dns?domain={zone}")).into_response()
 }
 
@@ -412,6 +424,10 @@ mod tests {
         assert!(r(form("home", "A", "")).unwrap_err().contains("Enter a value"));
         assert!(r(form("", "MX", "mx.example.net")).unwrap_err().contains("Priority"));
         assert!(r(form("home", "NS", "ns.example.net")).is_err());
+        // A TXT value pasted as a provider shows it, quoted: one pair of quotes goes.
+        assert_eq!(r(form("", "TXT", " \"google-site-verification=abc\" ")).unwrap(), "example.com TXT \"google-site-verification=abc\"");
+        assert_eq!(r(form("", "TXT", "\"\"x\"\"")).unwrap(), "example.com TXT \"\\\"x\\\"\"");
+        assert_eq!(r(form("", "TXT", "say \"hi\"")).unwrap(), "example.com TXT \"say \\\"hi\\\"\"");
     }
 
     #[test]
@@ -450,6 +466,23 @@ mod tests {
         assert!(page.last.is_none());
         assert_eq!(page.running, Some("Backing up…"));
         assert!(page.render().unwrap().contains("disabled"));
+    }
+
+    #[test]
+    fn a_change_waits_for_the_running_request() {
+        assert_eq!(wait_for(None), None);
+        let why = wait_for(Some(&Request::Check)).unwrap();
+        assert!(why.contains("Checking your server") && why.contains("Try again"), "{why}");
+        let c = cfg();
+        let zone = pick(&c, None).clone();
+        let mut page = DnsPage::new("a".into(), "t".into(), &c, &zone, Some(Request::Check), &[], None, 0);
+        page.refused = Some(format!("Not deleted: {why}"));
+        page.error = Some(why);
+        page.form = form("home", "A", "203.0.113.24");
+        let html = page.render().unwrap();
+        assert!(
+            html.contains("Not deleted: Another request") && html.contains("value=\"home\"") && html.contains("value=\"203.0.113.24\"")
+        );
     }
 
     #[test]

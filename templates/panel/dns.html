@@ -18,6 +18,9 @@
   {% endif %}
 </div>
 
+{% if let Some(refused) = refused %}
+<p class="notice notice-fail" role="alert">{{ refused }}</p>
+{% endif %}
 {% if let Some(doing) = running %}
 <p class="notice notice-wait" role="status">{{ doing }} This page updates when it is done.</p>
 {% else if let Some(last) = last %}
