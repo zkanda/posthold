@@ -77,16 +77,6 @@ impl Stalwart {
         body["access_token"].as_str().map(str::to_string).ok_or_else(|| format!("Stalwart refused the sign-in: {}", body["error"].as_str().unwrap_or("no access token")))
     }
 
-    /// Ends an access token's grant, once the panel no longer needs it.
-    pub fn revoke(client_id: &str, token: &str) -> Result<()> {
-        let s = Self::with_auth(paths::STALWART_URL, String::new());
-        s.agent
-            .post(&format!("{}/auth/revoke", s.base))
-            .send_form(&[("client_id", client_id), ("token", token)])
-            .map(|_| ())
-            .map_err(|e| format!("revoke: {e}"))
-    }
-
     /// Whether this account administers the server: only an administrator
     /// may read the system settings.
     pub fn is_admin(&self) -> Result<bool> {
