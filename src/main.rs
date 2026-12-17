@@ -9,6 +9,7 @@
 //!   posthold restore              rebuild a fresh server from its backup
 //!   posthold serve                the daemon on ports 443 and 80 (run by systemd)
 //!   posthold renew                order website certificates that are missing or due
+//!   posthold report               mail check's problems to admin_email if they changed
 //!   posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 //!   posthold --version            print Posthold's version and the Stalwart it pins
 
@@ -25,6 +26,7 @@ mod knot;
 mod miab;
 mod paths;
 mod release;
+mod report;
 mod serve;
 mod stalwart;
 mod system;
@@ -34,7 +36,7 @@ use config::Config;
 use stalwart::Stalwart;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | migrate <mail-in-a-box user-data dir> | --version";
+const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | report | migrate <mail-in-a-box user-data dir> | --version";
 
 fn main() -> ExitCode {
     // Other crates also compile in ring; every TLS client and server here uses aws-lc-rs.
@@ -50,6 +52,7 @@ fn main() -> ExitCode {
         ["restore"] => backup::restore(),
         ["serve"] => serve::run(),
         ["renew"] => Config::load().and_then(|c| apply::renew(&c)),
+        ["report"] => Config::load().and_then(|c| report::run(&c)),
         ["--version"] => {
             println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
             Ok(())

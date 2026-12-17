@@ -52,6 +52,11 @@ pub const BACKUP_RESTORE: &str = "/var/lib/posthold/restore";
 pub const BACKUP_SERVICE: &str = "/etc/systemd/system/posthold-backup.service";
 pub const BACKUP_TIMER: &str = "/etc/systemd/system/posthold-backup.timer";
 
+/// The nightly status mail: its units, and the problems it last mailed.
+pub const REPORT_SERVICE: &str = "/etc/systemd/system/posthold-report.service";
+pub const REPORT_TIMER: &str = "/etc/systemd/system/posthold-report.timer";
+pub const REPORT_STATE: &str = "/var/lib/posthold/last-report";
+
 /// Websites: one directory per hosted domain, uploaded over SFTP.
 pub const WWW_DIR: &str = "/var/lib/posthold/www";
 /// The websites' certificates: `<domain>.crt` (chain) and `<domain>.key`, root only.
