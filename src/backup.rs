@@ -454,14 +454,33 @@ pub fn newest_age_hours(store: &Store) -> Result<Option<i64>> {
     Ok(newest.map(|t| (Zoned::now().timestamp().as_second() - t.timestamp().as_second()) / 3600))
 }
 
-/// The bucket's object lock, for `check`.
-pub fn bucket_lock(target: &BackupTarget) -> Result<LockState> {
-    BackupSecrets::load()?.bucket(target)?.lock()
+/// The bucket's object lock, for `check`: the first call there, so its error
+/// says whether the bucket answers at all.
+pub fn bucket_lock(target: &BackupTarget) -> std::result::Result<LockState, BucketError> {
+    let secrets = BackupSecrets::load().map_err(BucketError::Keys)?;
+    let bucket = secrets.bucket(target).map_err(BucketError::Keys)?;
+    bucket.lock().map_err(BucketError::S3)
+}
+
+/// Why `check` could not ask the bucket.
+pub enum BucketError {
+    /// The bucket's keys could not be read on this server.
+    Keys(String),
+    S3(s3::S3Error),
+}
+
+impl std::fmt::Display for BucketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BucketError::Keys(e) => f.write_str(e),
+            BucketError::S3(e) => e.fmt(f),
+        }
+    }
 }
 
 /// Whether the bucket still has Posthold's lifecycle rule, for `check`.
 pub fn bucket_lifecycle(target: &BackupTarget) -> Result<bool> {
-    BackupSecrets::load()?.bucket(target)?.has_lifecycle()
+    Ok(BackupSecrets::load()?.bucket(target)?.has_lifecycle()?)
 }
 
 // ---------- restore ----------

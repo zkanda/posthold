@@ -2,13 +2,54 @@
 //! lifecycle and per-object retention. Path-style requests signed with
 //! AWS Signature Version 4, as OpenDAL sends them.
 
-use crate::{apply::Result, config::BackupTarget};
+use crate::config::BackupTarget;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rustic_core::jiff::{Timestamp, ToSpan};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{fmt, time::Duration};
+
+/// Why an S3 call failed. Callers that decide on the failure match on this,
+/// not on its text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum S3Error {
+    /// No HTTP answer: name lookup, connection, TLS or timeout.
+    Unreachable { request: String, error: String },
+    /// An HTTP error, with S3's error code (`NoSuchBucket`, `AccessDenied`,
+    /// ...) when the answer carried one.
+    Refused { request: String, status: u16, code: String },
+    /// An answer Posthold could not read.
+    Unreadable(String),
+}
+
+impl S3Error {
+    /// S3's error code, for a refused request.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            S3Error::Refused { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for S3Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            S3Error::Unreachable { request, error } => write!(f, "{request}: {error}"),
+            S3Error::Refused { request, status, code } => write!(f, "{request}: HTTP {status} {code}"),
+            S3Error::Unreadable(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<S3Error> for String {
+    fn from(e: S3Error) -> String {
+        e.to_string()
+    }
+}
+
+pub type Result<T> = std::result::Result<T, S3Error>;
 
 pub struct Bucket<'a> {
     target: &'a BackupTarget,
@@ -48,7 +89,7 @@ impl<'a> Bucket<'a> {
     /// The bucket's object lock. It can only be turned on when the bucket is created.
     pub fn lock(&self) -> Result<LockState> {
         let body = match self.call("GET", "", "object-lock", None) {
-            Err(e) if e.contains("ObjectLockConfigurationNotFound") => return Ok(LockState::Off),
+            Err(e) if e.code() == Some("ObjectLockConfigurationNotFound") => return Ok(LockState::Off),
             r => r?,
         };
         if tag(&body, "ObjectLockEnabled").as_deref() != Some("Enabled") {
@@ -85,7 +126,7 @@ impl<'a> Bucket<'a> {
     pub fn has_lifecycle(&self) -> Result<bool> {
         match self.call("GET", "", "lifecycle", None) {
             Ok(body) => Ok(body.contains("<ID>posthold</ID>") && body.contains("<NoncurrentDays>1</NoncurrentDays>")),
-            Err(e) if e.contains("NoSuchLifecycleConfiguration") => Ok(false),
+            Err(e) if e.code() == Some("NoSuchLifecycleConfiguration") => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -101,8 +142,9 @@ impl<'a> Bucket<'a> {
             }
             let body = self.call("GET", "", &query_string(&query), None)?;
             for item in body.split("<Contents>").skip(1) {
-                let key = tag(item, "Key").map(|k| unescape(&k)).ok_or("S3 list: an object without a key")?;
-                let modified = tag(item, "LastModified").and_then(|t| t.parse().ok()).ok_or("S3 list: an object without a time")?;
+                let unreadable = |what: &str| S3Error::Unreadable(format!("S3 list: an object without a {what}"));
+                let key = tag(item, "Key").map(|k| unescape(&k)).ok_or_else(|| unreadable("key"))?;
+                let modified = tag(item, "LastModified").and_then(|t| t.parse().ok()).ok_or_else(|| unreadable("time"))?;
                 out.push((key, modified));
             }
             token = tag(&body, "NextContinuationToken").map(|t| unescape(&t));
@@ -116,7 +158,7 @@ impl<'a> Bucket<'a> {
     pub fn retention(&self, key: &str) -> Result<Option<Timestamp>> {
         match self.call("GET", key, "retention", None) {
             Ok(body) => Ok(tag(&body, "RetainUntilDate").and_then(|t| t.parse().ok())),
-            Err(e) if e.contains("NoSuchObjectLockConfiguration") => Ok(None),
+            Err(e) if e.code() == Some("NoSuchObjectLockConfiguration") => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -177,14 +219,14 @@ impl<'a> Bucket<'a> {
             Some(b) => req.send_string(b),
             None => req.call(),
         };
+        let request = format!("S3 {method} {path}?{query}");
         match resp {
-            Ok(r) => r.into_string().map_err(|e| format!("S3 {method} {path}?{query}: {e}")),
-            Err(ureq::Error::Status(code, r)) => {
+            Ok(r) => r.into_string().map_err(|e| S3Error::Unreadable(format!("{request}: {e}"))),
+            Err(ureq::Error::Status(status, r)) => {
                 let text = r.into_string().unwrap_or_default();
-                let code_name = tag(&text, "Code").unwrap_or_default();
-                Err(format!("S3 {method} {path}?{query}: HTTP {code} {code_name}"))
+                Err(S3Error::Refused { request, status, code: tag(&text, "Code").unwrap_or_default() })
             }
-            Err(e) => Err(format!("S3 {method} {path}?{query}: {e}")),
+            Err(e) => Err(S3Error::Unreachable { request, error: e.to_string() }),
         }
     }
 }

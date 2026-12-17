@@ -1485,15 +1485,12 @@ fn check_backups(cfg: &Config, r: &mut Report) {
         .help("Nightly backups are off", "The timer that runs them is disabled, so no new copies are made.")
         .fix(Fix::run("posthold apply"));
     // The line `check` prints, and the panel's title and detail should it fail.
-    // `false` when the repository can't be read at all.
-    let fresh = |r: &mut Report, store: backup::Store, what: &str, copy: &str| -> bool {
+    let fresh = |r: &mut Report, store: backup::Store, what: &str, copy: &str| {
         let reach = match store {
             backup::Store::Local(_) => "Posthold couldn't open the backup repository on this disk.",
-            backup::Store::S3(_) => "Posthold couldn't reach the bucket, or read the backup in it.",
+            backup::Store::S3(_) => "The bucket answers, but Posthold couldn't read the backup in it.",
         };
-        let read = backup::newest_age_hours(&store);
-        let readable = read.is_ok();
-        let (ok, line, title, detail) = match read {
+        let (ok, line, title, detail) = match backup::newest_age_hours(&store) {
             Ok(Some(h)) => (
                 h < backup::MAX_AGE_HOURS,
                 format!("{what}: newest snapshot is {h} h old (limit {} h)", backup::MAX_AGE_HOURS),
@@ -1509,7 +1506,6 @@ fn check_backups(cfg: &Config, r: &mut Report) {
             Err(e) => (false, format!("{what}: {e}"), format!("The {copy} can't be read"), format!("{reach} The error is below.")),
         };
         r.check(ok, "backup", line).help(title, detail).fix(Fix::run("journalctl -u posthold-backup"));
-        readable
     };
     if cfg.backup.local {
         fresh(r, backup::Store::Local(paths::LOCAL_REPO), "local", "copy on this server");
@@ -1526,13 +1522,19 @@ fn check_backups(cfg: &Config, r: &mut Report) {
                 .fix(Fix::run("posthold backup setup"));
         }
         Some(target) => {
-            // An unreadable bucket fails the checks below for the same
-            // reason; one problem is enough.
-            if !fresh(r, backup::Store::S3(target), "S3", "off-site copy") {
-                return;
-            }
-            match backup::bucket_lock(target) {
-                Ok(s3::LockState::Default(l)) => r.check(
+            // The bucket first: when it doesn't answer, the checks below
+            // fail for the same reason, and one problem is enough.
+            let lock = match backup::bucket_lock(target) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    let (title, detail, fix) = bucket_problem(target, &e);
+                    r.check(false, "backup", format!("bucket {}: {e}", target.bucket)).help(title, detail).fix(fix);
+                    return;
+                }
+            };
+            fresh(r, backup::Store::S3(target), "S3", "off-site copy");
+            match lock {
+                s3::LockState::Default(l) => r.check(
                     l.days >= 30,
                     "backup",
                     format!(
@@ -1543,14 +1545,13 @@ fn check_backups(cfg: &Config, r: &mut Report) {
                         if l.mode == "GOVERNANCE" { "; a key allowed to bypass governance can still delete" } else { "" }
                     ),
                 ),
-                Ok(_) => r
+                _ => r
                     .check(false, "backup", format!("bucket {} does not lock new objects", target.bucket))
                     .help(
                         format!("The bucket {} doesn't lock backups", target.bucket),
                         "Anyone with its key could delete every copy. Object lock must be on for the bucket.",
                     )
                     .fix(Fix::run("posthold backup setup")),
-                Err(e) => r.check(false, "backup", format!("bucket {}: {e}", target.bucket)),
             };
             match backup::bucket_lifecycle(target) {
                 Ok(ok) => r
@@ -1563,6 +1564,62 @@ fn check_backups(cfg: &Config, r: &mut Report) {
                 Err(e) => r.check(false, "backup", format!("bucket {} lifecycle: {e}", target.bucket)),
             };
         }
+    }
+}
+
+/// What an admin needs to know when the bucket can't be asked: a title, why,
+/// and what to do.
+fn bucket_problem(target: &crate::config::BackupTarget, e: &backup::BucketError) -> (String, String, Fix) {
+    use backup::BucketError::{Keys, S3};
+    use s3::S3Error::{Refused, Unreachable, Unreadable};
+    let bucket = &target.bucket;
+    let setup = Fix::run("posthold backup setup");
+    match e {
+        Keys(_) => (
+            "The bucket's keys are missing on this server".into(),
+            "Posthold keeps them in /etc/posthold/backup.toml. Enter them again.".into(),
+            setup,
+        ),
+        S3(Unreachable { .. }) => (
+            "The bucket doesn't answer".into(),
+            format!(
+                "Nothing answers at {}. If the provider has an outage, the nightly backup tries again; if the address changed, enter the new one.",
+                target.endpoint
+            ),
+            setup,
+        ),
+        S3(Refused { code, .. }) if ["InvalidAccessKeyId", "SignatureDoesNotMatch", "AccessDenied"].contains(&code.as_str()) => (
+            format!("The bucket {bucket} refuses Posthold's key"),
+            "The key was deleted, changed or lost its permissions at the provider. Create a new key there and enter it.".into(),
+            setup,
+        ),
+        S3(Refused { code, .. }) if code == "NoSuchBucket" => (
+            format!("The bucket {bucket} is gone"),
+            format!("The provider at {} has no bucket by that name. Create one with object lock and enter it.", target.endpoint),
+            setup,
+        ),
+        S3(Refused { code, .. })
+            if ["AuthorizationHeaderMalformed", "PermanentRedirect", "IllegalLocationConstraintException"].contains(&code.as_str()) =>
+        {
+            (
+                format!("The bucket {bucket} is in another region"),
+                format!(
+                    "Posthold asks in region {}, and the provider says the bucket is elsewhere. Enter the right region.",
+                    target.region
+                ),
+                setup,
+            )
+        }
+        S3(Refused { status, .. }) => (
+            format!("The bucket {bucket} answers with an error"),
+            format!("The provider refused with HTTP {status}. Its error is below."),
+            Fix::run("journalctl -u posthold-backup"),
+        ),
+        S3(Unreadable(_)) => (
+            format!("The bucket {bucket} answers in a way Posthold can't read"),
+            "Its answer is below.".into(),
+            Fix::run("journalctl -u posthold-backup"),
+        ),
     }
 }
 
@@ -1657,6 +1714,33 @@ fn intended_rrsets(zone_file: &str) -> Vec<Rrset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_problems_by_kind() {
+        use crate::{backup::BucketError, config::BackupTarget, s3::S3Error};
+        let target = BackupTarget {
+            endpoint: "https://fsn1.your-objectstorage.com".to_string().try_into().unwrap(),
+            region: "fsn1".into(),
+            bucket: "phbackup".to_string().try_into().unwrap(),
+        };
+        let refused = |status, code: &str| {
+            BucketError::S3(S3Error::Refused { request: "S3 GET /phbackup?object-lock=".into(), status, code: code.into() })
+        };
+        let title = |e: BucketError| bucket_problem(&target, &e).0;
+        assert_eq!(
+            title(BucketError::S3(S3Error::Unreachable { request: "S3 GET".into(), error: "No route to host".into() })),
+            "The bucket doesn't answer"
+        );
+        assert_eq!(title(refused(403, "InvalidAccessKeyId")), "The bucket phbackup refuses Posthold's key");
+        assert_eq!(title(refused(403, "SignatureDoesNotMatch")), "The bucket phbackup refuses Posthold's key");
+        assert_eq!(title(refused(404, "NoSuchBucket")), "The bucket phbackup is gone");
+        assert_eq!(title(refused(400, "AuthorizationHeaderMalformed")), "The bucket phbackup is in another region");
+        assert_eq!(title(refused(500, "InternalError")), "The bucket phbackup answers with an error");
+        assert_eq!(title(BucketError::Keys("no such file".into())), "The bucket's keys are missing on this server");
+        // What the admin runs: setup for anything a new endpoint, key or bucket fixes.
+        assert_eq!(bucket_problem(&target, &refused(404, "NoSuchBucket")).2, Fix::run("posthold backup setup"));
+        assert_eq!(bucket_problem(&target, &refused(500, "InternalError")).2, Fix::run("journalctl -u posthold-backup"));
+    }
     use registry::schema::enums::DnsRecordType;
 
     fn id(s: &str) -> registry::schema::prelude::Id {
