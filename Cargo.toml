@@ -19,7 +19,7 @@ md-5 = "0.10"
 flate2 = "1"
 tar = "0.4"
 base64 = "0.22"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Backups: the restic repository format, stored in S3 through OpenDAL.
 rustic_core = "0.14"
 rustic_backend = { version = "0.8", default-features = false }
@@ -42,3 +42,14 @@ x509-parser = "0.18.1"
 rustls-native-certs = "0.8.5"
 mail-builder = "2.0.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+# Lint policy lives here; CI runs clippy with -D warnings.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Outside tests, name the invariant with expect("...") instead.
+unwrap_used = "warn"

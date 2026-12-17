@@ -60,9 +60,14 @@ mise x rust@stable -- cargo build --release
 mise x rust@stable -- cargo test
 mise x rust@stable -- cargo clippy --all-targets
 mise x rust@stable -- cargo fmt
+mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 ```
 
-- Clippy has no warnings; keep it at none.
+- CI (`.github/workflows/ci.yml`) runs all of these on every pull request.
+- Clippy has no warnings; keep it at none. Lint policy lives in `[lints]`
+  in `Cargo.toml`; `unsafe` is forbidden.
+- `cargo deny check` (`deny.toml`) refuses known advisories, licenses that
+  don't combine with AGPL-3.0, and git sources other than Stalwart.
 - `cargo fmt` before each commit (`rustfmt.toml`: 140 columns). The release
   workflow refuses unformatted code.
 - rustls runs on aws-lc-rs everywhere; `main()` installs the provider first.

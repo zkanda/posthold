@@ -430,3 +430,53 @@ fn rfc3339(t: Option<std::time::SystemTime>) -> String {
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mail-in-a-Box's schema, as in tests/make_miab_fixture.py.
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, extra, privileges TEXT NOT NULL DEFAULT '', quota TEXT NOT NULL DEFAULT '0');
+             CREATE TABLE aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL UNIQUE, destination TEXT NOT NULL, permitted_senders TEXT);
+             CREATE TABLE mfa (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, type TEXT NOT NULL, secret TEXT NOT NULL, mru_token TEXT, label TEXT);
+             INSERT INTO users (email, password, privileges, quota) VALUES
+               ('Alice@Example.test', '{SHA512-CRYPT}$6$salt$hash', 'admin', '0'),
+               ('bob@example.test', '$6$salt$hash2', '', '1G');
+             INSERT INTO mfa (user_id, type, secret) VALUES (2, 'totp', 'SECRET');
+             INSERT INTO aliases (source, destination, permitted_senders) VALUES
+               ('Info@Example.test', 'alice@example.test', NULL),
+               ('@example.test', 'bob@example.test', 'bob@example.test');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn reads_users() {
+        let users = read_users(&fixture()).unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].email, "alice@example.test");
+        assert_eq!(users[0].hash, "$6$salt$hash");
+        assert!(users[0].admin);
+        assert_eq!(users[0].quota_bytes, None);
+        assert_eq!(users[0].totp, None);
+        assert!(!users[1].admin);
+        assert_eq!(users[1].quota_bytes, Some(1 << 30));
+        assert_eq!(users[1].totp.as_deref(), Some("SECRET"));
+    }
+
+    #[test]
+    fn reads_aliases() {
+        let aliases = read_aliases(&fixture()).unwrap();
+        assert_eq!(
+            aliases,
+            vec![
+                ("info@example.test".to_string(), "alice@example.test".to_string(), None),
+                ("@example.test".to_string(), "bob@example.test".to_string(), Some("bob@example.test".to_string())),
+            ]
+        );
+    }
+}
