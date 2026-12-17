@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Changed
+- The install commands download from posthold.org/releases, as `posthold upgrade` does, instead of GitHub.
+
 ## [0.0.13] - 2026-12-17
 
 ### Added
