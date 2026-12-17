@@ -1,0 +1,399 @@
+# Posthold: design
+
+> Exported from the design doc (https://claude.ai/artifact/Ah1bP6yYGA9tZwnoBC5Fxi), revision 77. The doc is the working copy.
+
+Dec 16, 2026 · @Zakatell
+
+## Summary
+
+Posthold turns a fresh Debian 13 server into a complete mail host with one command: Stalwart for mail, calendars and contacts, Knot DNS as its own signed nameserver, and Bulwark for webmail. It offers the same experience as Mail-in-a-Box, but with three upstream programs instead of about a dozen.
+
+Two principles decide every design question:
+
+- **End-to-end typing.** All Posthold code is Rust. Every value that crosses into Stalwart, Knot or the OS is built from a compile-time type, and parsed back into one. Posthold never handles hand-written config text.
+- **One way.** Each task has exactly one supported path. Posthold has no flags for alternatives, no optional backends and no second interface for the same job.
+
+Goals:
+
+- One command from a blank server to sending and receiving signed, encrypted mail.
+- The server is the authoritative, DNSSEC-signed nameserver for every hosted domain.
+- Nightly checks that tell the admin exactly what is wrong and what to do about it.
+- Encrypted off-site backups, with a tested restore.
+
+Non-goals:
+
+- Other operating systems, Docker images or clusters.
+- External DNS providers. Knot is the only DNS server.
+- A second user manager. Stalwart's WebUI manages users, aliases and two-factor sign-in; the Posthold panel links to it.
+
+## Architecture
+
+*Box architecture: Posthold, Stalwart, Knot, 2 typed interfaces*
+
+```
+            Internet: mail clients, browsers, other servers
+               │ 25 465 993           │ 443 80             │ 53
+               ▼                      ▼                    ▼
+        ┌─────────────┐  pass-  ┌───────────────┐    ┌───────────┐
+        │  Stalwart   │◀─through│ posthold serve│    │   Knot    │
+        │ 25 465 993, │ +PROXY  │ panel, sites  │    │  DNSSEC   │
+        │ local https │         └───────────────┘    └───────────┘
+        └─────────────┘                                  ▲    ▲
+          ▲     │       RFC 2136 updates, TSIG           │    │
+          │     └────────────────────────────────────────┘    │
+          │ JMAP registry                    control socket   │
+          │ (typed)                                  (typed)  │
+        ┌─┴────────────────────────────────────────────────────┴─┐
+        │ posthold CLI: install apply check backup restore renew │
+        └───────────────────────────┬────────────────────────────┘
+                 reads ▲            │ backup
+        posthold.toml ─┘            ├──▶ local copy /var/backups/posthold
+        (admin or panel)            └──▶ S3 bucket with object lock
+```
+
+The admin edits only `posthold.toml`. The `posthold` CLI turns it into registry calls to Stalwart and control-socket transactions to Knot. Stalwart publishes its own records to Knot as TSIG-signed updates. Posthold backs up all three programs to this server and to one S3 bucket.
+
+The `posthold serve` daemon owns ports 443 and 80. It passes mail hostnames through to Stalwart and serves the panel and websites itself (Panel and websites, below).
+
+## Typing model
+
+One typed file, `/etc/posthold/posthold.toml`, is the desired state, and `posthold apply` is the only command that changes the system. `apply` parses the file into a typed `Config` and reads the live state of each component back into the same types. It then diffs the two and writes only the differences. A malformed file, an unknown key or an impossible value fails at parse time, before anything is touched.
+
+```rust
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    hostname: Fqdn,          // mail.example.com
+    ipv4: Ipv4Addr,
+    ipv6: Option<Ipv6Addr>,
+    admin_email: EmailAddress,
+    domains: Vec<Fqdn>,      // first one is the primary domain
+    secondary_ns: Vec<Secondary>,
+    backup: S3Target,
+}
+```
+
+| Boundary | Type source | Wire | Checked when |
+| --- | --- | --- | --- |
+| Admin → Posthold | `Config` (Posthold) | TOML | Parse |
+| Posthold → Stalwart | `registry` crate (Stalwart's own, pinned to the shipped Stalwart tag) | JMAP `x:` registry methods | Compile time; drift check on every `posthold check` |
+| Posthold → Knot config | `KnotConf` (Posthold, only the options Posthold uses) | `knot.conf`, then `knotc conf-check` | Compile time + `conf-check` |
+| Posthold → Knot records | `Record` / `Rdata` (Posthold) | Knot control socket (`knotc` transaction) | Compile time; commit or abort as one unit |
+| Stalwart → Knot records | Stalwart's `dns-update` crate | RFC 2136 update with TSIG | Knot ACL limits record types |
+| Posthold → firewall | `Ruleset` (Posthold) | `nft -f` | Compile time + `nft -c` |
+| Checks → admin | `CheckReport` (Posthold) | CLI table and nightly email | Compile time |
+
+Stalwart's management types are generated Rust (`crates/registry/src/schema/structs.rs`, marked auto-generated), and the server deserializes those same structs. Posthold depends on that crate at the exact git tag of the Stalwart binary it installs, so a field Stalwart renames breaks the Posthold build, not a live server. As a result, every Posthold release supports exactly one Stalwart version.
+
+The prototype found four rules for using the crate:
+
+- **Rust 1.98 or newer.** Stalwart 1.3.0's dependencies need it.
+- **Parse from JSON text, not from a parsed value.** Dates, IP addresses and ids deserialize from borrowed strings, so `serde_json::from_value` fails and `from_str` works.
+- **Strip server-set properties before a create.** The types carry `createdAt` and `credentialId`, which Stalwart refuses in a create ("Cannot modify server set property").
+- **Build without the `enterprise` feature.** The release binary sends three enterprise-only fields (`memberTenantId`, `directoryId`, `allowScimProvisioning`). Posthold leaves them at their defaults and never writes them, and the drift check lists them separately instead of failing.
+
+The `registry` crate is licensed `AGPL-3.0-only OR LicenseRef-SEL`, so Posthold is AGPL-3.0.
+
+## Install and lifecycle
+
+The admin downloads one signed, static `posthold` binary and runs `posthold install`. It asks four questions (hostname, primary domain, admin email, public IPv4 address), writes `posthold.toml`, then runs the same `posthold apply` used for every later change.
+
+1. **Preflight** refuses to continue unless the server runs Debian 13, has a public IPv4 address and can reach port 25 outbound. It reports, but does not block on, a missing reverse-DNS (PTR) record.
+2. **Delegation first.** After its questions, install prints the glue records and nameservers for the registrar and waits for Enter. Delegation needs only the hostname and IPv4 address. Set later, resolvers keep the registrar’s placeholder records cached for hours; on the field test that delayed DKIM activation and the Let’s Encrypt certificate.
+3. **Packages.** Posthold pins Stalwart and Bulwark in its release manifest and checks Stalwart's download against a pinned SHA-256. Knot comes from Debian 13, so it follows Debian's security updates.
+4. **Secrets.** Posthold generates one TSIG key, `stalwart`, for Stalwart's DNS updates.
+5. **Knot.** Posthold renders `knot.conf` from `KnotConf` and creates each zone through the control socket with SOA, NS and A/AAAA records. A zone with no zone file cannot be created by an RFC 2136 update (Knot answers SERVFAIL), so the control socket is the one way in for Posthold.
+
+   The Debian package starts Knot with its own default config, which listens nowhere, and a reload does not open listening sockets. Posthold restarts Knot when the `server:` block changes, and whenever Knot does not accept TCP on port 53.
+6. **Stalwart.** Posthold starts Stalwart in bootstrap mode and completes setup with one `x:Bootstrap/set` call: hostname, domain, RocksDB path, log path and the Knot `DnsServer`. Stalwart returns the admin credentials in the response. A restart leaves bootstrap mode.
+7. **Webmail.** Posthold creates the Bulwark Lite `Application` under `/webmail` and runs the `UpdateApps` action.
+8. **Listeners.** Posthold removes the POP3 and ManageSieve listeners, binds HTTP to `127.0.0.1:8080` for its own use, and restarts Stalwart. A reload does not apply listener changes; a restart does.
+
+   Every domain publishes Stalwart’s full default record list, CAA included; the domain bootstrap creates lacks CAA, so `apply` enforces the list. Outbound mail goes over IPv4 only: Posthold publishes no AAAA record, IPv6 reverse DNS or IPv6 in SPF.
+9. **Firewall and OS.** Posthold applies the nftables ruleset, enables unattended security upgrades and sets the system hostname from posthold.toml. On cloud images it also sets cloud-init’s preserve\_hostname, so a reboot keeps the name.
+10. **Handoff.** Posthold repeats the delegation steps and prints the DS record with when to add it: 24 to 48 hours after the nameserver change. Sooner, resolvers still holding the old nameservers fetch DNSKEYs from the registrar’s servers, find none and reject the zone. Then it runs `posthold check`, which lists each DKIM key’s stage: mail is unsigned until a key is active.
+
+| Command | Does |
+| --- | --- |
+| `posthold install` | First run only: preflight, the three questions, then `apply` |
+| `posthold apply` | Reconciles the system with `posthold.toml` |
+| `posthold domain add example.org` | Edits `posthold.toml`, then `apply` |
+| `posthold check` | Runs every status check and prints the report |
+| `posthold backup` / `posthold restore` | Full backup to S3, or full restore from it |
+| `posthold upgrade` | Installs the next Posthold release and its pinned versions, backing up first |
+
+Upgrades move the whole server from one release to the next. A Posthold release pins exactly one Stalwart version (see the typing model), so upgrading Stalwart separately is unsupported.
+
+`posthold install` ran end to end in a Debian 13 container under systemd in 53 seconds, and `posthold check` passed. A second `apply` changed nothing, and adding a domain to `posthold.toml` took one `apply`. Debian 13 ships Knot 3.4.6, which accepts every option Posthold renders, so CZ.NIC's own repository is not needed. A field test on a real server followed.
+
+The field test on 16 December 2026 used a Hetzner Cloud server running Debian 13, `mail.posthold.org`, with the domain at Porkbun. Delegation and glue, reverse DNS, a Let’s Encrypt certificate on ports 25, 443, 465 and 993, and mail both ways with Gmail all passed. Stalwart retries ACME on its own: orders failed until the delegation existed, and the next scheduled retry succeeded with no restart.
+
+| Finding | Cause | Fix (release) |
+| --- | --- | --- |
+| Stalwart’s DNS records never reached Knot | The Debian package started Knot with a config that listens nowhere; a reload opened no sockets | Restart Knot when `server:` changes or port 53 is closed (v0.0.2) |
+| `check` missed that Knot was not listening | It read zones only through the control socket | Query SOA over UDP and TCP on loopback (v0.0.2) |
+| CAA never published | The domain bootstrap creates lacks CAA, and `apply` compared only the DNS server | Enforce the full record list (v0.0.3) |
+| Mail could leave over IPv6 | Stalwart’s MX route defaults to IPv4 then IPv6 | Route set to IPv4 only (v0.0.3) |
+| System hostname kept the provider’s name | Install never set it | Set from `posthold.toml`; cloud-init told to keep it (v0.0.3) |
+| Outbound mail unsigned for the first hours | DKIM keys stayed pending: resolvers cached the registrar’s records from before delegation | `check` lists each key’s stage; install asks for delegation first |
+| Install sat silent for minutes after Done | The wait counted attempts, not seconds, and printed nothing | Real deadlines with progress lines; HTTP timeouts on calls to Stalwart (v0.0.3) |
+
+A second test rebuilt the same server and installed v0.0.4 from scratch, with the delegation already in place. Knot listened on port 53 with no manual help. The Let’s Encrypt certificate arrived 22 seconds after install, against 40 minutes in the first test, and both DKIM keys were active within about 15 seconds, against 1 hour 40 minutes. Delegating before install is what made the difference. Two more findings came out of it: `postmaster@` did not exist, although DMARC, TLS-RPT and the CAA `iodef` all point to it; and Stalwart still advertised POP3, fixed as above.
+
+`apply` now keeps `postmaster@` each domain as a mailing list forwarding to `admin_email`. Stalwart 1.3.0 does not rewrite the envelope sender, so forwarded mail fails SPF at the admin’s mailbox and arrives only if its sender signed it with DKIM; Gmail’s and Microsoft’s reports are signed. Spam sent to `postmaster@` is forwarded from the server’s IP. A local postmaster mailbox avoids both, at the cost of one more mailbox to read; forwarding was chosen.
+
+## DNS with Knot
+
+Knot is authoritative for every hosted domain, and no one edits zone files. Posthold writes its own records through Knot's control socket, in one transaction per zone. Stalwart writes its records as RFC 2136 updates signed with its TSIG key, and Knot's ACL limits that key to the record types Stalwart owns. In the prototype, the ACL refused an A record from Stalwart's key (NOTAUTH) and accepted TXT.
+
+| Writer | Channel | Record types | Records |
+| --- | --- | --- | --- |
+| Posthold | Control socket | SOA, NS, A, AAAA | Zone apex, `ns1`, `ns2`, the server hostname |
+| Stalwart | RFC 2136, TSIG key `stalwart` | MX, TXT, CNAME, SRV, CAA, TLSA | MX, SPF, DKIM (RSA and Ed25519), DMARC, TLS-RPT, MTA-STS, `autoconfig`, `autodiscover`, client-setup TXT, SRV, CAA, TLSA |
+| Knot | Itself | DNSKEY, RRSIG, NSEC3, CDS, CDNSKEY | DNSSEC |
+
+Each domain is a Stalwart `Domain` with `dnsManagement: Automatic`, `publishRecords` set to every record type Stalwart offers, and `dnsServerId` pointing at a single `DnsServer::Tsig` (Knot on `127.0.0.1:53`, `hmac-sha256`). Stalwart then publishes the records, keeps them in sync with its config, and rotates DKIM keys once each new key is visible in DNS.
+
+The Knot settings Posthold renders, simplified:
+
+```yaml
+key:
+  - id: stalwart
+    algorithm: hmac-sha256
+acl:
+  - id: stalwart
+    address: 127.0.0.1
+    key: stalwart
+    action: update
+    update-type: [MX, TXT, CNAME, SRV, CAA, TLSA]
+policy:
+  - id: posthold
+    algorithm: ecdsap256sha256
+    single-type-signing: on
+    ksk-lifetime: 0
+    cds-cdnskey-publish: always
+template:
+  - id: default
+    dnssec-signing: on
+    dnssec-policy: posthold
+    journal-content: all
+    zonefile-sync: -1
+    zonefile-load: none
+    acl: [stalwart]
+```
+
+DNSSEC decisions:
+
+- **One key per zone** (a combined signing key, `single-type-signing`) using algorithm 13, which every registry that supports DNSSEC accepts.
+- **No scheduled key rollover** (`ksk-lifetime: 0`). Rolling a key means changing the DS record at the registrar. With no rollover, that happens once, at install.
+- **CDS and CDNSKEY always published**, so registries that read them can pick up the DS record without the admin.
+- **The zone lives in Knot's journal** (`journal-content: all`, `zonefile-sync: -1`). Every change arrives as an update, so a zone file would be a second copy that can drift.
+
+Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. An external secondary is added through `secondary_ns` in `posthold.toml`. Knot then sends it NOTIFY and serves it zone transfers (AXFR/IXFR) authenticated with TSIG.
+
+## Mail with Stalwart
+
+Stalwart does all mail, calendar, contacts and spam work, configured by Posthold through its registry. People and mail settings are managed in Stalwart's own WebUI. The fixed choices:
+
+| Area | The one way | Why |
+| --- | --- | --- |
+| Storage | RocksDB on local disk | Stalwart's built-in backup covers it |
+| TLS certificates | Stalwart ACME, TLS-ALPN-01 on port 443 | No dependency on DNS propagation or port 80 |
+| Mail submission | Port 465, implicit TLS | One port; RFC 8314 prefers implicit TLS |
+| Mail access | IMAP on 993; JMAP, CalDAV, CardDAV, ActiveSync on 443 | POP3 and ManageSieve are off; JMAP covers Sieve |
+| DKIM | Automatic keys, rotated by Stalwart through Knot | No manual key handling |
+| Client setup | Autoconfig, Autodiscover and SRV records, published by Stalwart | Clients configure themselves from an email address |
+| Spam | Stalwart's built-in filter at defaults; the AI classifier stays off | No mail leaves the server for scoring |
+| Login security | Stalwart TOTP and passkeys | Built in |
+| Users, aliases, lists, quotas | Stalwart WebUI | Posthold does not duplicate them |
+| Webmail | Bulwark Lite, served by Stalwart over JMAP | No separate web server or PHP stack |
+
+The split of ownership is strict. Posthold owns the hostname, domains, DNS, certificates, listeners, backups and firewall. Stalwart's WebUI owns accounts and their mail settings. `posthold check` reports any change made in the WebUI to something Posthold owns, and the next `posthold apply` reverts it.
+
+A fresh Stalwart opens seven listeners: 25, 465, 993, 443, plus POP3 on 995, ManageSieve on 4190 and plain HTTP on 8080 on all interfaces. `posthold apply` removes POP3 and ManageSieve and moves HTTP to `127.0.0.1:8080`, then restarts Stalwart. In the prototype, a second `apply` made no changes.
+
+Stalwart builds SRV records and autoconfig from the `services` list in `x:SystemSettings`, not from its listeners, and that list includes POP3 and ManageSieve by default. `apply` removes both and restarts Stalwart, which reads the list at start. Stalwart rewrites the RRsets it generates but never deletes one it stopped generating, so `apply` then deletes SRV records in Knot that Stalwart no longer intends. `check` reports both.
+
+## Checks, backups and security
+
+### Status checks
+
+`posthold check` runs on demand and nightly, from a systemd timer. Each check is a variant of one Rust enum and returns a typed `Ok`, `Warn` or `Fail`, with the exact fix. Failures are emailed to `admin_email` through the server's own SMTP. Posthold shows the same results in its panel.
+
+| Check | Fails when |
+| --- | --- |
+| Reverse DNS | The PTR record for `ipv4` or `ipv6` is not the hostname |
+| Outbound port 25 | The server cannot open an SMTP connection to the outside |
+| Blocklists | The server IP is listed on a DNS blocklist |
+| Delegation | The parent zone's NS or glue records differ from what Posthold serves |
+| DS record | The DS record at the parent does not match Knot's key |
+| Secondaries | A configured secondary serves an older SOA serial |
+| Published records | Public resolvers return different MX, SPF, DKIM, DMARC, MTA-STS or TLSA records than Stalwart intends |
+| Knot | Knot does not answer SOA over UDP and TCP on port 53 for each zone |
+| DKIM keys | A domain has no active or pending key; a pending key prints a wait line, not a failure |
+| Hostname | The system hostname differs from `hostname` in `posthold.toml` |
+| Certificates | A certificate expires in less than 14 days |
+| Backups | The newest backup in S3 is more than 26 hours old |
+| Drift | Stalwart's registry differs from `posthold.toml` |
+| Disk | The data volume is more than 85% full |
+
+### Backups
+
+`posthold backup` makes one encrypted snapshot of all three parts every night and stores it in two repositories: `/var/backups/posthold` on the server, on by default, and one S3-compatible bucket once `posthold backup setup` has run. A systemd timer runs it at 03:30, plus up to 30 minutes at random. The snapshot has one key, one retention policy and one id that names a consistent set. Each program writes its part to a local staging directory, and Posthold stores the directory with `rustic_core`, a Rust library for the restic repository format, then deletes it. Each repository keeps 7 daily, 4 weekly and 12 monthly snapshots, then prunes unused data. The local copy covers lost or damaged data; only the bucket covers a lost server.
+
+Mail-in-a-Box keeps one target at a time: local by default, or S3, rsync or B2 instead, with backups older than 3 days removed. Posthold keeps both copies, because each covers a failure the other does not, and the only cost is disk space. `[backup]` in `posthold.toml` is typed as `Backup { local: bool, s3: Option<BackupTarget> }`. `local` defaults to true; `local = false` stops the copy on the server, for small disks. With neither copy, backups are off and `check` warns, as Mail-in-a-Box does when its target is off.
+
+| Part | How it is written | Prototype result |
+| --- | --- | --- |
+| Stalwart | Built-in backup to a `FileSystem` target, started as a `StoreMaintenance` task of type `backup` | 19 MB in 208 ms for 1,200 messages |
+| Knot | `knotc zone-backup +journal`: records, signing keys, timers | Without `+journal`, the backup has keys and timers but no records, because there is no zone file |
+| Posthold | `posthold.toml`, the TSIG key, Stalwart’s admin credentials and its config.json | Copied by Posthold |
+
+Stalwart's own S3 target and encryption are not used. That target is write-only, so a restore needs a download first anyway, and it would leave Knot and Posthold on a second path with a second key and a second retention schedule. Stalwart's compression is also off, so that the restic format can deduplicate between nights.
+
+Install creates the repository password, prints it once, to be stored off the server, and takes the first local backup. `posthold backup setup` then asks for the endpoint, region, bucket and access key. The password and keys stay in `/etc/posthold/backup.toml` (root only). The bucket is a typed `BackupTarget` in `posthold.toml`: an `https://` endpoint, or `http://` only to a private address. Stalwart’s backup target is set only while `posthold backup` runs; `apply` turns it off otherwise, so Stalwart’s own scheduled backup writes nothing.
+
+The bucket must have S3 object lock, so a stolen key cannot delete the backups. Most providers only offer it when the bucket is created; setup refuses a bucket without it. Setup makes new objects locked for 30 days in governance mode, unless the bucket already locks for 30 days or more, and sets a lifecycle rule that deletes data a day after it is unused and unlocked. A lock counts from upload, so each backup extends the lock of every object still in use once fewer than 7 days are left; otherwise mail older than a month would sit unlocked. rustic needs no lock files and its backups never delete, so it works under object lock; pruning only adds delete markers. Uploads carry Content-MD5, which object lock requires. Governance mode was chosen over compliance so that locked data can be deleted early, at the cost that a key allowed to bypass governance can delete it too.
+
+`posthold restore` on a fresh server asks where the backup is: the bucket, or a directory holding a copy of `/var/backups/posthold`. It installs the pinned versions and reads the newest snapshot. It runs `knotc zone-restore +journal`, then `stalwart --restore-backup`, then `apply`, a first backup and `check`. It asks for the new server’s IPv4 and, when it changed, prints the new glue records. The restored database also holds the backup task that made the snapshot; restore removes it. After an attack on the bucket, the repository as it was before is copied out of the locked versions (for example `rclone copy --s3-version-at`) and restored from that directory. In container tests, restores onto new addresses from the locked bucket and from a copied local repository each brought back every message (3 users, 8 mailboxes each), the same DKIM keys and the same DNSSEC keys, so the DS records stay valid.
+
+### Security
+
+The nftables ruleset is generated from a typed `Ruleset` and allows inbound traffic only on these ports:
+
+| Port | Service |
+| --- | --- |
+| 22/tcp | SSH |
+| 25/tcp | SMTP |
+| 53/tcp, 53/udp | Knot |
+| 443/tcp | Stalwart: HTTPS, JMAP, DAV, ActiveSync, WebUI, webmail, ACME |
+| 465/tcp | Mail submission |
+| 993/tcp | IMAP |
+
+Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans abusive IP addresses itself, so Posthold adds no fail2ban. Unattended upgrades install Debian security patches daily.
+
+## Panel and websites
+
+A `posthold serve` daemon owns ports 443 and 80. It reads the hostname a client asks for (TLS SNI) without decrypting. Mail hostnames pass through to Stalwart still encrypted; the daemon serves the panel and websites itself. This is a design; nothing is built yet.
+
+*Port 443 routing: 1 daemon, 3 destinations*
+
+```
+                      ┌─ mail hostname, autoconfig, autodiscover, ─▶ Stalwart 127.0.0.1:8443
+ port 443 ──SNI──▶    │  mta-sts, no SNI                              (still encrypted, PROXY v2)
+ posthold serve ──────┼─ panel.<primary domain> ─────────────────▶ Posthold panel
+                      └─ <domain>, www.<domain> ─────────────────▶ static site (www redirects)
+ port 80 ────────────────────────────────────────────────────────▶ redirect to https
+```
+
+Only the daemon is new. Stalwart keeps its listeners and certificates; its https listener moves to loopback.
+
+| Hostname | Served by | Certificate |
+| --- | --- | --- |
+| The server hostname (`mail.example.org`) | Stalwart, passed through: webmail, JMAP, `/admin`, `/account` | Stalwart’s, DNS-01 through Knot |
+| Every other name Stalwart publishes (autoconfig, autodiscover, mta-sts) | Stalwart, passed through | Stalwart’s |
+| No SNI | Stalwart, passed through, so mail clients behave as today | Stalwart’s |
+| `panel.<primary domain>` | The daemon: Posthold panel | The daemon’s, DNS-01 through Knot |
+| `<domain>` and `www.<domain>` for each mail domain | The daemon: static site; www redirects to the bare domain | The daemon’s |
+
+`apply` generates this table from `posthold.toml`. Port 80 only redirects to https; the firewall opens it.
+
+### Why this shape
+
+- **Stalwart can share 443.** With a `DnsServer` configured, Stalwart’s bootstrap picks DNS-01 for ACME instead of TLS-ALPN-01 (`crates/jmap/src/registry/mapping/bootstrap.rs`). Posthold configures Knot as that server, so Stalwart’s certificates never need port 443.
+- **Passthrough, not a terminating proxy.** Stalwart keeps its certificates, listeners and HTTP stack. A terminating proxy makes Stalwart log the proxy’s IP and can trigger `http.x-forwarded-invalid`.
+- **Client IPs survive.** Stalwart’s https listener moves to `127.0.0.1:8443` and trusts PROXY protocol v2 from `127.0.0.1`. The daemon sends that header before the passed-through bytes.
+- **Our daemon, not HAProxy or nginx.** Debian 13’s HAProxy 3.0.11 and nginx 1.26.3 can route by SNI. But the panel needs a daemon anyway: one new service instead of two.
+- **Not Stalwart alone.** Stalwart serves bundled apps by a single path segment (`/admin`, `/webmail`) only. It has no per-hostname sites and no reverse proxy (`crates/common/src/manager/application.rs`).
+- **The panel gets its own hostname.** Putting it under a path on the mail hostname, as Mail-in-a-Box does with `/admin`, would mean decrypting and proxying all of Stalwart’s traffic.
+
+### Panel
+
+The panel covers only what Stalwart’s WebUI lacks: status checks, custom DNS records, websites and backups. Users, aliases, quotas and two-factor sign-in stay in Stalwart’s `/admin`, and the panel links there.
+
+Admins sign in through Stalwart, which is an OAuth/OpenID Connect provider; the panel is its OAuth client. Posthold stores no passwords, and Stalwart’s two-factor sign-in covers the panel.
+
+The panel edits `posthold.toml` and runs `apply`, with the same parsing and checks as the CLI. Editing by hand and editing in the panel change the same file. The binary renders the pages as HTML, so a release stays one static file with no Node or Python build.
+
+### Websites
+
+As in Mail-in-a-Box, every mail domain gets a site with no extra config. The daemon serves `/var/lib/posthold/www/<domain>/` if it exists, otherwise a default page. Sites are static files only.
+
+Files are uploaded over SFTP with the server’s SSH login; the panel has no file manager. Backups include `/var/lib/posthold/www`.
+
+`apply` publishes A records for each bare domain and www. A custom A, AAAA or CNAME record on a name replaces Posthold’s record, and the daemon stops serving that name (Mail-in-a-Box’s rule in `management/web_update.py`).
+
+## Migration from Mail-in-a-Box
+
+`posthold migrate` imports a Mail-in-a-Box data directory (`/home/user-data`) into a running Posthold server, through the same typed Stalwart interface as `posthold apply`. Users keep their passwords, because Stalwart verifies Mail-in-a-Box's SHA512-CRYPT hashes as they are. The source is either the live server's directory, copied with rsync, or a Mail-in-a-Box backup restored with duplicity and its `secret_key.txt`.
+
+| Mail-in-a-Box | Posthold | Prototype result |
+| --- | --- | --- |
+| Users in `mail/users.sqlite`, SHA512-CRYPT | Stalwart users with the same hash | 3 users; old passwords log in, a wrong one gets HTTP 401 |
+| `admin` privilege, quota | Admin role, `maxDiskQuota` | Migrated |
+| Alias to one local user | Alias address on that user | `info@` delivered to alice |
+| Alias to several or outside addresses | Stalwart mailing list | `team@` delivered to alice and bob |
+| Catch-all `@domain` | The domain's catch-all address | `anything@example.org` delivered to carol |
+| Maildir++ folders and flags | Mailboxes and keywords; Sent, Drafts, Trash, Spam and Archive map to roles; nested folders kept | 1,200 messages in 1.2 s; every folder count and all 130 flagged messages match |
+| Nextcloud contacts and calendars (`owncloud/owncloud.db`) | CardDAV and CalDAV, as the user's default books | 5 contacts and 3 events |
+| Send-only alias (permitted senders, no destination) | Not migrated; reported | Reported |
+| TOTP secrets | Not migrated; reported | See below |
+| `dns/custom.yaml` | Reported; belongs in `posthold.toml` | Reported |
+| DKIM selector `mail` | Replaced by Stalwart's keys | Reported |
+
+TOTP is deliberately left behind. In Mail-in-a-Box it protects only the control panel. In Stalwart, a TOTP on the password also gates IMAP, SMTP and JMAP logins: in the prototype, a migrated TOTP made the user's mail client login fail with HTTP 402 (second factor required). Users re-enroll after creating app passwords for their mail clients.
+
+Cutover:
+
+1. Install Posthold on a new server with the same domains in `posthold.toml`.
+2. Copy `/home/user-data` and run `posthold migrate`.
+3. At the registrar, point the NS and glue records at the server and set the DS record `posthold check` prints.
+4. After the old NS records expire from caches, run `posthold migrate` again for mail that reached the old server in between.
+
+## Prototype results
+
+A prototype answered all six open questions on 2026-12-16. It ran Stalwart 1.3.0, Knot 3.3.4 and Bulwark Lite 1.23.0 on Ubuntu 24.04, driven by a Rust `posthold` binary of about 900 lines with `apply`, `check` and `migrate`. The data came from a synthetic Mail-in-a-Box directory: 3 users, 2 domains, 1,200 messages, aliases, contacts and calendars.
+
+| Question | Answer | Evidence |
+| --- | --- | --- |
+| Can Posthold use Stalwart's `registry` crate outside Stalwart's workspace, without enterprise features? | Yes, with Rust 1.98 or newer and the four rules under the typing model | `posthold apply` and `posthold check` run on it |
+| Can `x:Bootstrap` finish setup with no browser? | Yes, with one `x:Bootstrap/set` call | It returned the admin credentials; after a restart, Stalwart published 20 records into Knot |
+| Can Knot create a zone from an update alone? | No; the control socket can | The update got SERVFAIL; a `knotc` transaction created and signed the zone with no zone file |
+| Does Bulwark Lite run when Stalwart serves it? | Yes, at `/webmail` | HTTP 200 on 443 with the `bulwark-lite-stalwart.zip` bundle |
+| What are the minimum RAM and disk? | Stalwart: 160–190 MB resident when idle, 300 MB peak at first start. Knot: 10 MB | Binary 163 MB; fresh data 111 MB; the 1,200-message import peaked at 205 MB |
+| Does `knotc zone-backup` include the signing keys? | Yes. Records only with `+journal` | Restore brought back the same key tag (24171) |
+
+Still open:
+
+- [ ] How should custom DNS records (Mail-in-a-Box's `custom.yaml`) be modelled in `posthold.toml`? Posthold would write them through the control socket.
+- [ ] Can a repeat `posthold migrate` skip messages already imported, matching on Message-ID per mailbox? Today a second run imports duplicates.
+- [ ] How well does the restic format deduplicate Stalwart's nightly full backups with compression off?
+- [ ] How do RAM and disk grow with real mailbox sizes? The prototype only measured a few megabytes of mail.
+- [ ] Does `preserve_hostname` keep the hostname across a reboot on Hetzner Cloud?
+- [ ] Is Stalwart’s 60 second `dns.record-propagation-timeout` enough for ACME validations right after delegation?
+- [ ] Does Stalwart’s OAuth sign-in tell the panel that a user is an admin?
+- [ ] Does `mail.posthold.org` get its certificates by DNS-01? The bootstrap source says so; the live server is not checked.
+- [ ] Does Stalwart take the client IP from a PROXY v2 header on a loopback https listener? Its docs say yes; not tested.
+
+Risks:
+
+- **Port 25 and IP reputation.** Many cloud providers block outbound port 25, and some IP ranges are already blocklisted. Posthold can detect both but fix neither.
+- **Release coupling.** Stalwart shipped 1.0 in October 2026 and 1.3.0 in December 2026. Every Stalwart release needs a Posthold release, because the types are pinned.
+- **Enterprise fields in the release binary.** The binary Posthold installs includes Stalwart's enterprise schema, which is under the Stalwart Enterprise License. Posthold stays AGPL by never compiling that feature, so it relies on Stalwart keeping those fields optional.
+- **Runtime downloads.** Stalwart downloads its WebUI and the Bulwark bundle from GitHub when it starts or updates applications. The server needs outbound HTTPS, and Posthold pins both URLs.
+- **Submission on port 465 only.** Older mail clients that try only port 587 need manual setup.
+- **Registrars without DNSSEC or glue support.** Such domains cannot use the server as their nameserver.
+- **The daemon sits in front of webmail.** If `posthold serve` stops, webmail, JMAP and autoconfig stop with it; SMTP and IMAP do not. It runs under systemd with automatic restarts, and its routing code stays small.
+
+## Sources
+
+- [Stalwart README](https://github.com/stalwartlabs/stalwart) and [CHANGELOG](https://github.com/stalwartlabs/stalwart/blob/main/CHANGELOG.md), read 2026-12-16 at version 1.3.0
+- Stalwart registry schema: `crates/registry/src/schema/structs.rs` and `enums.rs` (`Domain`, `DnsManagement`, `DnsServerTsig`, `DnsRecordType`, `Bootstrap`, `DataRetention`)
+- Stalwart DNS records: `crates/common/src/network/dns/records.rs`; password schemes: `crates/directory/src/core/secret.rs`
+- [stalwartlabs/dns-update](https://github.com/stalwartlabs/dns-update)
+- [Knot DNS configuration reference](https://github.com/CZ-NIC/knot/blob/master/doc/reference.rst) (`update-type`, `single-type-signing`, `ksk-lifetime`, `cds-cdnskey-publish`, `journal-content`, `zonefile-sync`)
+- [Bulwark webmail](https://github.com/bulwarkmail/webmail) and [Install on Stalwart](https://github.com/bulwarkmail/website/blob/main/docs/deployment/stalwart-app.md)
+- [Mail-in-a-Box source](https://github.com/mail-in-a-box/mailinabox): `setup/mail-users.sh` (schema), `setup/mail-dovecot.sh` (Maildir layout), `management/backup.py` (duplicity)
+- [Mail-in-a-Box panel and web hosting](https://github.com/mail-in-a-box/mailinabox/tree/main/management): `management/daemon.py`, `management/auth.py`, `management/web_update.py`, `conf/nginx-primaryonly.conf`
+- Stalwart ACME and applications: `crates/jmap/src/registry/mapping/bootstrap.rs`, `crates/common/src/manager/application.rs`
+- [Mail-in-a-Box](https://mailinabox.email/)
