@@ -11,6 +11,7 @@
 //!   posthold renew                order website certificates that are missing or due
 //!   posthold report               mail check's problems to admin_email if they changed
 //!   posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
+//!   posthold upgrade              install the newest release, backing up first
 //!   posthold --version            print Posthold's version and the Stalwart it pins
 
 mod acme;
@@ -34,13 +35,14 @@ mod s3;
 mod serve;
 mod stalwart;
 mod system;
+mod upgrade;
 mod web;
 
 use config::Config;
 use stalwart::Stalwart;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | report | queue | migrate <mail-in-a-box user-data dir> | --version";
+const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | report | queue | migrate <mail-in-a-box user-data dir> | upgrade | --version";
 
 fn main() -> ExitCode {
     // Other crates also compile in ring; every TLS client and server here uses aws-lc-rs.
@@ -63,6 +65,7 @@ fn main() -> ExitCode {
             println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
             Ok(())
         }
+        ["upgrade"] => Config::load().and_then(|c| upgrade::run(&c)),
         ["migrate", dir] => Config::load().and_then(|c| miab::migrate(&c, &Stalwart::local()?, dir)),
         _ => Err(USAGE.into()),
     };
