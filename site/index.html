@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Posthold: your own mail server, in one command</title>
+<meta name="description" content="Posthold turns a fresh Debian 13 server into a complete mail host: mail, calendars and contacts, its own DNSSEC-signed nameserver, webmail, a website per domain, and locked off-site backups.">
+<link rel="stylesheet" href="site.css">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+</head>
+<body>
+
+<header class="site-header">
+  <svg class="band" aria-hidden="true"><defs><pattern id="trencadis" width="64" height="8" patternUnits="userSpaceOnUse"><path d="M0 0h14l-3 8H0z" fill="#1D5B9E" stroke="#FFFDF9" stroke-width="1.2"/><path d="M14 0h11l2 8H11z" fill="#D9A441" stroke="#FFFDF9" stroke-width="1.2"/><path d="M25 0h13l-4 8h-7z" fill="#B5482A" stroke="#FFFDF9" stroke-width="1.2"/><path d="M38 0h9l3 8H34z" fill="#6E8B3D" stroke="#FFFDF9" stroke-width="1.2"/><path d="M47 0h17v8H50z" fill="#3E8FC4" stroke="#FFFDF9" stroke-width="1.2"/></pattern></defs><rect width="100%" height="8" fill="url(#trencadis)"/></svg>
+  <div class="wrap site-header-bar">
+    <a class="brand" href="/">
+      <svg width="36" height="36" viewBox="0 0 34 34" aria-hidden="true"><path d="M9 0H25L34 9V25L25 34H9L0 25V9Z" fill="#1D5B9E"/><path d="M10 17L4 20L10 22Z" fill="#F2A23A"/><circle cx="18" cy="19" r="9" fill="#fff"/><path d="M19 10c0-3 3-4 5.5-2" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/><circle cx="15.5" cy="17.5" r="2" fill="#1C1A17"/><path d="M11 27c4 4 12 4 16 0" stroke="#F2C46B" stroke-width="3" fill="none" stroke-linecap="round"/></svg>
+      <span class="wordmark">posthold</span>
+    </a>
+    <nav class="site-nav" aria-label="Sections">
+      <a href="#features">Features</a>
+      <a href="#miab">Mail-in-a-Box</a>
+      <a href="#giants">Built on</a>
+      <a href="#install">Install</a>
+    </nav>
+    <a class="button" href="https://github.com/zkanda/posthold">GitHub</a>
+  </div>
+</header>
+
+<main>
+
+<section class="wrap hero">
+  <div class="hero-text">
+    <a class="tag" href="https://github.com/zkanda/posthold/releases">Early software · release notes</a>
+    <h1>Your own mail server, in one command.</h1>
+    <p class="lead">Posthold turns a fresh Debian 13 server into a complete mail host: mail, calendars and contacts, its own DNSSEC-signed nameserver, webmail, a website per domain, and off-site backups locked against deletion.</p>
+    <div class="actions">
+      <a class="button button-primary" href="#install">Install it</a>
+      <a class="button" href="#miab">Coming from Mail-in-a-Box?</a>
+    </div>
+  </div>
+  <div class="hero-art">
+    <svg class="pigeon" viewBox="0 0 160 160" role="img" aria-label="Posthold's pigeon, happy">
+
+    <path d="M76 122v14m-6 2h12M96 122v14m-6 2h12" stroke="#E0708A" stroke-width="4" stroke-linecap="round" fill="none"/>
+    <path stroke="#1C1A17" d="M112 86L150 74L144 104Z" fill="#B7AEC2" stroke-width="3" stroke-linejoin="round"/>
+    <ellipse stroke="#1C1A17" cx="86" cy="96" rx="40" ry="30" fill="#E8E2EC" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M80 90C98 78 124 86 124 100C114 114 92 112 80 102Z" fill="#CBC2D6" stroke-width="3" stroke-linejoin="round"/>
+    <rect stroke="#1C1A17" x="100" y="94" width="20" height="14" rx="2" fill="#fff" stroke-width="2.5"/>
+    <path stroke="#1C1A17" d="M100 96l10 6 10-6" stroke-width="2" fill="none" stroke-linejoin="round"/>
+    <rect stroke="#1C1A17" x="94" y="104" width="32" height="22" rx="5" fill="#1D5B9E" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M94 111h32" stroke-width="2.5"/>
+    <path d="M66 74C80 88 94 98 104 104" stroke="#1D5B9E" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <path d="M44 68C52 82 70 84 80 74" stroke="#3FA796" stroke-width="7" fill="none" stroke-linecap="round"/>
+    <circle stroke="#1C1A17" cx="56" cy="52" r="24" fill="#E8E2EC" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M58 28C58 20 66 18 71 23" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path stroke="#1C1A17" d="M34 52L19 58L34 62Z" fill="#F2A23A" stroke-width="2.5" stroke-linejoin="round"/>
+    <ellipse cx="61" cy="62" rx="5" ry="3" fill="#F4A7B9"/>
+    <g><path stroke="#1C1A17" d="M42 50q6-8 12 0" stroke-width="3.5" fill="none" stroke-linecap="round"/><path stroke="#1C1A17" d="M14 26l3 6 6 1-5 4 1 6-5-3-5 3 1-6-5-4 6-1z" fill="#F2C94C" stroke-width="1.5" stroke-linejoin="round"/></g>
+  
+    </svg>
+  </div>
+</section>
+
+<section id="miab" class="band-section">
+  <div class="wrap stack">
+    <div class="intro">
+      <h2>It started with a love for Mail-in-a-Box</h2>
+      <p><a href="https://mailinabox.email">Mail-in-a-Box</a>, started by Joshua Tauberer, proved that running your own mail can be one command and a set of sane defaults. Posthold keeps that promise and tries it on a different stack: one Rust binary and fewer moving parts.</p>
+      <p>Already on Mail-in-a-Box? <code>posthold migrate</code> imports its users, aliases, mail, calendars and contacts.</p>
+    </div>
+    <div class="table-scroll">
+      <table class="compare">
+        <thead><tr><td></td><th scope="col">Mail-in-a-Box</th><th scope="col">Posthold</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Mail</th><td>Postfix, Dovecot, SpamAssassin</td><td>Stalwart: SMTP, IMAP and JMAP in one server</td></tr>
+          <tr><th scope="row">Calendars, contacts</th><td>Nextcloud</td><td>Stalwart, built in</td></tr>
+          <tr><th scope="row">Webmail</th><td>Roundcube</td><td>Bulwark</td></tr>
+          <tr><th scope="row">Nameserver</th><td>nsd, DNSSEC</td><td>Knot DNS, DNSSEC</td></tr>
+          <tr><th scope="row">Backups</th><td>duplicity, local or remote</td><td>restic format, local and S3 with object lock</td></tr>
+          <tr><th scope="row">Settings</th><td>Changed in the control panel</td><td>One file, <code>posthold.toml</code>; <code>apply</code> and <code>check</code></td></tr>
+          <tr><th scope="row">System</th><td>Ubuntu 22.04</td><td>Debian 13</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="giants" class="wrap stack section">
+  <div class="intro">
+    <h2>Built on the shoulders of giants</h2>
+    <p>Posthold writes very little of your mail server. The hard parts come from mature open-source projects, each with its own team. Posthold’s part is the glue: set them up the same way every time, keep them in step with one file, and check them every night.</p>
+  </div>
+  <div class="giants">
+    <article class="card giant">
+      <div class="giant-head"><h3>Stalwart</h3><span class="pill">Mail, calendars, contacts</span></div>
+      <p>SMTP, IMAP, JMAP, CalDAV and CardDAV in one Rust server, with spam filtering and its own admin.</p>
+      <a href="https://stalw.art">stalw.art</a>
+    </article>
+    <article class="card giant">
+      <div class="giant-head"><h3>Knot DNS</h3><span class="pill">Nameserver</span></div>
+      <p>CZ.NIC’s authoritative DNS server. It serves your domains and signs them with DNSSEC.</p>
+      <a href="https://www.knot-dns.cz">knot-dns.cz</a>
+    </article>
+    <article class="card giant">
+      <div class="giant-head"><h3>Bulwark</h3><span class="pill">Webmail</span></div>
+      <p>A modern webmail made for Stalwart, served at /webmail on your mail host.</p>
+      <a href="https://github.com/bulwarkmail/webmail">github.com/bulwarkmail</a>
+    </article>
+    <article class="card giant">
+      <div class="giant-head"><h3>rustic</h3><span class="pill">Backups</span></div>
+      <p>Encrypted, deduplicated snapshots in the restic format, so restic itself can read them too.</p>
+      <a href="https://rustic.cli.rs">rustic.cli.rs</a>
+    </article>
+    <article class="card giant">
+      <div class="giant-head"><h3>Let’s Encrypt</h3><span class="pill">Certificates</span></div>
+      <p>Free certificates for the mail host and every website, proved through your own nameserver.</p>
+      <a href="https://letsencrypt.org">letsencrypt.org</a>
+    </article>
+    <article class="card giant">
+      <div class="giant-head"><h3>Debian</h3><span class="pill">The system</span></div>
+      <p>Debian 13 underneath, with its security updates installed automatically.</p>
+      <a href="https://www.debian.org">debian.org</a>
+    </article>
+  </div>
+  <p class="note">And the Rust crates Posthold itself is made of, among them tokio, axum, rustls, instant-acme and askama.</p>
+</section>
+
+<section id="features" class="wrap stack section">
+  <h2>What you get</h2>
+  <div class="features">
+    <article class="card feature">
+      <svg class="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>
+      <h3>Mail, calendars, contacts</h3>
+      <p>On your phone and laptop with the apps you already use, plus webmail in the browser. Add people and aliases in a few clicks.</p>
+    </article>
+    <article class="card feature">
+      <svg class="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>
+      <h3>Its own nameserver</h3>
+      <p>Your domains are served and signed with DNSSEC by your own server. Install prints exactly what to paste at your registrar.</p>
+    </article>
+    <article class="card feature">
+      <svg class="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></svg>
+      <h3>A website per domain</h3>
+      <p>Upload static files over SFTP and they’re live, with HTTPS from the start and www redirecting for you.</p>
+    </article>
+    <article class="card feature">
+      <svg class="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+      <h3>Backups that survive</h3>
+      <p>Nightly encrypted snapshots, on the server and in an S3 bucket with object lock. Restore onto a fresh server in one command.</p>
+    </article>
+    <article class="card feature">
+      <svg class="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h5"/></svg>
+      <h3>One file to read</h3>
+      <p><code>posthold.toml</code> holds every setting. <code>apply</code> makes the server match it; <code>check</code> tells you what drifted.</p>
+    </article>
+    <article class="card feature">
+      <svg class="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><path d="M4 13l4 4L20 5"/></svg>
+      <h3>A panel that tells the truth</h3>
+      <p>admin.yourdomain shows every check, problems first, in plain words with the fix. Sign in with your mail administrator account.</p>
+    </article>
+  </div>
+</section>
+
+<section id="install" class="install">
+  <div class="wrap stack">
+    <h2>Install</h2>
+    <ol class="steps">
+      <li>Take a fresh Debian 13 server with outbound port 25 open.</li>
+      <li>Run the commands below as root.</li>
+      <li>Answer four questions: hostname, domain, admin email, IPv4.</li>
+      <li>Set the glue records and nameservers it prints at your registrar.</li>
+    </ol>
+    <pre class="terminal" tabindex="0"><code>cd /tmp
+curl -fsSL --remote-name-all \
+  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux \
+  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux.sha256
+sha256sum -c posthold-x86_64-linux.sha256
+chmod +x posthold-x86_64-linux
+./posthold-x86_64-linux install</code></pre>
+  </div>
+</section>
+
+<section class="wrap section missing">
+  <svg class="pigeon pigeon-small" viewBox="0 0 160 160" role="img" aria-label="Posthold's pigeon, waiting">
+
+    <path d="M76 122v14m-6 2h12M96 122v14m-6 2h12" stroke="#E0708A" stroke-width="4" stroke-linecap="round" fill="none"/>
+    <path stroke="#1C1A17" d="M112 86L150 74L144 104Z" fill="#B7AEC2" stroke-width="3" stroke-linejoin="round"/>
+    <ellipse stroke="#1C1A17" cx="86" cy="96" rx="40" ry="30" fill="#E8E2EC" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M80 90C98 78 124 86 124 100C114 114 92 112 80 102Z" fill="#CBC2D6" stroke-width="3" stroke-linejoin="round"/>
+    <rect stroke="#1C1A17" x="100" y="94" width="20" height="14" rx="2" fill="#fff" stroke-width="2.5"/>
+    <path stroke="#1C1A17" d="M100 96l10 6 10-6" stroke-width="2" fill="none" stroke-linejoin="round"/>
+    <rect stroke="#1C1A17" x="94" y="104" width="32" height="22" rx="5" fill="#1D5B9E" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M94 111h32" stroke-width="2.5"/>
+    <path d="M66 74C80 88 94 98 104 104" stroke="#1D5B9E" stroke-width="5" fill="none" stroke-linecap="round"/>
+    <path d="M44 68C52 82 70 84 80 74" stroke="#3FA796" stroke-width="7" fill="none" stroke-linecap="round"/>
+    <circle stroke="#1C1A17" cx="56" cy="52" r="24" fill="#E8E2EC" stroke-width="3"/>
+    <path stroke="#1C1A17" d="M58 28C58 20 66 18 71 23" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path stroke="#1C1A17" d="M34 52L19 58L34 62Z" fill="#F2A23A" stroke-width="2.5" stroke-linejoin="round"/>
+    <ellipse cx="61" cy="62" rx="5" ry="3" fill="#F4A7B9"/>
+    <g><circle cx="48" cy="49" r="6" fill="#1C1A17"/><circle cx="46" cy="47" r="2" fill="#fff"/></g>
+    <g><circle cx="84" cy="22" r="3.5" fill="#8A8175"/><circle cx="96" cy="18" r="3.5" fill="#8A8175"/><circle cx="108" cy="14" r="3.5" fill="#8A8175"/></g>
+  
+  </svg>
+  <div class="missing-text">
+    <h2>Missing something?</h2>
+    <p>Posthold is young. If Mail-in-a-Box does something you rely on and Posthold doesn’t, or you want something neither does, say so. Known gaps today: editing DNS records, websites and backups from the panel (they live in <code>posthold.toml</code> for now), and sending mail over IPv6.</p>
+    <div class="actions">
+      <a class="button button-primary" href="https://github.com/zkanda/posthold/issues/new">Suggest a feature</a>
+      <a class="button" href="https://github.com/zkanda/posthold/issues">See open issues</a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-bar">
+    <span class="wordmark wordmark-small">posthold</span>
+    <span class="footer-note">Made in Barcelona. Inspired by <a href="https://mailinabox.email">Mail-in-a-Box</a>.</span>
+    <a href="https://github.com/zkanda/posthold">GitHub</a>
+  </div>
+</footer>
+
+</body>
+</html>
