@@ -12,6 +12,8 @@ registry = { git = "https://github.com/stalwartlabs/stalwart", tag = "v1.3.0", p
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+# Edits posthold.toml in place, so the admin's comments survive a save.
+toml_edit = "0.22"
 ureq = { version = "2", default-features = false, features = ["json", "tls", "native-certs", "proxy-from-env"] }
 sha2 = "0.10"
 hmac = "0.12"

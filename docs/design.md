@@ -397,7 +397,7 @@ Admins sign in through Stalwart, which is an OAuth/OpenID Connect provider; the 
 
 The panel edits `posthold.toml` and runs `apply`, with the same parsing and checks as the CLI. Editing by hand and editing in the panel change the same file. The binary renders the pages as HTML, so a release stays one static file with no Node or Python build.
 
-**Built so far: sign-in and the status page.** Custom DNS records come next, then websites and backups.
+**Built so far: sign-in and the status page.** DNS records, websites and backups come next; see DNS, Websites and Backups pages below.
 
 - **Sign-in.** `apply` registers the panel in Stalwart's registry as OAuth client `posthold-panel`: a public client (PKCE, no secret), redirect `https://admin.<primary domain>/signin/done`, scopes `full`, grant type authorization code. Stalwart's own login page asks for the password, the second factor and, the first time, consent. The panel redeems the code at Stalwart's loopback listener, then asks for `x:SystemSettings/get` with the user's token. Only administrators may read it, and only with the `full` scope, which Stalwart grants only to registered clients. Then the panel drops the token without revoking it. The token never leaves the server and expires within the hour (Stalwart's default), and revoking it would delete Stalwart's record of the user's consent, so Stalwart would ask for it at every sign-in. Consent is remembered for 30 days after the last sign-in, as for Stalwart's own web interface. Refused sign-ins are logged with the reason. Stalwart's userinfo carries no role, so this call is the admin check.
 - **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
@@ -459,7 +459,48 @@ No entrance animation on the findings: the page reloads every 3 seconds while a 
 
 **Tests.** Unit tests: help is dropped on passing checks, an old `check.json` loads, the page renders problems, waiting items, DS records and the grouped passing checks from a sample report, and only the known assets are served. The bed run on 17 December 2026 rendered the page in Chromium for a fresh install, a clean run, a pending certificate and DKIM keys, and an unreachable bucket, in light and dark. It found one problem: an unreachable bucket showed three failures (the copy, its lock, its lifecycle) and its error twice. Now `check` asks the bucket first and stops there when it fails, with one problem in plain words by the kind of failure (`s3::S3Error`): it doesn't answer, it refuses the key, it is gone, it is in another region, or another error. The raw error stays in the small line.
 
-**Later.** DNS, Websites and Backups pages (mocked up on the same canvas) need the queue to carry more than `check`: `apply`, "back up now" and "retry certificate". Tabs arrive with the second page.
+#### DNS, Websites and Backups pages (planned)
+
+Planned on 17 December 2026; mockups in the Posthold panel design canvas. Four pull requests, each run in the test bed before merging: the groundwork, then one page each.
+
+```
+browser ──form──▶ serve ──parse──▶ queue/<id>.json ──path unit──▶ posthold queue (root)
+   ▲   (no privileges)                                              │ parse again
+   │                                                                ├─ edit posthold.toml
+   └──── page reads ◀── results.json, check.json ◀─ save ───────────┴─ apply / renew / backup
+```
+
+**1. Groundwork.**
+
+- **Typed requests.** `panel::Request` grows from `Check` to `AddRecord(DnsRecord)`, `RemoveRecord(DnsRecord)`, `Renew`, `Backup` and `SetLocalBackup(bool)`. `serve` parses form input into these types and refuses what does not parse. Root parses the file again and trusts nothing in it. Adding a record refuses the panel's own name: `apply` would succeed and withdraw the panel mid-session, and only SSH could undo it. A record there stays possible by editing `posthold.toml`.
+- **Changes apply at once.** Each change edits `posthold.toml` and runs `apply`, as Mail-in-a-Box does. The mockup's "1 change is not applied yet" and Discard need a draft kept beside `posthold.toml`, a second copy of the desired state, so they are dropped.
+- **One writer for `posthold.toml`, keeping comments.** `Config::save` stays the only writer. It validates, then edits the file on disk with `toml_edit`, changing only the keys and `[[record]]` tables that differ, so the admin's comments survive. If the edited text does not read back as the same `Config`, or the file is missing or broken, it writes the whole struct fresh. Install, `backup setup`, restore and the panel all use it.
+- **Results.** `posthold queue` saves each request's outcome to `/var/lib/posthold/panel/results.json`, newest first, the last 20: the request, who asked, when, and the error if any. A failed `apply` saves the previous `Config` and applies it again, so the server and `posthold.toml` stay as they were. Each page shows the latest result for its own requests.
+- **Busy.** Requests run one at a time, in the order made. While one runs, every form is disabled and the page says what is running ("Adding the record…", "Backing up…") and refreshes every 3 seconds.
+- **Audit.** Every request is logged to the journal with the user's name, as "Run check now" is.
+
+**2. DNS records page.**
+
+- **Tabs.** Status, DNS records, Websites, Backups, under the header. They come with this page, so no tab links to a page that does not exist yet.
+- **Your records:** one domain at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form has the same fields and types as `[[record]]` tables. Its errors are `records::validate`'s own, in the form, so the panel and `apply` refuse the same things. No Edit: delete, then add.
+- **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each. `serve` can't ask Stalwart, so `check` saves them per zone in `check.json`, typed, beside the findings; the page says when they were read.
+
+**3. Websites page.**
+
+- Per domain: whether an `index.html` was uploaded or the placeholder shows, the certificate (issuer and days left, or self-signed and why), `www` redirecting, the folder, and the upload command to copy. `serve` reads all of this itself: the routes, the certificates and the site folders are already in its read-only view.
+- **Retry certificate now:** queues `Renew`.
+- **Who answers on port 443:** the routing table from `web::routes`.
+- Adding a domain stays out until `posthold domain add` exists.
+
+**4. Backups page.**
+
+- Each copy's state from `check`, the bucket's lock and retention, and the snapshots: when, size added, and per copy saved or the error. `posthold backup` saves that list after each run to `/var/lib/posthold/panel/backups.json`; it is the run's result, like `check.json`, not a copy of the repository.
+- **Back up now:** queues `Backup`. **Keep a copy on this server:** a switch that queues `SetLocalBackup`.
+- S3 settings and restore stay on the command line: the keys and the repository password never pass through the panel, and a restore replaces the server it runs on.
+
+**Not in these steps.** Adding domains, editing users (Stalwart's admin does it), and sessions held on the server.
+
+**Tests.** Unit tests for each request's parsing, for `config::edit` keeping comments and refusing invalid results, and for each page's rendering from a sample. In the bed: add and remove a record and see Knot serve it, retry a certificate against Pebble, back up now, and switch the local copy off and on, each from the panel.
 
 ### Websites
 

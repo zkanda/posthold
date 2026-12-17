@@ -38,7 +38,7 @@
   </div>
   <form method="post" action="/check">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button class="button button-primary"{% if running %} disabled{% endif %}>{% if running %}Checking…{% else %}Run check now{% endif %}</button>
+    <button class="button button-primary"{% if running %} disabled{% endif %}>{{ button }}</button>
   </form>
 </div>
 

@@ -101,6 +101,8 @@ struct StatusPage {
     user: String,
     csrf: String,
     running: bool,
+    /// The button's text: "Checking…" during a check, else "Run check now".
+    button: &'static str,
     headline: String,
     subline: String,
     /// The pigeon: `ok`, `wait` or `fail`.
@@ -192,7 +194,7 @@ fn count(n: usize) -> String {
 }
 
 impl StatusPage {
-    fn new(user: String, csrf: String, running: bool, saved: Option<panel::Status>, now: u64) -> StatusPage {
+    fn new(user: String, csrf: String, running: Option<Request>, saved: Option<panel::Status>, now: u64) -> StatusPage {
         let (mut problems, mut waiting, mut registrar) = (Vec::new(), Vec::new(), Vec::new());
         let mut areas: Vec<Area> = AREAS.iter().map(|&label| Area { label, lines: Vec::new() }).collect();
         let mut passing = 0;
@@ -230,8 +232,9 @@ impl StatusPage {
             };
             format!("Checked {}{by}.", ago(now.saturating_sub(s.at)))
         });
-        let (headline, subline, mood) = if running {
-            ("Checking your server…".to_string(), "About half a minute. This page updates when it is done.".to_string(), "wait")
+        let (headline, subline, mood) = if let Some(r) = &running {
+            let wait = if *r == Request::Check { "About half a minute. " } else { "" };
+            (r.doing().to_string(), format!("{wait}This page updates when it is done."), "wait")
         } else if let Some(when) = when {
             if error.is_some() {
                 ("The check stopped early".to_string(), when, "fail")
@@ -262,7 +265,8 @@ impl StatusPage {
         StatusPage {
             user,
             csrf,
-            running,
+            button: if running == Some(Request::Check) { "Checking…" } else { "Run check now" },
+            running: running.is_some(),
             headline,
             subline,
             mood,
@@ -293,7 +297,7 @@ fn message(status: StatusCode, title: &str, text: &str) -> Response {
 async fn status(State(p): State<Arc<Panel>>, headers: HeaderMap) -> Response {
     let Some((session, cookie)) = p.session(&headers) else { return Redirect::to("/signin").into_response() };
     let csrf = p.csrf(&cookie);
-    render(StatusPage::new(session.user, csrf, panel::busy(&p.queue), panel::load_status(), panel::now()))
+    render(StatusPage::new(session.user, csrf, panel::running(&p.queue), panel::load_status(), panel::now()))
 }
 
 /// Changes with each release, so browsers fetch the new stylesheet.
@@ -408,7 +412,7 @@ async fn signout(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Fo
 async fn run_check(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Form<Csrf>) -> Response {
     let Some(session) = p.post_session(&headers, &form.csrf) else { return p.refused(&headers) };
     if !panel::busy(&p.queue) {
-        match panel::enqueue(&p.queue, Request::Check) {
+        match panel::enqueue(&p.queue, &session.user, Request::Check) {
             Ok(()) => eprintln!("posthold serve: panel: {} asked for a check", session.user),
             Err(e) => {
                 eprintln!("posthold serve: panel: cannot queue a check: {e}");
@@ -645,6 +649,7 @@ mod tests {
     }
 
     fn page(running: bool, saved: Option<panel::Status>) -> StatusPage {
+        let running = running.then_some(Request::Check);
         StatusPage::new("admin@posthold.org".into(), "token".into(), running, saved, 1000 + 3 * 3600)
     }
 
@@ -677,6 +682,12 @@ mod tests {
     #[test]
     fn status_headlines() {
         assert_eq!(page(true, Some(sample())).headline, "Checking your server…");
+        let backing_up = StatusPage::new("a".into(), "t".into(), Some(Request::Backup), Some(sample()), 1000);
+        assert_eq!(
+            (backing_up.headline.as_str(), backing_up.subline.as_str(), backing_up.button),
+            ("Backing up…", "This page updates when it is done.", "Run check now")
+        );
+        assert!(backing_up.running);
         assert_eq!(page(false, None).headline, "Not checked yet");
         let mut waiting = sample();
         waiting.report.findings.retain(|f| !matches!(f.level, Level::Fail | Level::Warn));

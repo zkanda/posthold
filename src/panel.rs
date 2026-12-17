@@ -10,7 +10,9 @@ use crate::{
     apply,
     config::{Config, Fqdn},
     findings::Report,
-    paths, system, web,
+    paths,
+    records::DnsRecord,
+    system, web,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -30,13 +32,102 @@ pub fn hostname(cfg: &Config) -> Option<Fqdn> {
     web::routes(cfg).panel().cloned()
 }
 
-/// What the panel can ask root to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase")]
+/// What the panel can ask root to do. Root parses it again from the queue
+/// file and trusts nothing in it beyond these types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum Request {
     /// Run every check and save the result for the status page.
     Check,
+    /// Add a `[[record]]` table to `posthold.toml`, then `apply`.
+    AddRecord { record: DnsRecord },
+    /// Remove a `[[record]]` table from `posthold.toml`, then `apply`.
+    RemoveRecord { record: DnsRecord },
+    /// Order due certificates now, as the hourly timer does.
+    Renew,
+    /// Back up now, as the nightly timer does.
+    Backup,
+    /// Keep a copy on this server, or not: `local` under `[backup]`, then `apply`.
+    SetLocalBackup { on: bool },
 }
+
+impl Request {
+    /// What the panel says while it runs.
+    pub fn doing(&self) -> &'static str {
+        match self {
+            Request::Check => "Checking your server…",
+            Request::AddRecord { .. } => "Adding the record…",
+            Request::RemoveRecord { .. } => "Removing the record…",
+            Request::Renew => "Ordering certificates…",
+            Request::Backup => "Backing up…",
+            Request::SetLocalBackup { on: true } => "Turning the local copy on…",
+            Request::SetLocalBackup { on: false } => "Turning the local copy off…",
+        }
+    }
+
+    /// Runs one request other than a check; `Ok` when it did what it says.
+    fn run(&self) -> Result<()> {
+        match self {
+            Request::Check => Ok(()),
+            Request::AddRecord { record } => change_config(|cfg| add_record(cfg, record)),
+            Request::RemoveRecord { record } => change_config(|cfg| {
+                let at = cfg.records.iter().position(|r| r == record).ok_or_else(|| format!("{record} is not in posthold.toml"))?;
+                cfg.records.remove(at);
+                Ok(())
+            }),
+            Request::SetLocalBackup { on } => change_config(|cfg| {
+                cfg.backup.local = *on;
+                Ok(())
+            }),
+            // The timers' own services: one code path, one journal, and a
+            // run the timer started meanwhile is joined, not doubled.
+            Request::Renew => system::systemctl(&["start", "posthold-renew.service"]),
+            Request::Backup => system::systemctl(&["start", "posthold-backup.service"]),
+        }
+    }
+}
+
+/// Changes `posthold.toml` and applies it. When `apply` fails, the previous
+/// settings are saved and applied again, so the file never describes a
+/// server that `apply` could not make.
+fn change_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+    let before = Config::load()?;
+    let mut cfg = before.clone();
+    change(&mut cfg)?;
+    cfg.save()?;
+    if let Err(e) = apply::apply(&cfg) {
+        let undo = before.save().and_then(|()| apply::apply(&before));
+        return Err(match undo {
+            Ok(()) => format!("{e}; posthold.toml is back as it was"),
+            Err(u) => format!("{e}; putting the previous posthold.toml back also failed: {u}"),
+        });
+    }
+    Ok(())
+}
+
+/// A request in the queue: who asked, and what.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queued {
+    /// The signed-in user. Empty in a request queued before this was recorded.
+    #[serde(default)]
+    pub user: String,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+/// How a request other than a check ended, for the page that asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    /// Unix seconds.
+    pub at: u64,
+    pub user: String,
+    pub request: Request,
+    /// Why it failed; `None` when it did what it says.
+    pub error: Option<String>,
+}
+
+/// The outcomes kept, newest first.
+const OUTCOMES_KEPT: usize = 20;
 
 /// The latest check: when it ran, who started it, and what it found.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,34 +164,61 @@ pub fn load_status() -> Option<Status> {
     std::fs::read_to_string(paths::PANEL_STATUS).ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// The latest outcomes, newest first.
+pub fn load_outcomes() -> Vec<Outcome> {
+    std::fs::read_to_string(paths::PANEL_RESULTS).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_outcomes(new: Vec<Outcome>) -> Result<()> {
+    let mut all: Vec<Outcome> = new.into_iter().rev().chain(load_outcomes()).collect();
+    all.truncate(OUTCOMES_KEPT);
+    let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+    system::write_file(paths::PANEL_RESULTS, &json, 0o600, system::ROOT).map(|_| ())
+}
+
 /// Adds a request to the queue, written whole before it gets its `.json`
-/// name, so `posthold queue` never reads half a file.
-pub fn enqueue(queue: &Path, request: Request) -> Result<()> {
-    let name = format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+/// name, so `posthold queue` never reads half a file. Names sort in the
+/// order requests were made.
+pub fn enqueue(queue: &Path, user: &str, request: Request) -> Result<()> {
+    let name = format!("{:020}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
     let tmp = queue.join(format!(".{name}.tmp"));
-    let json = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&Queued { user: user.to_string(), request }).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, queue.join(format!("{name}.json"))).map_err(|e| format!("{}: {e}", queue.display()))
 }
 
-/// Whether a request waits or runs: the status page then says a check is running.
+/// Whether a request waits or runs: the panel then says so and disables its forms.
 pub fn busy(queue: &Path) -> bool {
     !with_extension(queue, "json").is_empty() || !with_extension(queue, TAKEN).is_empty()
+}
+
+/// The request running, or else the next to run, for what the page says.
+pub fn running(queue: &Path) -> Option<Request> {
+    [TAKEN, "json"].iter().flat_map(|ext| with_extension(queue, ext)).find_map(|p| read_queued(&p)).map(|q| q.request)
+}
+
+fn read_queued(path: &Path) -> Option<Queued> {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 
 /// A request `posthold queue` is running. Not `.json`, so the path unit does
 /// not start it again for this one.
 const TAKEN: &str = "taken";
 
+/// The files in `dir` with this extension, in name order: the order queued.
 fn with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect()
+    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
+    paths.sort();
+    paths
 }
 
-/// `posthold queue`: takes every waiting request, runs them, then removes
-/// them. It takes them before anything that can fail, `posthold.toml`
-/// included, so a failing request cannot keep the path unit starting it.
-/// Requests added meanwhile stay `.json`, and the path unit starts it again.
+/// `posthold queue`: takes every waiting request, runs the changes in the
+/// order they were made, then one check if anyone asked for one or anything
+/// changed, and removes them. It takes them before anything that can fail,
+/// `posthold.toml` included, so a failing request cannot keep the path unit
+/// starting it. Requests added meanwhile stay `.json`, and the path unit
+/// starts it again.
 pub fn run_queue() -> Result<()> {
     let queue = Path::new(paths::PANEL_QUEUE);
     // One run at a time (a oneshot service): anything taken before is left from a crash.
@@ -110,7 +228,7 @@ pub fn run_queue() -> Result<()> {
     let mut taken = Vec::new();
     let mut requests = Vec::new();
     for path in with_extension(queue, "json") {
-        let request = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Request>(&s).ok());
+        let queued = read_queued(&path);
         let to = path.with_extension(TAKEN);
         match std::fs::rename(&path, &to) {
             Ok(()) => taken.push(to),
@@ -118,10 +236,21 @@ pub fn run_queue() -> Result<()> {
                 let _ = std::fs::remove_file(&path);
             }
         }
-        requests.extend(request);
+        match queued {
+            Some(q) => requests.push(q),
+            None => println!("queue: {}: not a request, skipped", path.display()),
+        }
     }
-    // Several "Run check now" clicks are one check.
-    let result = if requests.contains(&Request::Check) {
+    let mut outcomes = Vec::new();
+    for q in requests.iter().filter(|q| q.request != Request::Check) {
+        let error = q.request.run().err();
+        println!("queue: {} for {}: {}", q.request.doing(), q.user, error.as_deref().unwrap_or("done"));
+        outcomes.push(Outcome { at: now(), user: q.user.clone(), request: q.request.clone(), error });
+    }
+    let saved = if outcomes.is_empty() { Ok(()) } else { save_outcomes(outcomes) };
+    // Several "Run check now" clicks are one check; a change is followed by one,
+    // so the status page shows what it did.
+    let checked = if !requests.is_empty() {
         let report = match Config::load() {
             Ok(cfg) => apply::check_report(&cfg, Report::default()),
             Err(e) => {
@@ -143,7 +272,24 @@ pub fn run_queue() -> Result<()> {
     for p in taken {
         let _ = std::fs::remove_file(p);
     }
-    result
+    saved.and(checked)
+}
+
+/// The panel's add-record change. It refuses the panel's own name: `apply`
+/// would succeed and take the panel away mid-session, and only SSH could undo
+/// it. A record there stays possible by editing posthold.toml.
+fn add_record(cfg: &mut Config, record: &DnsRecord) -> Result<()> {
+    if let Some(panel) = hostname(cfg).filter(|p| p.as_str() == record.name.as_str()) {
+        return Err(format!(
+            "{panel} is this panel's address: a record there would take the panel away. \
+             To add it anyway, edit posthold.toml over SSH and run posthold apply."
+        ));
+    }
+    if cfg.records.contains(record) {
+        return Err(format!("{record} is already in posthold.toml"));
+    }
+    cfg.records.push(record.clone());
+    Ok(())
 }
 
 /// A new random key, hex-encoded: the panel's cookie key on first `apply`.
@@ -171,15 +317,62 @@ mod tests {
     fn queue_round_trip() {
         let dir = std::env::temp_dir().join(format!("posthold-queue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        enqueue(&dir, Request::Check).unwrap();
+        enqueue(&dir, "admin@example.org", Request::Check).unwrap();
         std::fs::write(dir.join(".half.tmp"), "{").unwrap();
         let p = with_extension(&dir, "json");
         assert_eq!(p.len(), 1);
         assert!(busy(&dir));
-        assert_eq!(std::fs::read_to_string(&p[0]).unwrap(), r#"{"action":"check"}"#);
+        assert_eq!(std::fs::read_to_string(&p[0]).unwrap(), r#"{"user":"admin@example.org","action":"check"}"#);
+        assert_eq!(running(&dir), Some(Request::Check));
         std::fs::rename(&p[0], p[0].with_extension(TAKEN)).unwrap();
         assert!(with_extension(&dir, "json").is_empty() && busy(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn requests_parse_as_queued() {
+        // Queued before the user was recorded.
+        let old: Queued = serde_json::from_str(r#"{"action":"check"}"#).unwrap();
+        assert_eq!(old, Queued { user: String::new(), request: Request::Check });
+        let add = r#"{"user":"a@example.org","action":"add_record","record":{"name":"home.example.org","ttl":300,"type":"A","value":"203.0.113.24"}}"#;
+        let q: Queued = serde_json::from_str(add).unwrap();
+        assert!(matches!(&q.request, Request::AddRecord { record } if record.to_string() == "home.example.org A 203.0.113.24"));
+        assert_eq!(serde_json::from_str::<Queued>(&serde_json::to_string(&q).unwrap()).unwrap(), q);
+        // Root refuses what the types refuse: a name with a space, an unknown action.
+        assert!(serde_json::from_str::<Queued>(&add.replace("home.example.org", "home example.org")).is_err());
+        assert!(serde_json::from_str::<Queued>(r#"{"action":"reboot"}"#).is_err());
+        let local: Queued = serde_json::from_str(r#"{"action":"set_local_backup","on":false}"#).unwrap();
+        assert_eq!(local.request.doing(), "Turning the local copy off…");
+    }
+
+    #[test]
+    fn requests_run_in_the_order_made() {
+        let dir = std::env::temp_dir().join(format!("posthold-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        enqueue(&dir, "a", Request::Backup).unwrap();
+        enqueue(&dir, "a", Request::Renew).unwrap();
+        let order: Vec<Request> = with_extension(&dir, "json").iter().filter_map(|p| read_queued(p)).map(|q| q.request).collect();
+        assert_eq!(order, [Request::Backup, Request::Renew]);
+        assert_eq!(running(&dir), Some(Request::Backup));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn add_record_refuses_the_panels_own_name() {
+        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let panel = hostname(&cfg).unwrap();
+        let at_panel: DnsRecord =
+            serde_json::from_value(serde_json::json!({"name": panel.as_str(), "type": "A", "value": "203.0.113.9"})).unwrap();
+        let err = add_record(&mut cfg, &at_panel).unwrap_err();
+        assert!(err.contains("this panel's address"), "{err}");
+        assert!(!cfg.records.contains(&at_panel));
+        assert_eq!(hostname(&cfg), Some(panel));
+
+        let elsewhere: DnsRecord =
+            serde_json::from_value(serde_json::json!({"name": format!("home.{}", cfg.primary()), "type": "A", "value": "203.0.113.9"}))
+                .unwrap();
+        add_record(&mut cfg, &elsewhere).unwrap();
+        assert!(add_record(&mut cfg, &elsewhere).unwrap_err().contains("already"));
     }
 
     #[test]

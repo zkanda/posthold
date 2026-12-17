@@ -82,5 +82,7 @@ pub const PANEL_KEY: &str = "/var/lib/posthold/panel/session.key";
 pub const PANEL_STATUS: &str = "/var/lib/posthold/panel/check.json";
 /// Requests from the panel, one JSON file each; `posthold queue` runs them as root.
 pub const PANEL_QUEUE: &str = "/var/lib/posthold/panel/queue";
+/// How the panel's latest changes ended, newest first.
+pub const PANEL_RESULTS: &str = "/var/lib/posthold/panel/results.json";
 pub const QUEUE_PATH: &str = "/etc/systemd/system/posthold-queue.path";
 pub const QUEUE_SERVICE: &str = "/etc/systemd/system/posthold-queue.service";

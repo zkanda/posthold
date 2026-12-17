@@ -378,10 +378,37 @@ impl Config {
         crate::records::validate(self)
     }
 
+    /// Writes `posthold.toml`, the only writer of it. The file on disk is
+    /// changed in place, so comments and order survive wherever a value did
+    /// not change; a new file gets a header.
     pub fn save(&self) -> Result<(), String> {
-        let text = toml::to_string(self).map_err(|e| e.to_string())?;
-        let header = "# Posthold desired state. Edit, then run `posthold apply`.\n";
-        system::write_file(paths::CONFIG, &format!("{header}{text}"), 0o644, system::ROOT).map(|_| ())
+        self.validate()?;
+        let old = std::fs::read_to_string(paths::CONFIG).unwrap_or_default();
+        let text = self.merged_into(&old)?;
+        system::write_file(paths::CONFIG, &text, 0o644, system::ROOT).map(|_| ())
+    }
+
+    /// `old` with this config's values: unchanged keys and `[[record]]`
+    /// tables keep their text and comments, changed ones are replaced, and
+    /// missing ones removed. Checked by reading the result back.
+    fn merged_into(&self, old: &str) -> Result<String, String> {
+        let new_text = toml::to_string(self).map_err(|e| e.to_string())?;
+        let fresh = || format!("{HEADER}{new_text}");
+        let (Ok(mut doc), Ok(old_value)) = (old.parse::<toml_edit::DocumentMut>(), toml::from_str::<toml::Table>(old)) else {
+            return Ok(fresh());
+        };
+        if old.trim().is_empty() {
+            return Ok(fresh());
+        }
+        let new_doc: toml_edit::DocumentMut = new_text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
+        let new_value: toml::Table = toml::from_str(&new_text).map_err(|e| e.to_string())?;
+        merge(doc.as_table_mut(), &old_value, new_doc.as_table(), &new_value);
+        let text = doc.to_string();
+        // A merge that reads back differently is a bug here, not a reason to write it.
+        match toml::from_str::<toml::Table>(&text) {
+            Ok(back) if back == new_value => Ok(text),
+            _ => Ok(fresh()),
+        }
     }
 
     pub fn primary(&self) -> &Fqdn {
@@ -399,6 +426,56 @@ impl Config {
     /// The zone that serves `name`, if a hosted zone contains it.
     pub fn zone_of(&self, name: &Fqdn) -> Option<&Fqdn> {
         self.zones().find(|z| name.is_in(z))
+    }
+}
+
+const HEADER: &str = "# Posthold desired state. Edit, then run `posthold apply`.\n";
+
+/// Brings `doc` (whose values are `old`) to `new`, touching only what differs.
+fn merge(doc: &mut toml_edit::Table, old: &toml::Table, new_doc: &toml_edit::Table, new: &toml::Table) {
+    let gone: Vec<String> = old.keys().filter(|k| !new.contains_key(*k)).cloned().collect();
+    for key in gone {
+        doc.remove(&key);
+    }
+    for (key, value) in new {
+        if old.get(key) == Some(value) {
+            continue;
+        }
+        let Some(new_item) = new_doc.get(key) else { continue };
+        match (old.get(key), value, doc.get_mut(key), new_item) {
+            // A table such as [backup]: only its changed keys.
+            (Some(toml::Value::Table(o)), toml::Value::Table(n), Some(toml_edit::Item::Table(d)), toml_edit::Item::Table(nd)) => {
+                merge(d, o, nd, n)
+            }
+            // [[record]]: keep each table that stays, drop the ones removed, append the new.
+            (
+                Some(toml::Value::Array(o)),
+                toml::Value::Array(n),
+                Some(toml_edit::Item::ArrayOfTables(d)),
+                toml_edit::Item::ArrayOfTables(nd),
+            ) => {
+                let mut keep: Vec<&toml::Value> = n.iter().collect();
+                let mut i = 0;
+                for old_entry in o {
+                    match keep.iter().position(|k| *k == old_entry) {
+                        Some(at) => {
+                            keep.remove(at);
+                            i += 1;
+                        }
+                        None => d.remove(i),
+                    }
+                }
+                for (entry, table) in n.iter().zip(nd.iter()) {
+                    if let Some(at) = keep.iter().position(|k| *k == entry) {
+                        keep.remove(at);
+                        d.push(table.clone());
+                    }
+                }
+            }
+            _ => {
+                doc.insert(key, new_item.clone());
+            }
+        }
     }
 }
 
@@ -424,6 +501,29 @@ mod tests {
         assert_eq!(cfg.zone_of(&name("www.box.example.org")).map(|z| z.as_str()), Some("example.org"));
         assert_eq!(cfg.zone_of(&name("notexample.org")).map(|z| z.as_str()), Some("notexample.org"));
         assert_eq!(cfg.zone_of(&name("example.com")), None);
+    }
+
+    #[test]
+    fn save_keeps_comments_and_changes_only_what_differs() {
+        let old = "# Mine: keep this.\nhostname = \"mail.example.com\"\nipv4 = \"1.2.3.4\" # the old box\nadmin_email = \"me@example.net\"\ndomains = [\"example.com\"]\n\n# Nightly.\n[backup]\nlocal = true\n\n# For the blog.\n[[record]]\nname = \"blog.example.com\"\ntype = \"CNAME\"\nvalue = \"example.github.io\"\n\n# Search console.\n[[record]]\nname = \"example.com\"\ntype = \"TXT\"\nvalue = \"google-site-verification=abc\"\n";
+        let mut cfg: Config = toml::from_str(old).unwrap();
+        // Unchanged: the same text.
+        assert_eq!(cfg.merged_into(old).unwrap(), old);
+        // One record removed, one added, the local copy off.
+        cfg.records.remove(0);
+        cfg.records.push(toml::from_str("name = \"home.example.com\"\ntype = \"A\"\nvalue = \"203.0.113.24\"\nttl = 300").unwrap());
+        cfg.backup.local = false;
+        let text = cfg.merged_into(old).unwrap();
+        for kept in ["# Mine: keep this.", "# the old box", "# Nightly.", "# Search console.", "google-site-verification=abc"] {
+            assert!(text.contains(kept), "{kept} lost:\n{text}");
+        }
+        assert!(!text.contains("blog.example.com") && text.contains("home.example.com") && text.contains("local = false"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!((back.records, back.backup), (cfg.records.clone(), cfg.backup.clone()));
+        // A new file, or one that doesn't parse: written whole, with the header.
+        for broken in ["", "not toml ["] {
+            assert!(cfg.merged_into(broken).unwrap().starts_with(super::HEADER));
+        }
     }
 
     #[test]
