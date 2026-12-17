@@ -242,7 +242,7 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Drift | Stalwart's registry differs from `posthold.toml`: postmaster forwarding, advertised services, stale SRV records | Built |
 | DKIM keys | A domain has no active or pending key; a pending key prints a wait line, not a failure | Built |
 | Hostname | The system hostname or `/etc/hosts` differs from `hostname` in `posthold.toml` | Built |
-| Stalwart's certificate | The certificate Stalwart presents for the hostname on IMAP is not trusted by the system's roots, or has less than a sixth of its lifetime left; it waits while the domain is not yet delegated, and names a missing ACME provider | Built |
+| Stalwart's certificate | The certificate Stalwart presents for the hostname on IMAP is not trusted by the system's roots, or has less than a sixth of its lifetime left; it waits while the domain is not yet delegated, and names a missing ACME provider, which `apply` registers | Built |
 | Websites | `posthold serve` or the renewal timer is not running, the hostname does not reach Stalwart through port 443, a site does not answer, or port 80 does not redirect | Built |
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
@@ -321,7 +321,7 @@ Only the daemon is new. Stalwart keeps its listeners and certificates; its https
 
 ### Why this shape
 
-- **Stalwart can share 443.** With a `DnsServer` configured, Stalwart’s bootstrap picks DNS-01 for ACME instead of TLS-ALPN-01 (`crates/jmap/src/registry/mapping/bootstrap.rs`). Posthold configures Knot as that server, so Stalwart’s certificates never need port 443.
+- **Stalwart can share 443.** With a `DnsServer` configured, Stalwart’s bootstrap picks DNS-01 for ACME instead of TLS-ALPN-01 (`crates/jmap/src/registry/mapping/bootstrap.rs`). Posthold configures Knot as that server, so Stalwart’s certificates never need port 443. Bootstrap creates the provider only when its account registration succeeds; when it fails, `apply` creates one (DNS-01, the same directory as Posthold’s), writes the CAA pin for it, and then points the hostname’s domain at it, which makes Stalwart order at once.
 - **Passthrough, not a terminating proxy.** Stalwart keeps its certificates, listeners and HTTP stack. A terminating proxy makes Stalwart log the proxy’s IP and can trigger `http.x-forwarded-invalid`.
 - **Client IPs survive.** Stalwart’s https listener moves to `127.0.0.1:8443` and trusts PROXY protocol v2 from `127.0.0.1`. The daemon sends that header before the passed-through bytes.
 - **Our daemon, not HAProxy or nginx.** Debian 13’s HAProxy 3.0.11 and nginx 1.26.3 can route by SNI. But the panel needs a daemon anyway: one new service instead of two.
