@@ -4,8 +4,10 @@
 //! Sign-in is OAuth with PKCE against Stalwart, which shows its own login
 //! page; the panel never sees a password. After sign-in the panel asks
 //! Stalwart, with the user's token, for the system settings: only an
-//! administrator may read them. Then it revokes the token and keeps a signed
-//! cookie for [`SESSION_SECS`].
+//! administrator may read them. Then it drops the token and keeps a signed
+//! cookie for [`SESSION_SECS`]. The token is not revoked: it never left the
+//! server, it expires within the hour, and revoking it would also delete
+//! Stalwart's record of the user's consent, asking for it at every sign-in.
 //!
 //! Every change goes to root through the queue (see [`crate::panel`]).
 
@@ -213,9 +215,12 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
     let Some(key) = &p.key else { return not_set_up(&p) };
     let attempt: Option<Attempt> = read_cookie(&headers, SIGNIN_COOKIE).and_then(|c| open(key, SIGNIN_COOKIE, c)).filter(|a: &Attempt| a.expires > panel::now());
     let clear = cookie(SIGNIN_COOKIE, "", "/signin", 0);
-    let fail = |text: &str| ([(header::SET_COOKIE, clear.clone())], message(&p, StatusCode::FORBIDDEN, "Not signed in", text)).into_response();
-    if done.error.is_some() {
-        return fail("Sign-in was cancelled.");
+    let fail = |text: &str| {
+        eprintln!("posthold serve: panel: sign-in refused: {text}");
+        ([(header::SET_COOKIE, clear.clone())], message(&p, StatusCode::FORBIDDEN, "Not signed in", text)).into_response()
+    };
+    if let Some(error) = &done.error {
+        return fail(&format!("Stalwart ended the sign-in ({error})."));
     }
     let (Some(attempt), Some(code), Some(state)) = (attempt, done.code, done.state) else {
         return fail("The sign-in expired or came from another browser. Try again.");
@@ -227,12 +232,7 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
     let who = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
         let token = Stalwart::redeem_code(panel::CLIENT_ID, &code, &attempt.verifier, &redirect)?;
         let s = Stalwart::bearer(&token);
-        let found = s.username().and_then(|user| s.is_admin().map(|admin| (user, admin)));
-        // The panel keeps its own session; the token is not needed past this point.
-        if let Err(e) = Stalwart::revoke(panel::CLIENT_ID, &token) {
-            eprintln!("posthold serve: panel: token not revoked: {e}");
-        }
-        found
+        s.username().and_then(|user| s.is_admin().map(|admin| (user, admin)))
     })
     .await
     .map_err(|e| e.to_string())
@@ -247,10 +247,7 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
             res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&clear).expect("cookie is ASCII"));
             res
         }
-        Ok((user, false)) => {
-            eprintln!("posthold serve: panel: {user} is not an administrator");
-            fail(&format!("{user} is not an administrator of this server."))
-        }
+        Ok((user, false)) => fail(&format!("{user} is not an administrator of this server.")),
         Err(e) => {
             eprintln!("posthold serve: panel: sign-in failed: {e}");
             fail("Stalwart did not confirm the sign-in. Try again.")
