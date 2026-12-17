@@ -10,6 +10,10 @@ The home page: plain HTML and CSS, no build step. Posthold serves it as the
 - `og-image.png`: the 1200 × 630 link preview, a screenshot of `og.html`.
   `og.html` is its source and is not deployed.
 - `robots.txt`, `sitemap.xml`: for search engines.
+- `guide.template.html`: the page around the operator's guide. At deploy,
+  pandoc renders `docs/guide.md` into it as `guide/index.html`, with
+  `docs/screenshots/` beside it, so the guide has one copy in the
+  repository. The template is not deployed.
 - `screenshots/`: the panel's pages, rendered from its templates with sample
   data for example.org, in light and dark, as WebP (2× for the large one).
   Take new ones when a page's look changes.
@@ -25,9 +29,13 @@ exactly 1200 × 630 with the fonts loaded.
 mkdir -p /tmp/site/fonts
 cp site/* /tmp/site/
 cp assets/fonts/*.woff2 /tmp/site/fonts/
+mkdir -p /tmp/site/guide && cp -r docs/screenshots /tmp/site/guide/
+mise x aqua:jgm/pandoc@3.14 -- pandoc docs/guide.md --from gfm --template site/guide.template.html \
+  --metadata pagetitle=guide -o /tmp/site/guide/index.html
 ```
 
-Then open `/tmp/site/index.html` in a browser.
+Then serve it, since the pages use absolute links (`/guide/`):
+`python3 -m http.server -d /tmp/site 8000`, and open http://localhost:8000/.
 
 ## Deploy
 
@@ -35,9 +43,13 @@ Websites are uploaded over SFTP (see [Websites](../docs/guide.md#websites) in th
 repository root:
 
 ```bash
-rsync -rtv --chown=root:root --exclude README.md --exclude og.html site/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/
+rsync -rtv --chown=root:root --exclude README.md --exclude og.html --exclude guide.template.html site/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/
 rsync -rtv --chown=root:root --mkpath assets/fonts/*.woff2 root@mail.posthold.org:/var/lib/posthold/www/posthold.org/fonts/
 rsync -tv --chown=root:root CHANGELOG.md root@mail.posthold.org:/var/lib/posthold/www/posthold.org/changelog.txt
+mkdir -p /tmp/guide && cp -r docs/screenshots /tmp/guide/
+mise x aqua:jgm/pandoc@3.14 -- pandoc docs/guide.md --from gfm --template site/guide.template.html \
+  --metadata pagetitle=guide -o /tmp/guide/index.html
+rsync -rtv --chown=root:root --chmod=D755,F644 /tmp/guide/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/guide/
 ```
 
 `--chown=root:root` keeps your local user's id off the server, and none of
