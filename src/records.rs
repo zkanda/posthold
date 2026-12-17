@@ -125,7 +125,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
 /// Refuses records that would collide with an RRset Stalwart publishes, given
 /// its intended (owner, type) pairs. TXT at a name Stalwart does not own, such
 /// as the apex, may sit beside Stalwart's, except a second SPF record.
-pub fn stalwart_conflict(r: &DnsRecord, intended: &[(String, String)], owns_txt: impl Fn(&str) -> bool) -> Option<String> {
+pub fn stalwart_conflict(r: &DnsRecord, intended: &[crate::apply::Rrset], owns_txt: impl Fn(&str) -> bool) -> Option<String> {
     let name = r.name.as_str();
     let at_name: Vec<&str> = intended.iter().filter(|(o, _)| o == name).map(|(_, t)| t.as_str()).collect();
     if at_name.is_empty() {

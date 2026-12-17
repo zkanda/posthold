@@ -131,10 +131,14 @@ fn unserved_services(s: &Stalwart) -> Result<Vec<String>> {
     Ok(UNSERVED.iter().map(|p| service_name(*p)).filter(|n| settings["services"].get(n).is_some()).collect())
 }
 
-/// The (owner, type) pairs Stalwart publishes in each hosted domain: its
-/// computed zone file, which lists every type, narrowed to the domain's
-/// `publishRecords` and to names inside the zone. The one place that reads it.
-pub fn stalwart_intended(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<(String, String)>)>> {
+/// An RRset in Stalwart's zone file: (owner, type), the owner lowercase and
+/// without the final dot.
+pub type Rrset = (String, String);
+
+/// The RRsets Stalwart publishes in each hosted domain: its computed zone
+/// file, which lists every type, narrowed to the domain's `publishRecords`
+/// and to names inside the zone. The one place that reads it.
+pub fn stalwart_intended(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<Rrset>)>> {
     let wire = s.call(json!([["x:Domain/get", {"properties": ["name", "dnsZoneFile"]}, "0"]]))?;
     let domains = s.get::<Domain>("Domain")?;
     let mut out = Vec::new();
@@ -311,8 +315,11 @@ fn hosts_file(old: &str, host: &Fqdn) -> String {
     out.join("\n") + "\n"
 }
 
-/// Each hosted domain's DKIM keys: (selector, stage).
-fn dkim_keys(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<(String, DkimRotationStage)>)>> {
+/// A DKIM key: (selector, stage).
+type DkimKey = (String, DkimRotationStage);
+
+/// Each hosted domain's DKIM keys.
+fn dkim_keys(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<DkimKey>)>> {
     let domains = s.get::<Domain>("Domain")?;
     let keys = s.get::<DkimSignature>("DkimSignature")?;
     let mut out = Vec::new();
@@ -656,7 +663,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
     let dns_id_typed = stalwart::id(&dns_id)?;
     let domains = s.get::<Domain>("Domain")?;
     for want in &cfg.domains {
-        let automatic = wanted_dns(dns_id_typed.clone());
+        let automatic = wanted_dns(dns_id_typed);
         match domains.iter().find(|d| d.value.name == want.as_str()) {
             None => {
                 let d = Domain { name: want.to_string(), dns_management: automatic, ..Default::default() };
@@ -1470,7 +1477,7 @@ fn record_type(zone: &str, owner: &str, rtype: &str) -> Option<DnsRecordType> {
 
 /// (owner, type) pairs from Stalwart's computed zone-file text. Owners keep
 /// underscore labels (`_dmarc`, `_25._tcp`), which hostnames may not have.
-fn intended_rrsets(zone_file: &str) -> Vec<(String, String)> {
+fn intended_rrsets(zone_file: &str) -> Vec<Rrset> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     for line in zone_file.lines() {

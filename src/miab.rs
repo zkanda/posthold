@@ -97,11 +97,11 @@ pub fn migrate(cfg: &Config, s: &Stalwart, root: &str) -> Result<()> {
         }
         let mut alias_list = List::default();
         for (src, plan, _) in &plans {
-            if let AliasPlan::OnUser { user } = plan {
-                if user == &u.email {
-                    let (an, ad) = split(src);
-                    alias_list.push(EmailAlias { enable: true, name: an.to_string(), domain_id: id(&domain_id(ad)?)?, ..Default::default() });
-                }
+            if let AliasPlan::OnUser { user } = plan
+                && user == &u.email
+            {
+                let (an, ad) = split(src);
+                alias_list.push(EmailAlias { enable: true, name: an.to_string(), domain_id: id(&domain_id(ad)?)?, ..Default::default() });
             }
         }
         let account = Account::User(UserAccount {
@@ -259,10 +259,11 @@ fn import_maildir(s: &Stalwart, account: &str, dir: &Path, report: &mut Report) 
     let mut folders = vec![(dir.to_path_buf(), Vec::<String>::new())];
     for e in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
-        if let Some(rest) = n.strip_prefix('.') {
-            if e.path().is_dir() && !rest.is_empty() {
-                folders.push((e.path(), rest.split('.').map(str::to_string).collect()));
-            }
+        if let Some(rest) = n.strip_prefix('.')
+            && e.path().is_dir()
+            && !rest.is_empty()
+        {
+            folders.push((e.path(), rest.split('.').map(str::to_string).collect()));
         }
     }
     folders.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.1.cmp(&b.1)));
