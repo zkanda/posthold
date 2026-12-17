@@ -11,7 +11,7 @@ use crate::{
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
     dns::{self, Transport},
     paths, release,
-    stalwart::Stalwart,
+    stalwart::{self, Stalwart},
     system,
 };
 use registry::schema::{
@@ -546,7 +546,7 @@ fn stalwart_certificate(cfg: &Config, s: &Stalwart) -> Result<()> {
     };
     // The pin for the new account first, so the first order is not refused by CAA.
     caa(cfg)?;
-    let acme_provider_id: registry::schema::prelude::Id = serde_json::from_str(&json!(provider_id).to_string()).map_err(|e| e.to_string())?;
+    let acme_provider_id = stalwart::id(&provider_id)?;
     let automatic = CertificateManagement::Automatic(CertificateManagementProperties { acme_provider_id, subject_alternative_names: Default::default() });
     s.update("Domain", &domain.id, json!({ "certificateManagement": automatic }))?;
     println!("stalwart: {zone}: certificates ordered automatically; {host}'s follows within minutes");
@@ -566,7 +566,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
         .find(|o| matches!(&o.value, DnsServer::Tsig(t) if t.key_name == "stalwart"))
         .map(|o| o.id.clone())
         .ok_or("stalwart: no TSIG DnsServer for Knot (bootstrap did not complete)")?;
-    let dns_id_typed: registry::schema::prelude::Id = serde_json::from_str(&json!(dns_id).to_string()).map_err(|e| e.to_string())?;
+    let dns_id_typed = stalwart::id(&dns_id)?;
     let domains = s.get::<Domain>("Domain")?;
     for want in &cfg.domains {
         let automatic = wanted_dns(dns_id_typed.clone());
@@ -594,7 +594,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
     let lists = s.get::<MailingList>("MailingList")?;
     for zone in &cfg.domains {
         let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
-        let domain_id: registry::schema::prelude::Id = serde_json::from_str(&json!(domain.id).to_string()).map_err(|e| e.to_string())?;
+        let domain_id = stalwart::id(&domain.id)?;
         let want: registry::schema::prelude::Map<String> = registry::schema::prelude::Map::new(vec![cfg.admin_email.to_string()]);
         match lists.iter().find(|l| l.value.name == POSTMASTER && l.value.domain_id == domain_id) {
             None => {
@@ -1260,7 +1260,7 @@ mod tests {
     use registry::schema::enums::DnsRecordType;
 
     fn id(s: &str) -> registry::schema::prelude::Id {
-        serde_json::from_str(&format!("{s:?}")).unwrap()
+        crate::stalwart::id(s).unwrap()
     }
 
     #[test]

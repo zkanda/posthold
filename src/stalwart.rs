@@ -204,6 +204,17 @@ impl Stalwart {
 /// that includes them is refused ("Cannot modify server set property").
 const SERVER_SET: [&str; 2] = ["createdAt", "credentialId"];
 
+/// A registry id from the string JMAP carries it as. The one conversion.
+/// Through JSON text: `Id` deserializes only from borrowed input.
+pub fn id(s: &str) -> Result<registry::schema::prelude::Id> {
+    serde_json::from_str(&Value::String(s.to_string()).to_string()).map_err(|e| format!("invalid Stalwart id {s:?}: {e}"))
+}
+
+/// The string JMAP carries a registry id as.
+pub fn id_str(id: &registry::schema::prelude::Id) -> String {
+    serde_json::to_value(id).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
 fn strip_server_set(v: &mut Value) {
     match v {
         Value::Object(m) => {
@@ -219,4 +230,14 @@ fn strip_server_set(v: &mut Value) {
 fn unknown_keys(wire: &Value, typed: &Value) -> Vec<String> {
     let (Some(w), Some(t)) = (wire.as_object(), typed.as_object()) else { return vec![] };
     w.keys().filter(|k| *k != "id" && !t.contains_key(*k)).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_round_trip() {
+        assert_eq!(id_str(&id("b").unwrap()), "b");
+    }
 }

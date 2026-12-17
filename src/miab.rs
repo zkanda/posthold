@@ -8,7 +8,7 @@
 //! and writes it through the same typed Stalwart interface as `posthold apply`.
 //! Passwords move as hashes: users keep their passwords, Posthold never sees them.
 
-use crate::{config::Config, stalwart::Stalwart};
+use crate::{config::Config, stalwart::{Stalwart, id, id_str}};
 use registry::{
     schema::structs::{Account, Credential, Domain, EmailAlias, MailingList, PasswordCredential, UserAccount, UserRoles},
     types::{list::List, map::Map},
@@ -405,14 +405,6 @@ fn domain_of(addr: &str) -> &str {
 
 fn split(addr: &str) -> (&str, &str) {
     addr.rsplit_once('@').unwrap_or((addr, ""))
-}
-
-fn id<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
-    serde_json::from_str(&json!(s).to_string()).map_err(|e| format!("invalid id {s}: {e}"))
-}
-
-fn id_str<T: serde::Serialize>(id: &T) -> String {
-    serde_json::to_value(id).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// UTC RFC 3339 timestamp from a file time (falls back to the epoch).
