@@ -158,6 +158,23 @@ pub struct Record {
 
 // ---------- control socket ----------
 
+/// One line of `knotc zone-read`: `[zone.] owner. ttl TYPE rdata...`.
+struct ZoneLine {
+    /// Lowercase, without the trailing dot.
+    owner: String,
+    rtype: String,
+    /// As Knot prints it; compared with `Rdata::text`.
+    rdata: String,
+}
+
+impl ZoneLine {
+    fn parse(line: &str) -> Option<ZoneLine> {
+        let mut it = line.splitn(5, ' ');
+        let (_, owner, _, rtype, rdata) = (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
+        Some(ZoneLine { owner: owner.trim_end_matches('.').to_ascii_lowercase(), rtype: rtype.to_string(), rdata: rdata.trim().to_string() })
+    }
+}
+
 /// An open zone transaction; see `Knot::edit`. Owners are names without the
 /// trailing dot, and may have `_` labels.
 pub struct Txn<'a> {
@@ -246,15 +263,7 @@ impl Knot {
 
     /// The rdata texts of one RRset, as Knot serves them.
     pub fn rrset(&self, zone: &Fqdn, owner: &str, rtype: &str) -> BTreeSet<String> {
-        let Ok(out) = self.knotc(&["zone-read", zone.as_str(), &format!("{owner}."), rtype]) else { return BTreeSet::new() };
-        out.lines()
-            .filter_map(|l| {
-                // [zone.] owner. ttl TYPE rdata...
-                let mut it = l.splitn(5, ' ');
-                let (_, _, _, t, rdata) = (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
-                (t == rtype).then(|| rdata.trim().to_string())
-            })
-            .collect()
+        self.read(zone, Some(owner), Some(rtype)).into_iter().map(|l| l.rdata).collect()
     }
 
     /// Makes Posthold's own RRsets in `zone` exactly `records`, in one transaction.
@@ -297,15 +306,22 @@ impl Knot {
 
     /// Owners of every `rtype` RRset in `zone`, without the trailing dot.
     pub fn owners(&self, zone: &Fqdn, rtype: &str) -> BTreeSet<String> {
-        let Ok(out) = self.knotc(&["zone-read", zone.as_str()]) else { return BTreeSet::new() };
-        out.lines()
-            .filter_map(|l| {
-                // [zone.] owner. ttl TYPE rdata...
-                let mut it = l.split(' ');
-                let (_, owner, _, t) = (it.next()?, it.next()?, it.next()?, it.next()?);
-                (t == rtype).then(|| owner.trim_end_matches('.').to_ascii_lowercase())
-            })
-            .collect()
+        self.read(zone, None, Some(rtype)).into_iter().map(|l| l.owner).collect()
+    }
+
+    /// `zone-read` of a zone, an owner or one RRset, parsed. The one reader of
+    /// Knot's zone text; empty when Knot has no such zone or records.
+    fn read(&self, zone: &Fqdn, owner: Option<&str>, rtype: Option<&str>) -> Vec<ZoneLine> {
+        // `zone-read` takes a type only after an owner; without one, read the
+        // whole zone and filter.
+        let owner = owner.map(|o| format!("{o}."));
+        let mut args = vec!["zone-read", zone.as_str()];
+        if let Some(o) = &owner {
+            args.push(o);
+            args.extend(rtype);
+        }
+        let Ok(out) = self.knotc(&args) else { return Vec::new() };
+        out.lines().filter_map(ZoneLine::parse).filter(|l| rtype.is_none_or(|t| l.rtype == t)).collect()
     }
 
     /// Sets one TXT RRset to `value`, replacing it, in its own transaction.
@@ -369,6 +385,14 @@ fn listening(ipv6: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_lines() {
+        let l = ZoneLine::parse("[example.org.] Example.org. 3600 TXT \"v=spf1 mx -all\" \"two words\"").unwrap();
+        assert_eq!((l.owner.as_str(), l.rtype.as_str()), ("example.org", "TXT"));
+        assert_eq!(l.rdata, "\"v=spf1 mx -all\" \"two words\"");
+        assert!(ZoneLine::parse("OK").is_none());
+    }
 
     #[test]
     fn server_section_ignores_comments_and_other_blocks() {

@@ -27,17 +27,15 @@ Read `docs/design.md` before changing behavior. The README is for operators.
   - `knot::Rdata`: record data to `knotc` arguments and to Knot's text
   - `web::routes(&Config)`: the routing table for `apply`, `check` and `serve`
   - `KnotConf::render`: `knot.conf`
+  - `Knot::read`: Knot's zone text
+  - `stalwart::id` and `id_str`: Stalwart's registry ids
   - `apply::own_records`: the records Posthold publishes for itself
   - `apply::stalwart_intended`: the records Stalwart publishes
 - **Typed state files.** Files Posthold keeps for itself hold serde values,
   not tuples of strings.
-- **Known gaps:**
+- **Known gap:**
   - `report.rs` re-parses the lines `check` prints. `check` should return
     typed results, which the panel's status page needs too.
-  - Stalwart ids are converted three ways (`miab.rs`'s `id`, a test helper,
-    inline round trips in `apply.rs`); there should be one `stalwart::id`.
-  - `Knot::rrset` and `Knot::owners` each parse `zone-read` lines; there
-    should be one line parser.
 
 ### One way of doing things
 
