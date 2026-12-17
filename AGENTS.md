@@ -3,7 +3,9 @@
 Posthold is one Rust binary that turns a fresh Debian 13 server into a mail
 host: Stalwart for mail, Knot for DNS, `posthold serve` on ports 443 and 80.
 
-Read `docs/design.md` before changing behavior. The README is for operators.
+Read `docs/design.md` before changing behavior. The README is for people
+deciding whether to use Posthold; `docs/guide.md` is for operators. Update the
+guide in the same PR as the behavior it describes.
 
 ## Principles
 
@@ -72,6 +74,36 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
   workflow refuses unformatted code.
 - rustls runs on aws-lc-rs everywhere; `main()` installs the provider first.
 - No Python in the product. `tests/make_miab_fixture.py` is test tooling only.
+
+## Code map
+
+- `src/main.rs`: the command line
+- `src/install.rs`: the install steps and Stalwart bootstrap
+- `src/apply.rs`: `apply` and `check`
+- `src/config.rs`: `Config`, the typed `posthold.toml`
+- `src/findings.rs`: `check`'s typed results, for the CLI, the nightly mail and the panel
+- `src/report.rs`: `posthold report`, the nightly status mail
+- `src/stalwart.rs`: JMAP registry client over Stalwart's own `registry` crate (tag v1.3.0)
+- `src/knot.rs`: typed `knot.conf` and control-socket record transactions
+- `src/records.rs`: custom DNS records, the `[[record]]` tables
+- `src/dns.rs`: a minimal DNS client for install's and `check`'s lookups
+- `src/blocklist.rs`: `check`'s blocklist lookups
+- `src/firewall.rs`: the nftables ruleset
+- `src/system.rs`: checked wrappers around commands, files and services
+- `src/release.rs`, `src/paths.rs`: pinned versions and the fixed file layout
+- `src/backup.rs`: `backup`, `backup setup` and `restore`
+- `src/s3.rs`: the bucket's object lock, lifecycle and retention calls
+- `src/rustic_s3.rs`: the off-site repository's storage: S3 through OpenDAL, with only S3 compiled in
+- `src/web.rs`: `Routes`, the typed table of which name goes where on port 443
+- `src/serve/`: `posthold serve`: name routing, the passthrough to Stalwart, websites, redirects, the panel's HTTP side, and `check`'s probes
+- `src/panel.rs`: the panel's sign-in, its queue to root, and the saved check
+- `src/acme.rs`: Let's Encrypt certificates by DNS-01 through Knot
+- `src/miab.rs`: Mail-in-a-Box migration (users, aliases, Maildir, Nextcloud DAV)
+- `templates/panel/`, `assets/`: the panel's pages, stylesheet and fonts
+- `tests/bed/`: the end-to-end test bed; `tests/make_miab_fixture.py` builds a synthetic Mail-in-a-Box data directory
+- `site/`: the posthold.org home page, served by Posthold as a website (`site/README.md`)
+
+Builds with Rust 1.98 or newer (required by Stalwart's crates).
 
 ## User-facing text
 
