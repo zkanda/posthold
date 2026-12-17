@@ -66,6 +66,19 @@ impl Stalwart {
         .map(|_| ())
     }
 
+    /// The JMAP session of the signed-in account: its mail account id and its username.
+    pub fn mail_account(&self) -> Result<(String, String)> {
+        let session: Value = self.agent.get(&format!("{}/jmap/session", self.base))
+            .set("Authorization", &self.auth)
+            .call()
+            .map_err(|e| format!("JMAP session: {e}"))?
+            .into_json()
+            .map_err(|e| format!("JMAP session is not JSON: {e}"))?;
+        let account = session["primaryAccounts"]["urn:ietf:params:jmap:mail"].as_str().ok_or("JMAP session: no mail account")?;
+        let username = session["username"].as_str().ok_or("JMAP session: no username")?;
+        Ok((account.to_string(), username.to_string()))
+    }
+
     /// Uploads a blob into `account` and returns its blob id.
     pub fn upload(&self, account: &str, content_type: &str, bytes: &[u8]) -> Result<String> {
         let resp: Value = self.agent.post(&format!("{}/jmap/upload/{account}/", self.base))

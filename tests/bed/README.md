@@ -59,6 +59,7 @@ Stop the old server before restoring. fakenet sends `example.test` to both .10 a
 ## Known limits
 
 - **Stalwart's own certificate can't be tested here.** Its bootstrap always uses Let's Encrypt production, which refuses the `.test` contact address. So Stalwart ends up with no ACME provider and no certificate. `check`, and so `install`, therefore fails with `stalwart: mail.example.test has no trusted certificate`; that line is expected here. Websites get their certificates from Pebble.
+- **Mail to other domains stays queued.** Stalwart validates DNSSEC from the real root, which proves that fakenet's `.test` names don't exist. So `posthold report`'s mail is queued but never delivered; look for `queue.authenticated-message-queued` in Stalwart's log, and for the copy in the admin account's Sent mailbox.
 - **Pebble doesn't check CAA.** CAA mistakes show only against real Let's Encrypt.
 - **The host can't reach the containers' addresses under rootless podman.** Probe from inside a container:
 

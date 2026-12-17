@@ -124,6 +124,7 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 | `posthold backup setup` | Adds the S3 bucket with object lock, then backs up |
 | `posthold serve` | The daemon on ports 443 and 80, run by systemd |
 | `posthold renew` | Orders due website certificates and refreshes CAA; an hourly timer runs it |
+| `posthold report` | Mails `check`'s problems to `admin_email` when they changed; a nightly timer runs it |
 | `posthold migrate <dir>` | Imports a Mail-in-a-Box data directory |
 
 Upgrades move the whole server from one release to the next. A Posthold release pins exactly one Stalwart version (see the typing model), so upgrading Stalwart separately is unsupported.
@@ -227,7 +228,9 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 
 ### Status checks
 
-`posthold check` runs on demand. It prints one line per check, `ok`, `FAIL`, `warn`, `wait` or `info`, followed by the component and, for a failure, the fix; it exits non-zero when any check fails. Planned: a nightly systemd timer that emails failures to `admin_email` through the server's own SMTP, as Mail-in-a-Box's daily status mail does, and the same results in the panel.
+`posthold check` runs on demand. It prints one line per check, `ok`, `FAIL`, `warn`, `wait` or `info`, followed by the component and, for a failure, the fix; it exits non-zero when any check fails.
+
+`posthold report` runs it every night at 04:30, after the backup window, from `posthold-report.timer`. It mails `admin_email` when the problems (`FAIL`, `warn` and `error:` lines) differ from the last report it mailed, numbers ignored, and lists only those lines; it mails once more with an all-clear when they are gone; unchanged days send nothing, as with Mail-in-a-Box's status mail. The mail goes through Stalwart over JMAP as Posthold's administrator, from that account's address, so it is DKIM-signed and kept in its Sent mailbox. The state is written only after Stalwart accepts the mail, so a failed send is retried the next night. Planned: the same results in the panel.
 
 | Check | Fails when | State |
 | --- | --- | --- |
