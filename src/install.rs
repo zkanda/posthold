@@ -414,8 +414,7 @@ fn handoff(cfg: &Config) -> Result<()> {
     // Stalwart publishes its records to Knot shortly after it starts.
     let s = Stalwart::local()?;
     let published = system::wait_for("Stalwart's DNS records in Knot", 120, || {
-        let missing: usize =
-            apply::dns_status(cfg, &s)?.iter().map(|(_, missing, total)| if *total == 0 { 1 } else { missing.len() }).sum();
+        let missing: usize = apply::dns_status(cfg, &s)?.iter().map(|d| if d.intended.is_empty() { 1 } else { d.missing.len() }).sum();
         if missing == 0 { Ok(()) } else { Err(format!("{missing} RRsets not served yet")) }
     });
     if let Err(e) = published {

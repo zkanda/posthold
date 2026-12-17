@@ -408,7 +408,7 @@ Admins sign in through Stalwart, which is an OAuth/OpenID Connect provider; the 
 
 The panel edits `posthold.toml` and runs `apply`, with the same parsing and checks as the CLI. Editing by hand and editing in the panel change the same file. The binary renders the pages as HTML, so a release stays one static file with no Node or Python build.
 
-**Built so far: sign-in and the status page.** DNS records, websites and backups come next; see DNS, Websites and Backups pages below.
+**Built so far: sign-in, the status page and the DNS records page.** Websites and backups come next; see DNS, Websites and Backups pages below.
 
 - **Sign-in.** `apply` registers the panel in Stalwart's registry as OAuth client `posthold-panel`: a public client (PKCE, no secret), redirect `https://admin.<primary domain>/signin/done`, scopes `full`, grant type authorization code. Stalwart's own login page asks for the password, the second factor and, the first time, consent. The panel redeems the code at Stalwart's loopback listener, then asks for `x:SystemSettings/get` with the user's token. Only administrators may read it, and only with the `full` scope, which Stalwart grants only to registered clients. Then the panel drops the token without revoking it. The token never leaves the server and expires within the hour (Stalwart's default), and revoking it would delete Stalwart's record of the user's consent, so Stalwart would ask for it at every sign-in. Consent is remembered for 30 days after the last sign-in, as for Stalwart's own web interface. Refused sign-ins are logged with the reason. Stalwart's userinfo carries no role, so this call is the admin check.
 - **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
@@ -492,9 +492,10 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 
 **2. DNS records page.**
 
-- **Tabs.** Status, DNS records, Websites, Backups, under the header. They come with this page, so no tab links to a page that does not exist yet.
-- **Your records:** one domain at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form has the same fields and types as `[[record]]` tables. Its errors are `records::validate`'s own, in the form, so the panel and `apply` refuse the same things. No Edit: delete, then add.
-- **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each. `serve` can't ask Stalwart, so `check` saves them per zone in `check.json`, typed, beside the findings; the page says when they were read.
+- **Tabs.** Status and DNS records under the header; Websites and Backups join when their pages exist, so no tab links to a page that does not.
+- **Your records:** one zone at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form builds the record through the same serde types as a `[[record]]` table, then asks `Request::refused`: the same edit and `Config::validate` that root runs, on a copy. So the panel and `apply` refuse the same things, in the form, with the admin's input kept. Priority, weight and port show only for MX and SRV, by CSS `:has()`. Stalwart's own conflicts are only known to root: those come back as the change's result. No Edit: delete, then add.
+- **Latest change:** the newest add or delete in the zone, from `results.json`, done or with its error. While a request runs, the forms are disabled and the page refreshes; a form posted meanwhile, from a page opened earlier, is refused with the reason, not dropped.
+- **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each, as Knot serves them, less any value a `[[record]]` asks for (a custom TXT can share Stalwart's RRset at the apex). `serve` can't ask Stalwart or Knot, so `check` saves them per zone in `check.json` (`Report.managed`) beside the findings; the page says when they were read. An RRset Knot does not serve yet shows as such.
 
 **3. Websites page.**
 

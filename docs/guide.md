@@ -80,14 +80,19 @@ password; the panel never sees it.
   that fixes it; then what is still waiting, the DS record for your
   registrar, and every passing check by area. It follows the system's light
   or dark setting.
+- **DNS records:** your own records for each domain, to add and delete,
+  and the records Posthold and Stalwart keep for you, read only. A change
+  is saved to `posthold.toml` and applied at once; if `apply` fails, the
+  file and the server go back as they were, and the page says why. A name
+  and type Posthold or Stalwart uses is refused, as is the panel's own name.
 - **Webmail, Users, Account:** links to Stalwart's webmail, its
   administration (users, aliases, quotas) and your own account.
 
 ![The status page in dark mode, with every check passing](screenshots/status-clear-dark.png)
 
 A sign-in lasts 12 hours. The panel runs as an unprivileged part of
-`posthold serve`: it asks root to run a check through a queue, and changes
-nothing itself.
+`posthold serve`: it asks root to run checks and changes through a queue,
+and changes nothing itself.
 
 ## Websites
 

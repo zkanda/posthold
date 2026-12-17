@@ -65,24 +65,44 @@ impl Request {
         }
     }
 
+    /// The change to `posthold.toml` this request makes, if it makes one.
+    fn edit(&self, cfg: &mut Config) -> Option<Result<()>> {
+        Some(match self {
+            Request::AddRecord { record } => add_record(cfg, record),
+            Request::RemoveRecord { record } => match cfg.records.iter().position(|r| r == record) {
+                Some(at) => {
+                    cfg.records.remove(at);
+                    Ok(())
+                }
+                None => Err(format!("{record} is not in posthold.toml")),
+            },
+            Request::SetLocalBackup { on } => {
+                cfg.backup.local = *on;
+                Ok(())
+            }
+            Request::Check | Request::Renew | Request::Backup => return None,
+        })
+    }
+
+    /// Why root would refuse this change to `cfg` before applying it: the
+    /// same edit and validation, on a copy. The panel's forms ask first, so
+    /// a refusal shows in the form instead of after a trip through the queue.
+    pub fn refused(&self, cfg: &Config) -> Option<String> {
+        let mut copy = cfg.clone();
+        match self.edit(&mut copy)? {
+            Ok(()) => copy.validate().err(),
+            Err(e) => Some(e),
+        }
+    }
+
     /// Runs one request other than a check; `Ok` when it did what it says.
     fn run(&self) -> Result<()> {
         match self {
-            Request::Check => Ok(()),
-            Request::AddRecord { record } => change_config(|cfg| add_record(cfg, record)),
-            Request::RemoveRecord { record } => change_config(|cfg| {
-                let at = cfg.records.iter().position(|r| r == record).ok_or_else(|| format!("{record} is not in posthold.toml"))?;
-                cfg.records.remove(at);
-                Ok(())
-            }),
-            Request::SetLocalBackup { on } => change_config(|cfg| {
-                cfg.backup.local = *on;
-                Ok(())
-            }),
             // The timers' own services: one code path, one journal, and a
             // run the timer started meanwhile is joined, not doubled.
             Request::Renew => system::systemctl(&["start", "posthold-renew.service"]),
             Request::Backup => system::systemctl(&["start", "posthold-backup.service"]),
+            _ => change_config(|cfg| self.edit(cfg).unwrap_or(Ok(()))),
         }
     }
 }

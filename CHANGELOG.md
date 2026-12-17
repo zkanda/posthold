@@ -10,12 +10,17 @@ request renames that section to the new version.
 ### Added
 - `posthold upgrade`: backs up, installs the newest release and runs `apply`.
 - A home page for posthold.org.
+- The panel's DNS records page: add and delete your own records for each domain, and see the ones Posthold and Stalwart keep. A change is saved to `posthold.toml` and applied at once; if `apply` fails, both go back as they were.
+- Tabs in the panel, between Status and DNS records.
 
 ### Changed
 - `apply` installs the Stalwart version the release pins, and restarts Stalwart when it replaces it. Before, only `install` did.
 - A repeat `posthold migrate` skips what an earlier run imported: users, lists, and messages already in the same mailbox.
 - `migrate` leaves out Nextcloud's system address book, which held no one's contacts.
 - `backup setup` restarts `posthold serve` itself after saving `posthold.toml`.
+- Saving `posthold.toml` (`backup setup`, `restore`, the panel) keeps your comments and changes only what differs. Before, it rewrote the whole file.
+- The Status page says what the panel is running, such as "Backing up…", not only a check.
+- `check` saves the records Posthold and Stalwart keep, for the DNS records page.
 - The README is for newcomers; the operator's detail moved to `docs/guide.md`.
 
 ### Security

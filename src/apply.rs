@@ -8,7 +8,7 @@ use crate::{
     acme, backup,
     config::{Config, Fqdn},
     dns::{self, Transport},
-    findings::{Fix, Level, Report},
+    findings::{Fix, Keeper, Level, Managed, Report},
     firewall::Ruleset,
     install,
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
@@ -1278,7 +1278,8 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
             )
             .fix(Fix::run("posthold apply"));
     }
-    for (name, missing, total) in dns_status(cfg, &s)? {
+    for StalwartDns { zone: name, intended, missing } in dns_status(cfg, &s)? {
+        let total = intended.len();
         r.check(missing.is_empty(), "dns", format!("{name}: {} of {total} RRsets Stalwart intends are served{}", total - missing.len(), if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) }))
             .help(format!("Some of {name}'s mail records are missing"), "Records Stalwart needs for mail, such as MX, SPF or DKIM, are not served. Mail to or from this domain may fail or land in spam.")
             .fix(Fix::run("posthold apply"));
@@ -1320,6 +1321,7 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
                 r.check(false, "dns", format!("{name} CAA: {e}"));
             }
         }
+        r.managed.extend(managed(cfg, &name, &intended));
         match Knot.ds(&name) {
             Some(ds) => r.ds(name.as_str(), &ds),
             None => {
@@ -1700,20 +1702,58 @@ fn custom_records(cfg: &Config) -> Result<()> {
     crate::records::apply(cfg)
 }
 
-/// For each hosted domain: the RRsets Stalwart publishes that Knot does not serve, and the total.
-/// Stalwart's zone file lists every record type; only those in `publishRecords` count.
-pub fn dns_status(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<String>, usize)>> {
+/// A zone's RRsets Stalwart publishes, and those Knot does not serve.
+pub struct StalwartDns {
+    pub zone: Fqdn,
+    pub intended: Vec<Rrset>,
+    /// `owner type`, for messages.
+    pub missing: Vec<String>,
+}
+
+/// [`StalwartDns`] for each zone. Stalwart's zone file lists every record
+/// type; only those in `publishRecords` count.
+pub fn dns_status(cfg: &Config, s: &Stalwart) -> Result<Vec<StalwartDns>> {
     let mut out = Vec::new();
     for (name, intended) in stalwart_intended(cfg, s)? {
-        let total = intended.len();
         let missing = intended
-            .into_iter()
+            .iter()
             .filter(|(owner, rtype)| Knot.rrset(&name, owner, rtype).is_empty())
             .map(|(owner, rtype)| format!("{owner} {rtype}"))
             .collect();
-        out.push((name, missing, total));
+        out.push(StalwartDns { zone: name, intended, missing });
     }
     Ok(out)
+}
+
+/// The RRsets the DNS page lists as kept for the admin, as Knot serves
+/// them: Posthold's (its own records and the CAA), then Stalwart's.
+fn managed(cfg: &Config, zone: &Fqdn, intended: &[Rrset]) -> Vec<Managed> {
+    let mut ours: Vec<Rrset> = own_records(cfg, zone)
+        .iter()
+        .filter(|r| !matches!(r.rdata, Rdata::Soa { .. }))
+        .map(|r| (r.owner.to_string(), r.rdata.rtype().to_string()))
+        .chain([(zone.to_string(), "CAA".to_string())])
+        .collect();
+    ours.sort();
+    ours.dedup();
+    let entry = |(name, rtype): &Rrset, by| Managed {
+        zone: zone.to_string(),
+        name: name.clone(),
+        rtype: rtype.clone(),
+        values: without_custom(cfg, name, rtype, Knot.rrset(zone, name, rtype)),
+        by,
+    };
+    let theirs = intended.iter().filter(|r| !ours.contains(r)).map(|r| entry(r, Keeper::Stalwart));
+    ours.iter().map(|r| entry(r, Keeper::Posthold)).chain(theirs).collect()
+}
+
+/// `served` without the values `[[record]]` asks for at `name` and `rtype`:
+/// a custom TXT can share an RRset with Stalwart's SPF, and it is the
+/// admin's, listed under their records, not kept for them.
+fn without_custom(cfg: &Config, name: &str, rtype: &str, served: std::collections::BTreeSet<String>) -> Vec<String> {
+    let custom: Vec<String> =
+        cfg.records.iter().filter(|r| r.name.as_str() == name && r.data.rtype() == rtype).map(|r| r.data.rdata().text()).collect();
+    served.into_iter().filter(|v| !custom.contains(v)).collect()
 }
 
 fn in_zone(owner: &str, zone: &str) -> bool {
@@ -1765,6 +1805,16 @@ fn intended_rrsets(zone_file: &str) -> Vec<Rrset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_leaves_out_the_admins_own_values() {
+        let records = "\n[[record]]\nname = \"example.com\"\ntype = \"TXT\"\nvalue = \"verify=1\"\n";
+        let cfg: Config = toml::from_str(&format!("{}{records}", include_str!("../posthold.example.toml"))).unwrap();
+        let served: std::collections::BTreeSet<String> = ["\"verify=1\"", "\"v=spf1 mx -all\""].map(String::from).into();
+        assert_eq!(without_custom(&cfg, "example.com", "TXT", served.clone()), ["\"v=spf1 mx -all\""]);
+        assert_eq!(without_custom(&cfg, "example.org", "TXT", served.clone()).len(), 2);
+        assert_eq!(without_custom(&cfg, "example.com", "MX", served).len(), 2);
+    }
 
     #[test]
     fn bucket_problems_by_kind() {

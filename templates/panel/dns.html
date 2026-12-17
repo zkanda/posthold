@@ -1,0 +1,116 @@
+{% extends "panel/layout.html" %}
+{% block head %}{% if let Some(_) = running %}<meta http-equiv="refresh" content="3; url={{ here }}">{% endif %}{% endblock %}
+{% block title %}DNS records{% endblock %}
+{% block nav %}
+{% include "panel/account.html" %}
+{% endblock %}
+{% block tabs %}{% let tab = "dns" %}{% include "panel/tabs.html" %}{% endblock %}
+{% block main %}
+<div class="dns-head">
+  <div>
+    <h1>DNS records</h1>
+    <p class="section-note">Your own records, served by Knot next to the ones Posthold and Stalwart keep.</p>
+  </div>
+  {% if zones.len() > 1 %}
+  <nav class="zones" aria-label="Domain">
+    {% for z in zones %}<a class="zone" href="/dns?domain={{ z.name }}"{% if z.current %} aria-current="page"{% endif %}>{{ z.name }}</a>{% endfor %}
+  </nav>
+  {% endif %}
+</div>
+
+{% if let Some(refused) = refused %}
+<p class="notice notice-fail" role="alert">{{ refused }}</p>
+{% endif %}
+{% if let Some(doing) = running %}
+<p class="notice notice-wait" role="status">{{ doing }} This page updates when it is done.</p>
+{% else if let Some(last) = last %}
+<p class="notice{% if last.ok %} notice-ok{% else %} notice-fail{% endif %}" role="status">{{ last.text }}</p>
+{% endif %}
+
+<section class="section" aria-labelledby="yours">
+  <h2 id="yours">Your records</h2>
+  <div class="card table-card">
+    {% if records.is_empty() %}
+    <p class="table-empty">No records of your own in {{ zone }} yet.</p>
+    {% else %}
+    <table class="table">
+      <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Value</th><th scope="col">TTL</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+      <tbody>
+        {% for r in records %}
+        <tr>
+          <th scope="row"><code>{{ r.name }}</code></th>
+          <td>{{ r.rtype }}</td>
+          <td class="table-value"><code>{{ r.value }}</code></td>
+          <td>{{ r.ttl }}</td>
+          <td class="table-action">
+            <form method="post" action="/dns/remove">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="record" value="{{ r.json }}">
+              <button class="button button-quiet"{% if running.is_some() %} disabled{% endif %}>Delete<span class="visually-hidden"> {{ r.name }} {{ r.rtype }}</span></button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    <form class="add" method="post" action="/dns/add">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="zone" value="{{ zone }}">
+      <h3 class="add-title">Add a record</h3>
+      {% if let Some(error) = error %}<p class="add-error" id="add-error" role="alert">{{ error }}</p>{% endif %}
+      <div class="add-fields">
+        <label class="field field-name"><span class="field-label">Name</span>
+          <span class="field-suffixed"><input name="name" value="{{ form.name }}" placeholder="blog" autocomplete="off" spellcheck="false"{% if error.is_some() %} aria-describedby="add-error"{% endif %}><span class="field-suffix">.{{ zone }}</span></span>
+        </label>
+        <label class="field"><span class="field-label">Type</span>
+          <select name="type">
+            {% for t in types %}<option value="{{ t }}"{% if *t == form.rtype %} selected{% endif %}>{{ t }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field field-value"><span class="field-label">Value</span>
+          <input name="value" value="{{ form.value }}" placeholder="203.0.113.10" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field field-number field-mx field-srv"><span class="field-label">Priority</span>
+          <input name="priority" value="{{ form.priority }}" inputmode="numeric" placeholder="10">
+        </label>
+        <label class="field field-number field-srv"><span class="field-label">Weight</span>
+          <input name="weight" value="{{ form.weight }}" inputmode="numeric" placeholder="5">
+        </label>
+        <label class="field field-number field-srv"><span class="field-label">Port</span>
+          <input name="port" value="{{ form.port }}" inputmode="numeric" placeholder="443">
+        </label>
+        <label class="field"><span class="field-label">TTL</span>
+          <select name="ttl">
+            {% for (secs, label) in ttls %}<option value="{{ secs }}"{% if *secs == form.ttl %} selected{% endif %}>{{ label }}</option>{% endfor %}
+          </select>
+        </label>
+        <button class="button button-primary"{% if running.is_some() %} disabled{% endif %}>Add record</button>
+      </div>
+      <p class="section-note">Leave the name empty for {{ zone }} itself. A name and type Posthold or Stalwart already uses is refused, so a record of yours can't break mail or the panel.</p>
+    </form>
+  </div>
+</section>
+
+<section class="section" aria-labelledby="managed">
+  <div><h2 id="managed">Managed for you</h2><p class="section-note">{{ managed_note }}</p></div>
+  {% if !managed.is_empty() %}
+  <div class="card table-card">
+    <table class="table">
+      <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Value</th><th scope="col">Kept by</th></tr></thead>
+      <tbody>
+        {% for m in managed %}
+        <tr>
+          <th scope="row"><code>{{ m.name }}</code></th>
+          <td>{{ m.rtype }}</td>
+          <td class="table-value">{% if m.values.is_empty() %}<span class="table-missing">Not served yet</span>{% else %}{% for v in m.values %}<code class="table-line">{{ v }}</code>{% endfor %}{% endif %}</td>
+          <td>{{ m.by }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}
