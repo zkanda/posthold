@@ -29,7 +29,8 @@ use crate::{
     stalwart::Stalwart,
     system::{self, ROOT},
 };
-use rustic_backend::BackendOptions;
+use crate::rustic_s3::S3Repo;
+use rustic_backend::local::LocalBackend;
 use rustic_core::{
     BackupOptions, ConfigOptions, Credentials, KeepOptions, KeyOptions, LocalDestination, LsOptions, OpenStatus, PathList, PruneOptions,
     PrunePlan, Repository, RepositoryBackends, RepositoryOptions, RestoreOptions, SnapshotOptions,
@@ -37,7 +38,7 @@ use rustic_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path};
+use std::{path::Path, sync::Arc};
 
 /// Kept snapshots: one a day for a week, one a week for a month, one a month for a year.
 const KEEP_DAILY: i32 = 7;
@@ -120,24 +121,10 @@ impl Store<'_> {
 
     fn backends(&self, secrets: &BackupSecrets) -> Result<RepositoryBackends> {
         match self {
-            Store::Local(dir) => BackendOptions::default().repository(*dir).to_backends(),
+            Store::Local(dir) => LocalBackend::new(*dir, []).map(|be| RepositoryBackends::new(Arc::new(be), None)),
             Store::S3(target) => {
                 let (access, secret) = secrets.keys()?;
-                let options: BTreeMap<String, String> = [
-                    ("endpoint", target.endpoint.to_string()),
-                    ("region", target.region.clone()),
-                    ("bucket", target.bucket.to_string()),
-                    ("root", REPO_ROOT.to_string()),
-                    ("access_key_id", access.to_string()),
-                    ("secret_access_key", secret.to_string()),
-                    // Object lock refuses uploads without a checksum; Content-MD5
-                    // is the one every S3 implementation accepts.
-                    ("checksum_algorithm", "md5".to_string()),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect();
-                BackendOptions::default().repository("opendal:s3").options(options).to_backends()
+                S3Repo::new(target, REPO_ROOT, access, secret).map(|be| RepositoryBackends::new(Arc::new(be), None))
             }
         }
         .map_err(rustic_err("backup storage"))

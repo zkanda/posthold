@@ -206,6 +206,7 @@ posthold restore    # answer /srv/backup
 - `src/release.rs`, `src/paths.rs`: pinned versions and the fixed file layout
 - `src/backup.rs`: `backup`, `backup setup` and `restore`
 - `src/s3.rs`: the bucket's object lock, lifecycle and retention calls
+- `src/rustic_s3.rs`: the off-site repository's storage: S3 through OpenDAL, with only S3 compiled in
 - `src/web.rs`: `Routes`, the typed table of which name goes where on port 443
 - `src/serve/`: `posthold serve`: name routing, the passthrough to Stalwart, websites, redirects, and `check`'s probes
 - `src/acme.rs`: Let's Encrypt certificates by DNS-01 through Knot
