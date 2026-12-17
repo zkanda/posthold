@@ -130,8 +130,13 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
 - No model identifiers in repository files.
 - `docs/design.md` is the working copy of the design: update it in the same
   PR as the code it describes.
+- `CHANGELOG.md`: each PR that changes what an operator sees adds a line
+  under Unreleased, written for the person running the server. The
+  version-bump PR renames Unreleased to the version and date.
 - A release is a version-bump PR, then a `vX.Y.Z` tag that matches
   `Cargo.toml`. The workflow takes 12–16 minutes.
+  Its release notes are that version's CHANGELOG.md section; the workflow
+  refuses a tag without one.
 
 ## The server: mail.posthold.org
 
