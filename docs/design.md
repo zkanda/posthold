@@ -475,6 +475,8 @@ Website certificates come from Let’s Encrypt through DNS-01: Posthold writes t
 
 The daemon runs as root with only the capability to bind ports below 1024, and sees read-only copies of `posthold.toml`, the websites and the certificates; Stalwart’s and Knot’s data are hidden from it. `systemctl reload posthold-serve` rereads the configuration and certificates, and keeps the old state if that fails. Its unit names the Posthold version, so an upgrade restarts it.
 
+The unit mounts `posthold.toml` alone into a hidden `/etc/posthold`, because the folder also holds secrets. A mount keeps the file it was given: a save by Posthold or an editor writes a new file and renames it, and a reload would still read the old one. So `apply` compares the file with the one the daemon sees (through `/proc/<pid>/root`) and restarts it when they differ, and reloads it otherwise. `check` reports the same comparison.
+
 ## Migration from Mail-in-a-Box
 
 `posthold migrate` imports a Mail-in-a-Box data directory (`/home/user-data`) into a running Posthold server, through the same typed Stalwart interface as `posthold apply`. Users keep their passwords, because Stalwart verifies Mail-in-a-Box's SHA512-CRYPT hashes as they are. The source is either the live server's directory, copied with rsync, or a Mail-in-a-Box backup restored with duplicity and its `secret_key.txt`.

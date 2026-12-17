@@ -129,7 +129,8 @@ a site does not answer with its stored certificate.
 `posthold serve` runs as root with only the capability to bind ports below
 1024, and sees read-only copies of `posthold.toml`, the websites and the
 certificates; Stalwart's and Knot's data are hidden from it. `systemctl reload
-posthold-serve` rereads the configuration and certificates.
+posthold-serve` rereads the certificates. After a change to `posthold.toml`,
+run `posthold apply`: it restarts `posthold serve` so it reads the new file.
 
 ## Custom DNS records
 

@@ -958,6 +958,9 @@ pub fn web(cfg: &Config) -> Result<()> {
         system::systemctl(&["enable", "posthold-serve"])?;
         system::systemctl(&["restart", "posthold-serve"])?;
         println!("web: posthold serve {} on ports 443 and 80", if active { "restarted" } else { "started" });
+    } else if !serve_reads_current_config() {
+        system::systemctl(&["restart", "posthold-serve"])?;
+        println!("web: posthold serve restarted to read the changed {}", paths::CONFIG);
     } else {
         // Routes and certificates may have changed: a reload is cheap.
         system::systemctl(&["reload", "posthold-serve"])?;
@@ -970,6 +973,17 @@ pub fn web(cfg: &Config) -> Result<()> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     })
+}
+
+/// Whether the running `posthold serve` sees the same `posthold.toml` as
+/// root. Its unit mounts that one file into an otherwise hidden
+/// `/etc/posthold`, and a mount keeps the file it was given: once a save or
+/// an editor replaces the file, a reload reads the old one. Only a restart
+/// mounts the new one. `false` when it can't tell.
+fn serve_reads_current_config() -> bool {
+    let Ok(pid) = system::run("systemctl", &["show", "--property=MainPID", "--value", "posthold-serve"]) else { return false };
+    let seen = std::fs::read(format!("/proc/{}/root{}", pid.trim(), paths::CONFIG));
+    matches!((seen, std::fs::read(paths::CONFIG)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Orders missing or due certificates and says what happened.
@@ -1075,6 +1089,14 @@ fn check_web(cfg: &Config, r: &mut Report) {
     r.check(running, "web", "posthold serve running")
         .help("Port 443 is not answering", "posthold serve is stopped, so websites, webmail over HTTPS and this panel are down.")
         .fix(Fix::run("systemctl restart posthold-serve"));
+    if running {
+        r.check(serve_reads_current_config(), "web", format!("posthold serve reads the current {}", paths::CONFIG))
+            .help(
+                "The web server has old settings",
+                "It started before the last change to posthold.toml, so new websites and domains are not served yet.",
+            )
+            .fix(Fix::run("posthold apply"));
+    }
     r.check(
         system::run("systemctl", &["is-enabled", "--quiet", "posthold-renew.timer"]).is_ok(),
         "web",
