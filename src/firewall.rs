@@ -10,8 +10,9 @@ pub struct Ruleset {
     pub udp: Vec<u16>,
 }
 
-/// 25 SMTP, 53 DNS, 443 HTTPS (webmail, JMAP, DAV, ACME), 465 submission, 993 IMAP.
-pub const SERVICE_TCP: [u16; 5] = [25, 53, 443, 465, 993];
+/// 25 SMTP, 53 DNS, 80 redirects to HTTPS, 443 HTTPS (websites, and Stalwart's
+/// webmail, JMAP and DAV behind `posthold serve`), 465 submission, 993 IMAP.
+pub const SERVICE_TCP: [u16; 6] = [25, 53, 80, 443, 465, 993];
 pub const SERVICE_UDP: [u16; 1] = [53];
 
 impl Ruleset {

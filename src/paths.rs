@@ -51,3 +51,16 @@ pub const STAGED_KNOT: &str = "/var/lib/posthold/staging/knot/zones";
 pub const BACKUP_RESTORE: &str = "/var/lib/posthold/restore";
 pub const BACKUP_SERVICE: &str = "/etc/systemd/system/posthold-backup.service";
 pub const BACKUP_TIMER: &str = "/etc/systemd/system/posthold-backup.timer";
+
+/// Websites: one directory per hosted domain, uploaded over SFTP.
+pub const WWW_DIR: &str = "/var/lib/posthold/www";
+/// The websites' certificates: `<domain>.crt` (chain) and `<domain>.key`, root only.
+pub const CERTS_DIR: &str = "/var/lib/posthold/certs";
+/// The Let's Encrypt account Posthold orders the websites' certificates with.
+pub const ACME_ACCOUNT: &str = "/etc/posthold/acme-account.json";
+/// Stalwart's HTTPS listener, behind `posthold serve`. It trusts PROXY headers from loopback.
+pub const STALWART_HTTPS: &str = "127.0.0.1:8443";
+pub const SERVE_UNIT: &str = "/etc/systemd/system/posthold-serve.service";
+pub const RENEW_SERVICE: &str = "/etc/systemd/system/posthold-renew.service";
+pub const RENEW_TIMER: &str = "/etc/systemd/system/posthold-renew.timer";
+pub const STAGED_WWW: &str = "/var/lib/posthold/staging/posthold/www";

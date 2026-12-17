@@ -7,9 +7,12 @@
 //!   posthold backup setup         choose the S3 bucket; turns on nightly backups
 //!   posthold backup               take a backup now
 //!   posthold restore              rebuild a fresh server from its backup
+//!   posthold serve                the daemon on ports 443 and 80 (run by systemd)
+//!   posthold renew                order website certificates that are missing or due
 //!   posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 //!   posthold --version            print Posthold's version and the Stalwart it pins
 
+mod acme;
 mod apply;
 mod backup;
 mod s3;
@@ -21,16 +24,20 @@ mod knot;
 mod miab;
 mod paths;
 mod release;
+mod serve;
 mod stalwart;
 mod system;
+mod web;
 
 use config::Config;
 use stalwart::Stalwart;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | migrate <mail-in-a-box user-data dir> | --version";
+const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | migrate <mail-in-a-box user-data dir> | --version";
 
 fn main() -> ExitCode {
+    // Other crates also compile in ring; every TLS client and server here uses aws-lc-rs.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
@@ -40,6 +47,8 @@ fn main() -> ExitCode {
         ["backup"] => Config::load().and_then(|c| backup::run(&c)),
         ["backup", "setup"] => Config::load().and_then(|c| backup::setup(&c)),
         ["restore"] => backup::restore(),
+        ["serve"] => serve::run(),
+        ["renew"] => Config::load().and_then(|c| apply::renew(&c)),
         ["--version"] => {
             println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
             Ok(())
