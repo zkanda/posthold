@@ -38,6 +38,15 @@ pub type Result<T> = std::result::Result<T, String>;
 impl Stalwart {
     pub fn new(url: &str, user: &str, password: &str) -> Self {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        Self::with_auth(url, format!("Basic {token}"))
+    }
+
+    /// The local Stalwart, as whoever holds this OAuth access token.
+    pub fn bearer(token: &str) -> Self {
+        Self::with_auth(paths::STALWART_URL, format!("Bearer {token}"))
+    }
+
+    fn with_auth(url: &str, auth: String) -> Self {
         let base = url.trim_end_matches('/').to_string();
         // Bounded, so a hung Stalwart makes Posthold fail with an error instead of hanging.
         let agent = ureq::AgentBuilder::new()
@@ -46,7 +55,46 @@ impl Stalwart {
             .timeout_read(Duration::from_secs(60))
             .timeout_write(Duration::from_secs(60))
             .build();
-        Stalwart { api: format!("{base}/jmap/"), base, auth: format!("Basic {token}"), agent }
+        Stalwart { api: format!("{base}/jmap/"), base, auth, agent }
+    }
+
+    /// Redeems an authorization code from Stalwart's sign-in page for an
+    /// access token. The panel is a public client: PKCE, no secret.
+    pub fn redeem_code(client_id: &str, code: &str, verifier: &str, redirect_uri: &str) -> Result<String> {
+        let s = Self::with_auth(paths::STALWART_URL, String::new());
+        let resp = s.agent.post(&format!("{}/auth/token", s.base)).send_form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("redirect_uri", redirect_uri),
+        ]);
+        let body: Value = match resp {
+            Ok(r) => r.into_json().map_err(|e| format!("token response is not JSON: {e}"))?,
+            Err(ureq::Error::Status(_, r)) => r.into_json().unwrap_or_default(),
+            Err(e) => return Err(format!("token request failed: {e}")),
+        };
+        body["access_token"].as_str().map(str::to_string).ok_or_else(|| format!("Stalwart refused the sign-in: {}", body["error"].as_str().unwrap_or("no access token")))
+    }
+
+    /// Ends an access token's grant, once the panel no longer needs it.
+    pub fn revoke(client_id: &str, token: &str) -> Result<()> {
+        let s = Self::with_auth(paths::STALWART_URL, String::new());
+        s.agent
+            .post(&format!("{}/auth/revoke", s.base))
+            .send_form(&[("client_id", client_id), ("token", token)])
+            .map(|_| ())
+            .map_err(|e| format!("revoke: {e}"))
+    }
+
+    /// Whether this account administers the server: only an administrator
+    /// may read the system settings.
+    pub fn is_admin(&self) -> Result<bool> {
+        match self.singleton("SystemSettings", &["id"]) {
+            Ok(_) => Ok(true),
+            Err(e) if e.starts_with("JMAP error") || e.contains("status code 401") || e.contains("status code 403") => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The local Stalwart, as Posthold's administrator.
@@ -68,15 +116,28 @@ impl Stalwart {
 
     /// The JMAP session of the signed-in account: its mail account id and its username.
     pub fn mail_account(&self) -> Result<(String, String)> {
-        let session: Value = self.agent.get(&format!("{}/jmap/session", self.base))
+        let session = self.session()?;
+        let account = session["primaryAccounts"]["urn:ietf:params:jmap:mail"].as_str().ok_or("JMAP session: no mail account")?;
+        Ok((account.to_string(), Self::username_of(&session)?))
+    }
+
+    /// The signed-in account's name.
+    pub fn username(&self) -> Result<String> {
+        Self::username_of(&self.session()?)
+    }
+
+    fn session(&self) -> Result<Value> {
+        self.agent
+            .get(&format!("{}/jmap/session", self.base))
             .set("Authorization", &self.auth)
             .call()
             .map_err(|e| format!("JMAP session: {e}"))?
             .into_json()
-            .map_err(|e| format!("JMAP session is not JSON: {e}"))?;
-        let account = session["primaryAccounts"]["urn:ietf:params:jmap:mail"].as_str().ok_or("JMAP session: no mail account")?;
-        let username = session["username"].as_str().ok_or("JMAP session: no username")?;
-        Ok((account.to_string(), username.to_string()))
+            .map_err(|e| format!("JMAP session is not JSON: {e}"))
+    }
+
+    fn username_of(session: &Value) -> Result<String> {
+        session["username"].as_str().map(str::to_string).ok_or_else(|| "JMAP session: no username".to_string())
     }
 
     /// Uploads a blob into `account` and returns its blob id.

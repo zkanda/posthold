@@ -20,6 +20,9 @@ pub enum Route {
     Site(Fqdn),
     /// `www.<domain>`: a redirect to `https://<domain>/`.
     RedirectToApex(Fqdn),
+    /// `admin.<primary domain>`: the Posthold panel. Its certificate is the
+    /// primary domain's.
+    Panel(Fqdn),
 }
 
 impl Route {
@@ -27,7 +30,7 @@ impl Route {
     pub fn cert_domain(&self) -> Option<&Fqdn> {
         match self {
             Route::Stalwart => None,
-            Route::Site(d) | Route::RedirectToApex(d) => Some(d),
+            Route::Site(d) | Route::RedirectToApex(d) | Route::Panel(d) => Some(d),
         }
     }
 }
@@ -45,9 +48,14 @@ pub struct Routes(BTreeMap<Fqdn, Route>);
 
 static STALWART: Route = Route::Stalwart;
 
+/// The panel's label under the primary domain.
+pub const PANEL_LABEL: &str = "admin";
+
 /// The routes `posthold.toml` implies. Each hosted domain gets a website, and
 /// `www.` redirects to it. Stalwart's names win over a website of the same
-/// name: a domain that is also the server hostname has no website.
+/// name: a domain that is also the server hostname has no website. The panel
+/// is `admin.<primary domain>`, unless that name is already taken, by a route
+/// or by a `[[record]]`.
 pub fn routes(cfg: &Config) -> Routes {
     let mut m = BTreeMap::new();
     for d in &cfg.domains {
@@ -64,6 +72,10 @@ pub fn routes(cfg: &Config) -> Routes {
         if m.get(d) == Some(&Route::Site(d.clone())) && !m.contains_key(&www) {
             m.insert(www, Route::RedirectToApex(d.clone()));
         }
+    }
+    let panel = cfg.primary().child(PANEL_LABEL);
+    if !cfg.records.iter().any(|r| r.name.as_str() == panel.as_str()) {
+        m.entry(panel).or_insert_with(|| Route::Panel(cfg.primary().clone()));
     }
     Routes(m)
 }
@@ -89,7 +101,12 @@ impl Routes {
         self.0.iter().filter(|(_, r)| **r != Route::Stalwart).map(|(n, _)| n)
     }
 
-    /// One certificate per hosted domain that has a website.
+    /// The panel's hostname, if it has one.
+    pub fn panel(&self) -> Option<&Fqdn> {
+        self.0.iter().find(|(_, r)| matches!(r, Route::Panel(_))).map(|(n, _)| n)
+    }
+
+    /// One certificate per hosted domain that has a website, or the panel.
     pub fn certs(&self) -> Vec<CertPlan> {
         let mut by_domain: BTreeMap<Fqdn, Vec<Fqdn>> = BTreeMap::new();
         for (name, route) in &self.0 {
@@ -125,12 +142,15 @@ mod tests {
         for stalwart in [Some("mail.example.org"), Some("mta-sts.example.net"), Some("autoconfig.example.org"), Some("unknown.example.org"), Some("not a name"), None] {
             assert_eq!(r.route(stalwart), &Route::Stalwart, "{stalwart:?}");
         }
+        assert_eq!(r.route(Some("admin.example.org")), &Route::Panel(name("example.org")));
+        assert_eq!(r.route(Some("admin.example.net")), &Route::Stalwart);
+        assert_eq!(r.panel(), Some(&name("admin.example.org")));
         let names: Vec<String> = r.daemon_names().map(|n| n.to_string()).collect();
-        assert_eq!(names, ["example.net", "example.org", "www.example.net", "www.example.org"]);
+        assert_eq!(names, ["admin.example.org", "example.net", "example.org", "www.example.net", "www.example.org"]);
         let certs = r.certs();
         assert_eq!(certs.len(), 2);
         assert_eq!(certs[1].domain, name("example.org"));
-        assert_eq!(certs[1].names, [name("example.org"), name("www.example.org")]);
+        assert_eq!(certs[1].names, [name("admin.example.org"), name("example.org"), name("www.example.org")]);
         assert!(r.knows("mail.example.org") && r.knows("www.example.org") && !r.knows("other.example.org"));
     }
 
@@ -140,11 +160,28 @@ mod tests {
         let r = routes(&cfg("example.org", &["example.org"]));
         assert_eq!(r.route(Some("example.org")), &Route::Stalwart);
         assert_eq!(r.route(Some("www.example.org")), &Route::Stalwart);
-        assert!(r.certs().is_empty());
+        // The panel still gets its own certificate, under the primary domain.
+        assert_eq!(r.certs()[0].names, [name("admin.example.org")]);
+        // A server named admin.<primary> keeps its name: no panel.
+        let r = routes(&cfg("admin.example.org", &["example.org"]));
+        assert_eq!(r.route(Some("admin.example.org")), &Route::Stalwart);
+        assert_eq!(r.panel(), None);
+        // A custom record at admin.<primary> keeps it too: the config stays valid.
+        let mut c = cfg("mail.example.org", &["example.org"]);
+        c.records = toml::from_str::<crate::config::Config>(&format!(
+            "{}\n[[record]]\nname = \"Admin.example.org\"\ntype = \"CNAME\"\nvalue = \"x.example.net\"\n",
+            include_str!("../posthold.example.toml")
+        ))
+        .unwrap()
+        .records;
+        let r = routes(&c);
+        assert_eq!(r.panel(), None);
+        assert_eq!(r.route(Some("admin.example.org")), &Route::Stalwart);
+        assert!(crate::records::validate(&c).is_ok());
         // The hostname is www.<domain>: the apex keeps its website, www stays Stalwart's.
         let r = routes(&cfg("www.example.org", &["example.org"]));
         assert_eq!(r.route(Some("example.org")), &Route::Site(name("example.org")));
         assert_eq!(r.route(Some("www.example.org")), &Route::Stalwart);
-        assert_eq!(r.certs()[0].names, [name("example.org")]);
+        assert_eq!(r.certs()[0].names, [name("admin.example.org"), name("example.org")]);
     }
 }

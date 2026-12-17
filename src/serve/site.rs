@@ -23,8 +23,8 @@ pub fn https(route: &Route, www: &str) -> Router {
             let domain = domain.clone();
             Router::new().fallback(move |uri: Uri| async move { Redirect::permanent(&format!("https://{domain}{}", path_and_query(&uri))) })
         }
-        // Stalwart's names never reach here: they are passed through before TLS.
-        Route::Stalwart => Router::new().fallback(|| async { StatusCode::MISDIRECTED_REQUEST }),
+        // Stalwart's names are passed through before TLS, and the panel has its own router.
+        Route::Stalwart | Route::Panel(_) => Router::new().fallback(|| async { StatusCode::MISDIRECTED_REQUEST }),
     }
 }
 
