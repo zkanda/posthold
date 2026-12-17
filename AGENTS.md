@@ -83,7 +83,7 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/config.rs`: `Config`, the typed `posthold.toml`
 - `src/findings.rs`: `check`'s typed results, for the CLI, the nightly mail and the panel
 - `src/report.rs`: `posthold report`, the nightly status mail
-- `src/stalwart.rs`: JMAP registry client over Stalwart's own `registry` crate (tag v1.3.0)
+- `src/stalwart.rs`: JMAP registry client over Stalwart's own `registry` crate (tag v1.3.1)
 - `src/knot.rs`: typed `knot.conf` and control-socket record transactions
 - `src/records.rs`: custom DNS records, the `[[record]]` tables
 - `src/dns.rs`: a minimal DNS client for install's and `check`'s lookups
