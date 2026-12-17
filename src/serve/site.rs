@@ -63,7 +63,15 @@ async fn serve_site(State(site): State<Arc<Site>>, req: Request) -> Response {
         default_page(&site.domain).into_response()
     } else {
         match ServeDir::new(&site.dir).append_index_html_on_directories(true).oneshot(req).await {
-            Ok(r) => r.map(Body::new),
+            Ok(mut r) => {
+                // ServeDir names a file's type from its extension, never its
+                // charset; a site's text files are UTF-8, as Caddy assumes.
+                let text = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).filter(|t| t.starts_with("text/"));
+                if let Some(utf8) = text.and_then(|t| HeaderValue::from_str(&format!("{t}; charset=utf-8")).ok()) {
+                    r.headers_mut().insert(header::CONTENT_TYPE, utf8);
+                }
+                r.map(Body::new)
+            }
             Err(never) => match never {},
         }
     };
@@ -133,6 +141,13 @@ mod tests {
         let app = https(&Route::Site(name("example.org")), www.to_str().unwrap());
         assert_eq!(get(app.clone(), "/", "example.org").await.2, "home");
         assert_eq!(get(app.clone(), "/sub/page.txt", "example.org").await.2, "page");
+        let kind = |uri: &str| {
+            let app = app.clone();
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            async move { app.oneshot(req).await.unwrap().headers()[header::CONTENT_TYPE].to_str().unwrap().to_string() }
+        };
+        assert_eq!(kind("/sub/page.txt").await, "text/plain; charset=utf-8");
+        assert_eq!(kind("/").await, "text/html; charset=utf-8");
         assert_eq!(get(app.clone(), "/.secret", "example.org").await.0, StatusCode::NOT_FOUND);
         assert_eq!(get(app.clone(), "/../../etc/passwd", "example.org").await.0, StatusCode::NOT_FOUND);
         let post = Request::post("/").body(Body::empty()).unwrap();
