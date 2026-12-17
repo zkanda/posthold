@@ -408,7 +408,7 @@ Admins sign in through Stalwart, which is an OAuth/OpenID Connect provider; the 
 
 The panel edits `posthold.toml` and runs `apply`, with the same parsing and checks as the CLI. Editing by hand and editing in the panel change the same file. The binary renders the pages as HTML, so a release stays one static file with no Node or Python build.
 
-**Built so far: sign-in, the status page and the DNS records page.** Websites and backups come next; see DNS, Websites and Backups pages below.
+**Built so far: sign-in, the status page, the DNS records page and the Websites page.** Backups come next; see DNS, Websites and Backups pages below.
 
 - **Sign-in.** `apply` registers the panel in Stalwart's registry as OAuth client `posthold-panel`: a public client (PKCE, no secret), redirect `https://admin.<primary domain>/signin/done`, scopes `full`, grant type authorization code. Stalwart's own login page asks for the password, the second factor and, the first time, consent. The panel redeems the code at Stalwart's loopback listener, then asks for `x:SystemSettings/get` with the user's token. Only administrators may read it, and only with the `full` scope, which Stalwart grants only to registered clients. Then the panel drops the token without revoking it. The token never leaves the server and expires within the hour (Stalwart's default), and revoking it would delete Stalwart's record of the user's consent, so Stalwart would ask for it at every sign-in. Consent is remembered for 30 days after the last sign-in, as for Stalwart's own web interface. Refused sign-ins are logged with the reason. Stalwart's userinfo carries no role, so this call is the admin check.
 - **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
@@ -492,15 +492,15 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 
 **2. DNS records page.**
 
-- **Tabs.** Status and DNS records under the header; Websites and Backups join when their pages exist, so no tab links to a page that does not.
+- **Tabs.** Status and DNS records under the header; Websites and Backups join with their pages, so no tab links to a page that does not exist.
 - **Your records:** one zone at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form builds the record through the same serde types as a `[[record]]` table, then asks `Request::refused`: the same edit and `Config::validate` that root runs, on a copy. So the panel and `apply` refuse the same things, in the form, with the admin's input kept. Priority, weight and port show only for MX and SRV, by CSS `:has()`. Stalwart's own conflicts are only known to root: those come back as the change's result. No Edit: delete, then add.
 - **Latest change:** the newest add or delete in the zone, from `results.json`, done or with its error. While a request runs, the forms are disabled and the page refreshes; a form posted meanwhile, from a page opened earlier, is refused with the reason, not dropped.
 - **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each, as Knot serves them, less any value a `[[record]]` asks for (a custom TXT can share Stalwart's RRset at the apex). `serve` can't ask Stalwart or Knot, so `check` saves them per zone in `check.json` (`Report.managed`) beside the findings; the page says when they were read. An RRset Knot does not serve yet shows as such.
 
 **3. Websites page.**
 
-- Per domain: whether an `index.html` was uploaded or the placeholder shows, the certificate (issuer and days left, or self-signed and why), `www` redirecting, the folder, and the upload command to copy. `serve` reads all of this itself: the routes, the certificates and the site folders are already in its read-only view.
-- **Retry certificate now:** queues `Renew`.
+- Per domain: whether an `index.html` was uploaded or the placeholder shows, the certificate (issuer and days left, or self-signed and why), the other names it answers (`www` redirecting, the panel), the folder, and the upload command to copy. `serve` reads all of this itself: the routes, the certificates and the site folders are already in its read-only view. Why a certificate is missing (not delegated yet, or ordering failed) is the latest check's finding for the domain, since only root can tell.
+- **Retry certificate now:** shown when the certificate is missing, misses a name, or is not renewing; queues `Renew`. Refused with the reason while another request runs, as on the DNS page.
 - **Who answers on port 443:** the routing table from `web::routes`.
 - Adding a domain stays out until `posthold domain add` exists.
 

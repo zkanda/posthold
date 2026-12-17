@@ -85,6 +85,10 @@ password; the panel never sees it.
   is saved to `posthold.toml` and applied at once; if `apply` fails, the
   file and the server go back as they were, and the page says why. A name
   and type Posthold or Stalwart uses is refused, as is the panel's own name.
+- **Websites:** each domain's site: whether your upload or the placeholder
+  shows, its certificate and days left (or why it is self-signed), its
+  folder and the command to upload into it, and "Retry certificate now".
+  Below, which program answers each name on port 443.
 - **Webmail, Users, Account:** links to Stalwart's webmail, its
   administration (users, aliases, quotas) and your own account.
 
@@ -113,7 +117,10 @@ through and Stalwart terminates TLS with its own certificate. The PROXY header
 gives Stalwart the client's real address.
 
 Each domain gets a website. To publish one, upload its files to
-`/var/lib/posthold/www/<domain>/` over SFTP; `index.html` is the home page.
+`/var/lib/posthold/www/<domain>/` over SFTP or rsync as root; `index.html` is
+the home page. Files must be owned by root or readable by everyone:
+`posthold serve` cannot read other users' private files. The panel's
+Websites page shows an rsync command that sets this.
 Until there is one, `/` shows a placeholder page. Files are served as they
 are: no scripts run, only GET and HEAD are answered, and dotfiles (`.git`,
 `.env`) are never served. A domain that is also the mail hostname gets no

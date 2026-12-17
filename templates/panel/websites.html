@@ -1,0 +1,64 @@
+{% extends "panel/layout.html" %}
+{% block head %}{% if let Some(_) = running %}<meta http-equiv="refresh" content="3; url=/websites">{% endif %}{% endblock %}
+{% block title %}Websites{% endblock %}
+{% block nav %}
+{% include "panel/account.html" %}
+{% endblock %}
+{% block tabs %}{% let tab = "websites" %}{% include "panel/tabs.html" %}{% endblock %}
+{% block main %}
+<div>
+  <h1>Websites</h1>
+  <p class="section-note">Every domain gets a static site. Upload files to its folder and they are live; <code>www</code> redirects to the bare domain.</p>
+</div>
+
+{% if let Some(refused) = refused %}
+<p class="notice notice-fail" role="alert">{{ refused }}</p>
+{% endif %}
+{% if let Some(doing) = running %}
+<p class="notice notice-wait" role="status">{{ doing }} This page updates when it is done.</p>
+{% else if let Some(last) = last %}
+<p class="notice{% if last.ok %} notice-ok{% else %} notice-fail{% endif %}" role="status">{{ last.text }}</p>
+{% endif %}
+
+<div class="sites">
+  {% for s in sites %}
+  <section class="card site" aria-labelledby="site-{{ loop.index }}">
+    <div class="site-head">
+      <h2 id="site-{{ loop.index }}"><a href="https://{{ s.domain }}/">{{ s.domain }}</a></h2>
+      {% if s.uploaded %}<span class="chip chip-ok">Serving your upload</span>{% else %}<span class="chip chip-wait">Placeholder page</span>{% endif %}
+    </div>
+    <dl class="site-facts">
+      <div class="site-fact">
+        <dt>Certificate</dt>
+        <dd><span class="site-cert site-cert-{{ s.cert.class }}">{{ s.cert.title }}</span><span class="site-note">{{ s.cert.detail }}</span></dd>
+      </div>
+      {% for (name, what) in s.also %}
+      <div class="site-fact"><dt>Also answers</dt><dd><code>{{ name }}</code><span class="site-note">{{ what }}</span></dd></div>
+      {% endfor %}
+      <div class="site-fact"><dt>Folder</dt><dd><code>{{ s.folder }}</code>{% if !s.uploaded %}<span class="site-note">Visitors see a placeholder until an <code>index.html</code> is here.</span>{% endif %}</dd></div>
+      <div class="site-fact"><dt>Upload</dt><dd><code class="copyable">{{ s.upload }}</code><span class="site-note">From the site's folder on your computer, or use SFTP as root.</span></dd></div>
+    </dl>
+    {% if s.cert.retry %}
+    <form class="site-actions" method="post" action="/websites/renew">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="button"{% if running.is_some() %} disabled{% endif %}>Retry certificate now</button>
+    </form>
+    {% endif %}
+  </section>
+  {% endfor %}
+</div>
+
+<section class="section" aria-labelledby="port443">
+  <div><h2 id="port443">Who answers on port 443</h2><p class="section-note"><code>posthold serve</code> routes by name. Any other name goes to Stalwart, including mail clients' <code>autoconfig</code> and <code>mta-sts</code>.</p></div>
+  <div class="card table-card">
+    <table class="table">
+      <thead><tr><th scope="col">Name</th><th scope="col">Goes to</th><th scope="col">Certificate from</th></tr></thead>
+      <tbody>
+        {% for r in routes %}
+        <tr><th scope="row"><code>{{ r.name }}</code></th><td class="table-value">{{ r.goes_to }}</td><td>{{ r.cert_from }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

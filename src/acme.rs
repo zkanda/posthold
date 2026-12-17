@@ -29,6 +29,8 @@ const ROOT_ENV: &str = "POSTHOLD_ACME_ROOT";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertInfo {
     pub names: BTreeSet<String>,
+    /// The issuer's organization, else its common name: "Let's Encrypt".
+    pub issuer: String,
     pub not_before: i64,
     pub not_after: i64,
 }
@@ -85,8 +87,10 @@ pub(crate) fn parse_der(der: &[u8]) -> Result<CertInfo> {
             }
         }
     }
+    let issuer = cert.issuer();
+    let issuer = issuer.iter_organization().chain(issuer.iter_common_name()).find_map(|a| a.as_str().ok()).unwrap_or_default().to_string();
     let v = cert.validity();
-    Ok(CertInfo { names, not_before: v.not_before.timestamp(), not_after: v.not_after.timestamp() })
+    Ok(CertInfo { names, issuer, not_before: v.not_before.timestamp(), not_after: v.not_after.timestamp() })
 }
 
 pub fn now() -> i64 {

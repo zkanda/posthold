@@ -4,7 +4,7 @@
 //! [`Request::AddRecord`] and [`Request::RemoveRecord`]; the form asks
 //! [`Request::refused`] first, so it refuses what root would.
 
-use super::{Panel, ago, message, render};
+use super::{Panel, ago, message, render, wait_for};
 use crate::{
     config::{Config, Fqdn},
     findings::Keeper,
@@ -359,12 +359,6 @@ pub(super) async fn remove(State(p): State<Arc<Panel>>, headers: HeaderMap, Form
             (StatusCode::CONFLICT, render(page)).into_response()
         }
     }
-}
-
-/// One change at a time: a form posted while another request waits or runs
-/// is refused, and says so, rather than dropped.
-fn wait_for(running: Option<&Request>) -> Option<String> {
-    running.map(|r| format!("Another request is running ({}). Try again when it is done.", r.doing()))
 }
 
 /// The page again after a refused form post.

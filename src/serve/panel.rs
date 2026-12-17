@@ -12,6 +12,7 @@
 //! Every change goes to root through the queue (see [`crate::panel`]).
 
 mod dns;
+mod websites;
 
 use crate::{
     config::Fqdn,
@@ -70,6 +71,8 @@ pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
         .route("/dns", get(dns::page))
         .route("/dns/add", post(dns::add))
         .route("/dns/remove", post(dns::remove))
+        .route("/websites", get(websites::page))
+        .route("/websites/renew", post(websites::renew))
         .route("/webmail", app("/webmail"))
         .route("/users", app("/admin"))
         .route("/account", app("/account"))
@@ -559,6 +562,12 @@ fn encode(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// One change at a time: a form posted while another request waits or runs
+/// is refused, and says so, rather than dropped.
+fn wait_for(running: Option<&Request>) -> Option<String> {
+    running.map(|r| format!("Another request is running ({}). Try again when it is done.", r.doing()))
 }
 
 /// "3 minutes ago", for the status page.
