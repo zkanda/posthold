@@ -26,6 +26,7 @@ mod install;
 mod knot;
 mod miab;
 mod paths;
+mod records;
 mod release;
 mod report;
 mod serve;

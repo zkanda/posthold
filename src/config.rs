@@ -52,6 +52,92 @@ impl fmt::Display for Fqdn {
     }
 }
 
+/// A record owner: a DNS name whose labels may start with `_` (`_sip._tcp`,
+/// `_github-challenge`), and whose first label may be `*`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RecordName(String);
+
+impl From<RecordName> for String {
+    fn from(n: RecordName) -> String {
+        n.0
+    }
+}
+
+impl TryFrom<String> for RecordName {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        let s = s.trim_end_matches('.').to_ascii_lowercase();
+        let labels: Vec<&str> = s.split('.').collect();
+        let ok = s.len() <= 253
+            && labels.len() >= 2
+            && labels.iter().enumerate().all(|(i, l)| {
+                (i == 0 && *l == "*")
+                    || (!l.is_empty()
+                        && l.len() <= 63
+                        && !l.ends_with('-')
+                        && !l.starts_with('-')
+                        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            });
+        if ok { Ok(RecordName(s)) } else { Err(format!("invalid record name {s:?}")) }
+    }
+}
+
+impl RecordName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    /// `true` if the name is `zone` or below it.
+    pub fn is_in(&self, zone: &Fqdn) -> bool {
+        self.0 == zone.as_str() || self.0.ends_with(&format!(".{zone}"))
+    }
+}
+
+impl fmt::Display for RecordName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// TXT text: printable ASCII, up to 2048 characters. Longer than 255, it is
+/// published as several strings, which receivers join.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TxtValue(String);
+
+impl From<TxtValue> for String {
+    fn from(t: TxtValue) -> String {
+        t.0
+    }
+}
+
+impl TryFrom<String> for TxtValue {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        if s.is_empty() || s.len() > 2048 {
+            return Err("TXT value must be 1 to 2048 characters".into());
+        }
+        if !s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            return Err("TXT value must be printable ASCII".into());
+        }
+        Ok(TxtValue(s))
+    }
+}
+
+impl TxtValue {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    /// The quoted strings, as Knot writes and reads them.
+    pub fn quoted(&self) -> Vec<String> {
+        self.0
+            .as_bytes()
+            .chunks(255)
+            .map(|c| format!("\"{}\"", String::from_utf8_lossy(c).replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect()
+    }
+}
+
 /// An email address: `local@domain`, with a valid domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -261,6 +347,9 @@ pub struct Config {
     /// Nightly backup. Local only by default.
     #[serde(default)]
     pub backup: Backup,
+    /// Custom DNS records, `[[record]]` tables, beside what Posthold and Stalwart publish.
+    #[serde(default, rename = "record", skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<crate::records::DnsRecord>,
 }
 
 impl Config {
@@ -283,7 +372,7 @@ impl Config {
         if self.domains.iter().any(|d| self.admin_email.as_str().eq_ignore_ascii_case(&format!("postmaster@{d}"))) {
             return Err(format!("admin_email {} would forward to itself: postmaster@ of a hosted domain forwards to admin_email", self.admin_email));
         }
-        Ok(())
+        crate::records::validate(self)
     }
 
     pub fn save(&self) -> Result<(), String> {
