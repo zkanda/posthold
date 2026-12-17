@@ -42,3 +42,14 @@ x509-parser = "0.18.1"
 rustls-native-certs = "0.8.5"
 mail-builder = "2.0.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+# Lint policy lives here; CI runs clippy with -D warnings.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Outside tests, name the invariant with expect("...") instead.
+unwrap_used = "warn"
