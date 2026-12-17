@@ -741,6 +741,39 @@ pub fn renew(cfg: &Config) -> Result<()> {
     if failed.is_empty() { Ok(()) } else { Err(format!("{} certificate(s) not issued", failed.len())) }
 }
 
+/// Stalwart's certificate for the hostname, as mail clients see it on IMAP:
+/// trusted by this system's roots, and not near expiry. Stalwart orders and
+/// renews it itself, so a missing one waits while the domain is not yet
+/// delegated here, and fails after.
+fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, report: &mut impl FnMut(bool, String)) {
+    let host = &cfg.hostname;
+    let why = match serve::tls_chain(STALWART_IMAPS, host.as_str()) {
+        Ok((chain, Ok(()))) => match acme::parse_der(&chain[0]) {
+            Ok(info) => {
+                let now = acme::now();
+                let ok = now < info.overdue_after();
+                let note = if ok { "" } else { "; Stalwart's renewal is failing, see `journalctl -u stalwart`" };
+                return report(ok, format!("stalwart: certificate for {host}, {} days left{note}", info.days_left(now)));
+            }
+            Err(e) => e,
+        },
+        Ok((_, Err(e))) | Err(e) => e,
+    };
+    let no_provider = stalwart_acme(s).is_ok_and(|a| a.is_empty());
+    let zone = cfg.domains.iter().find(|d| host.is_in(d)).unwrap_or(host);
+    let delegated = dns::ns(zone.as_str()).is_ok_and(|ns| ns.contains(&host.child("ns1").to_string()));
+    if no_provider {
+        report(false, format!("stalwart: {host} has no trusted certificate ({why}): Stalwart has no ACME provider, so it orders none; its registration failed at install, see `journalctl -u stalwart`"));
+    } else if !delegated {
+        println!("wait stalwart: {host}: the certificate waits until resolvers see this server's nameservers");
+    } else {
+        report(false, format!("stalwart: {host} has no trusted certificate ({why}); see `journalctl -u stalwart`"));
+    }
+}
+
+/// Where Stalwart answers IMAP with implicit TLS; check reads its certificate here.
+const STALWART_IMAPS: &str = "127.0.0.1:993";
+
 /// The daemon, each website's certificate, and what port 443 and 80 answer.
 fn check_web(cfg: &Config, report: &mut impl FnMut(bool, String)) {
     let running = system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok();
@@ -852,8 +885,13 @@ pub fn check(cfg: &Config) -> Result<()> {
                 if accounts.iter().any(|a| a.uri.is_empty()) && served == want {
                     println!("wait dns: {name} CAA pins no ACME account until each is registered");
                 } else {
-                    let who = if accounts.len() > stalwart.len() { "Stalwart's and Posthold's" } else { "Stalwart's" };
-                    report(served == want, format!("dns: {name} CAA pins {who} ACME accounts{}", if served == want { "" } else { "; `posthold apply` writes it" }));
+                    let who = match (!stalwart.is_empty(), accounts.len() > stalwart.len()) {
+                        (true, true) => "Stalwart's and Posthold's ACME accounts",
+                        (true, false) => "Stalwart's ACME account",
+                        (false, true) => "Posthold's ACME account",
+                        (false, false) => "no ACME account",
+                    };
+                    report(served == want, format!("dns: {name} CAA pins {who}{}", if served == want { "" } else { "; `posthold apply` writes it" }));
                 }
             }
             Err(e) => report(false, format!("dns: {name} CAA: {e}")),
@@ -922,6 +960,8 @@ pub fn check(cfg: &Config) -> Result<()> {
 
     let hosts = std::fs::read_to_string(paths::ETC_HOSTS).unwrap_or_default();
     report(hosts_file(&hosts, &cfg.hostname) == hosts, format!("system: /etc/hosts names {} at 127.0.1.1", cfg.hostname));
+
+    check_stalwart_certificate(cfg, &s, &mut report);
 
     // Websites and port 443.
     check_web(cfg, &mut report);

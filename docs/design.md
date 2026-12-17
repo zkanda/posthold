@@ -239,6 +239,7 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Drift | Stalwart's registry differs from `posthold.toml`: postmaster forwarding, advertised services, stale SRV records | Built |
 | DKIM keys | A domain has no active or pending key; a pending key prints a wait line, not a failure | Built |
 | Hostname | The system hostname or `/etc/hosts` differs from `hostname` in `posthold.toml` | Built |
+| Stalwart's certificate | The certificate Stalwart presents for the hostname on IMAP is not trusted by the system's roots, or has less than a sixth of its lifetime left; it waits while the domain is not yet delegated, and names a missing ACME provider | Built |
 | Websites | `posthold serve` or the renewal timer is not running, the hostname does not reach Stalwart through port 443, a site does not answer, or port 80 does not redirect | Built |
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |

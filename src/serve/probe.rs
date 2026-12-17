@@ -1,11 +1,14 @@
-//! `check`'s view of ports 443 and 80 from this server: which certificate
-//! each name gets, and what a plain GET answers. It accepts any certificate
-//! and returns it, so `check` can compare it with the stored one; it never
-//! decides trust.
+//! `check`'s view of this server's TLS from inside: which certificate each
+//! name gets on ports 443 and 993, and what a plain GET answers. The
+//! handshake accepts any certificate, so `check` can compare it with the
+//! stored one; [`tls_chain`] then says whether the system's roots trust it.
 
 use rustls::{
-    ClientConfig, DigitallySignedStruct, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    client::{
+        WebPkiServerVerifier,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
@@ -43,6 +46,34 @@ pub fn probe(name: &str, path: &str) -> Result<Probe> {
         let status = get(&mut tls, name, path).await?.0;
         Ok(Probe { status, leaf })
     })
+}
+
+/// The chain a TLS server at `addr` presents for `name`, leaf first, and
+/// whether this system's root certificates trust it for `name` now: the
+/// verdict mail clients reach. `Err` in the verdict says why not.
+pub fn tls_chain(addr: &str, name: &str) -> Result<(Vec<Vec<u8>>, Result<()>)> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let chain: Vec<CertificateDer<'static>> = run(async {
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert(provider.clone())))
+            .with_no_client_auth();
+        let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect(addr).await.map_err(|e| format!("connect: {e}"))?;
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp).await.map_err(|e| format!("TLS handshake: {e}"))?;
+        Ok(tls.get_ref().1.peer_certificates().unwrap_or_default().iter().map(|c| c.clone().into_owned()).collect())
+    })?;
+    let verdict = (|| {
+        let (leaf, intermediates) = chain.split_first().ok_or("no certificate presented")?;
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build().map_err(|e| e.to_string())?;
+        let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
+        verifier.verify_server_cert(leaf, intermediates, &server, &[], UnixTime::now()).map(|_| ()).map_err(|e| e.to_string())
+    })();
+    Ok((chain.iter().map(|c| c.to_vec()).collect(), verdict))
 }
 
 /// `GET http://<name>/` on port 80: the redirect's target.
