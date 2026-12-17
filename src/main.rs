@@ -15,6 +15,7 @@
 mod acme;
 mod apply;
 mod backup;
+mod rustic_s3;
 mod s3;
 mod config;
 mod dns;
