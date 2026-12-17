@@ -79,6 +79,8 @@ pub fn migrate(cfg: &Config, s: &Stalwart, root: &str) -> Result<()> {
     // Users.
     let existing = s.get::<Account>("Account")?;
     let mut account_ids: BTreeMap<String, String> = BTreeMap::new();
+    // Users this run created: their aliases came with them.
+    let mut created: Vec<&str> = Vec::new();
     let mut report = Report::default();
     for u in &users {
         let (name, dom) = split(&u.email);
@@ -123,24 +125,32 @@ pub fn migrate(cfg: &Config, s: &Stalwart, root: &str) -> Result<()> {
         let aid = s.create("Account", &account)?;
         account_ids.insert(u.email.clone(), aid);
         report.users += 1;
+        created.push(&u.email);
     }
 
     // Aliases that are not plain addresses on a user.
+    let lists = s.get::<MailingList>("MailingList")?;
     for (src, plan, senders) in &plans {
         if senders.is_some() {
             report.manual.push(format!("{src}: permitted senders are not migrated"));
         }
         match plan {
-            AliasPlan::OnUser { .. } => report.aliases += 1,
+            AliasPlan::OnUser { user } if created.contains(&user.as_str()) => report.aliases += 1,
+            AliasPlan::OnUser { .. } => {}
             AliasPlan::CatchAll { user } => {
                 s.update("Domain", &domain_id(domain_of(src))?, json!({ "catchAllAddress": user }))?;
                 report.aliases += 1;
             }
             AliasPlan::List { recipients } => {
                 let (name, dom) = split(src);
+                let did = domain_id(dom)?;
+                if lists.iter().any(|l| l.value.name == name && id_str(&l.value.domain_id) == did) {
+                    report.skipped.push(format!("list {src} exists"));
+                    continue;
+                }
                 let list = MailingList {
                     name: name.to_string(),
-                    domain_id: id(&domain_id(dom)?)?,
+                    domain_id: id(&did)?,
                     recipients: Map::new(recipients.clone()),
                     ..Default::default()
                 };
@@ -182,6 +192,9 @@ pub fn migrate(cfg: &Config, s: &Stalwart, root: &str) -> Result<()> {
         report.manual.push("DKIM selector `mail`: replaced by Stalwart's keys once DNS points at Posthold".into());
     }
 
+    if report.already > 0 {
+        report.skipped.push(format!("{} messages an earlier run imported", report.already));
+    }
     println!(
         "migrated: {} users, {} aliases, {} messages ({:.0} msg/s), {} contacts, {} events in {:.1}s",
         report.users,
@@ -206,6 +219,8 @@ struct Report {
     users: usize,
     aliases: usize,
     messages: usize,
+    /// Messages an earlier run imported, skipped this time.
+    already: usize,
     cards: usize,
     events: usize,
     skipped: Vec<String>,
@@ -277,6 +292,9 @@ fn import_maildir(s: &Stalwart, account: &str, dir: &Path, report: &mut Report) 
     let mut count = 0;
     for (path, parts) in folders {
         let mailbox = mailboxes.ensure(s, account, &parts)?;
+        // What an earlier run imported: a repeat run, after the cutover, adds only
+        // mail that reached the old server in between.
+        let have = imported(s, account, &mailbox)?;
         let mut batch = serde_json::Map::new();
         for sub in ["cur", "new"] {
             let Ok(entries) = fs::read_dir(path.join(sub)) else { continue };
@@ -284,8 +302,12 @@ fn import_maildir(s: &Stalwart, account: &str, dir: &Path, report: &mut Report) 
                 let file = e.path();
                 let bytes = fs::read(&file).map_err(|e| e.to_string())?;
                 let name = e.file_name().to_string_lossy().to_string();
-                let blob = s.upload(account, "message/rfc822", &bytes)?;
                 let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
+                if have.contains(&Seen::of(&bytes, &rfc3339(mtime))) {
+                    report.already += 1;
+                    continue;
+                }
+                let blob = s.upload(account, "message/rfc822", &bytes)?;
                 let mut keywords = serde_json::Map::new();
                 if let Some((_, flags)) = name.rsplit_once(":2,") {
                     for (c, k) in [('S', "$seen"), ('F', "$flagged"), ('R', "$answered"), ('D', "$draft")] {
@@ -306,6 +328,81 @@ fn import_maildir(s: &Stalwart, account: &str, dir: &Path, report: &mut Report) 
         count += flush(s, account, &mut batch, report)?;
     }
     Ok(count)
+}
+
+/// How a repeat run recognizes a message it imported before: its
+/// Message-ID, or, without one, when it arrived and its size.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    MessageId(String),
+    Arrival(String, u64),
+}
+
+impl Seen {
+    fn of(message: &[u8], received_at: &str) -> Seen {
+        match message_id(message) {
+            Some(id) => Seen::MessageId(id),
+            None => Seen::Arrival(received_at.to_string(), message.len() as u64),
+        }
+    }
+}
+
+/// The Message-ID header's value without angle brackets, as JMAP's
+/// `messageId` gives it. Header lines end at the first empty line; a line
+/// starting with a space or tab continues the one before.
+fn message_id(message: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(message);
+    let mut current: Option<String> = None;
+    let mut found = None;
+    for line in text.split('\n').map(|l| l.trim_end_matches('\r')) {
+        if line.starts_with([' ', '\t']) {
+            if let Some(c) = current.as_mut() {
+                c.push_str(line);
+            }
+            continue;
+        }
+        if let Some(field) = current.take()
+            && let Some((name, value)) = field.split_once(':')
+            && name.trim().eq_ignore_ascii_case("message-id")
+        {
+            found = Some(value.to_string());
+            break;
+        }
+        if line.is_empty() {
+            break;
+        }
+        current = Some(line.to_string());
+    }
+    let value = found?;
+    let id = value.trim().trim_start_matches('<').split('>').next()?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// What `mailbox` already holds, as [`Seen`] keys, a page at a time.
+fn imported(s: &Stalwart, account: &str, mailbox: &str) -> Result<std::collections::BTreeSet<Seen>> {
+    const PAGE: usize = 500;
+    let mut out = std::collections::BTreeSet::new();
+    for position in (0..).step_by(PAGE) {
+        let resp = s.call(json!([
+            ["Email/query", { "accountId": account, "filter": { "inMailbox": mailbox }, "position": position, "limit": PAGE }, "q"],
+            ["Email/get", {
+                "accountId": account,
+                "#ids": { "resultOf": "q", "name": "Email/query", "path": "/ids" },
+                "properties": ["messageId", "receivedAt", "size"]
+            }, "g"]
+        ]))?;
+        let list = resp.get(1).and_then(|g| g["list"].as_array()).cloned().unwrap_or_default();
+        for e in &list {
+            out.insert(match e["messageId"][0].as_str() {
+                Some(id) => Seen::MessageId(id.to_string()),
+                None => Seen::Arrival(e["receivedAt"].as_str().unwrap_or_default().to_string(), e["size"].as_u64().unwrap_or_default()),
+            });
+        }
+        if list.len() < PAGE {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn flush(s: &Stalwart, account: &str, batch: &mut serde_json::Map<String, Value>, report: &mut Report) -> Result<usize> {
@@ -365,6 +462,9 @@ impl MailboxMap {
     }
 }
 
+/// Each user's own contacts and calendars. Nextcloud's system address book
+/// (`principals/system/system`, its list of accounts) is not one: it holds
+/// no one's contacts, and Stalwart has no user to take it.
 fn import_dav(s: &Stalwart, oc: &Path, report: &mut Report) -> Result<(usize, usize)> {
     let db = Connection::open(oc).map_err(|e| e.to_string())?;
     let mut put = |sql: &str, kind: &str, ctype: &str| -> Result<usize> {
@@ -394,12 +494,14 @@ fn import_dav(s: &Stalwart, oc: &Path, report: &mut Report) -> Result<(usize, us
         Ok(n)
     };
     let cards = put(
-        "SELECT a.principaluri, c.uri, c.carddata FROM oc_cards c JOIN oc_addressbooks a ON a.id = c.addressbookid",
+        "SELECT a.principaluri, c.uri, c.carddata FROM oc_cards c JOIN oc_addressbooks a ON a.id = c.addressbookid \
+         WHERE a.principaluri LIKE 'principals/users/%'",
         "card",
         "text/vcard; charset=utf-8",
     )?;
     let events = put(
-        "SELECT k.principaluri, o.uri, o.calendardata FROM oc_calendarobjects o JOIN oc_calendars k ON k.id = o.calendarid",
+        "SELECT k.principaluri, o.uri, o.calendardata FROM oc_calendarobjects o JOIN oc_calendars k ON k.id = o.calendarid \
+         WHERE k.principaluri LIKE 'principals/users/%'",
         "cal",
         "text/calendar; charset=utf-8",
     )?;
@@ -452,6 +554,24 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn message_id_from_headers() {
+        let id = |m: &str| message_id(m.as_bytes());
+        assert_eq!(id("From: a@b\r\nMessage-ID: <x1@host>\r\nSubject: s\r\n\r\nbody"), Some("x1@host".into()));
+        assert_eq!(id("message-id:<x2@host>\n\n"), Some("x2@host".into()));
+        // Folded onto the next line, and as the last header.
+        assert_eq!(id("Subject: s\nMessage-Id:\n <x3@host>\n\nbody"), Some("x3@host".into()));
+        // None in the headers; one in the body doesn't count.
+        assert_eq!(id("Subject: s\n\nMessage-ID: <body@host>\n"), None);
+        assert_eq!(id("Message-ID: <>\n\n"), None);
+    }
+
+    #[test]
+    fn seen_falls_back_to_arrival_and_size() {
+        assert_eq!(Seen::of(b"Message-ID: <a@b>\n\nx", "2026-12-05T01:38:10Z"), Seen::MessageId("a@b".into()));
+        assert_eq!(Seen::of(b"Subject: s\n\nx", "2026-12-05T01:38:10Z"), Seen::Arrival("2026-12-05T01:38:10Z".into(), 13));
     }
 
     #[test]

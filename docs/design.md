@@ -489,7 +489,7 @@ The unit mounts `posthold.toml` alone into a hidden `/etc/posthold`, because the
 | Alias to several or outside addresses | Stalwart mailing list | `team@` delivered to alice and bob |
 | Catch-all `@domain` | The domain's catch-all address | `anything@example.org` delivered to carol |
 | Maildir++ folders and flags | Mailboxes and keywords; Sent, Drafts, Trash, Spam and Archive map to roles; nested folders kept | 1,200 messages in 1.2 s; every folder count and all 130 flagged messages match |
-| Nextcloud contacts and calendars (`owncloud/owncloud.db`) | CardDAV and CalDAV, as the user's default books | 5 contacts and 3 events |
+| Nextcloud contacts and calendars (`owncloud/owncloud.db`) | CardDAV and CalDAV, as the user's default books; Nextcloud's system address book (its list of accounts) is left out | 5 contacts and 3 events |
 | Send-only alias (permitted senders, no destination) | Not migrated; reported | Reported |
 | TOTP secrets | Not migrated; reported | See below |
 | `dns/custom.yaml` | Reported; belongs in `posthold.toml` | Reported |
@@ -502,7 +502,7 @@ Cutover:
 1. Install Posthold on a new server with the same domains in `posthold.toml`.
 2. Copy `/home/user-data` and run `posthold migrate`.
 3. At the registrar, point the NS and glue records at the server and set the DS record `posthold check` prints.
-4. After the old NS records expire from caches, run `posthold migrate` again for mail that reached the old server in between.
+4. After the old NS records expire from caches, run `posthold migrate` again for mail that reached the old server in between. A repeat run skips what an earlier one imported: users and lists that exist, and messages already in the same mailbox, matched by Message-ID (or, without one, by arrival time and size). Contacts and calendars are written to the same addresses again. Flags changed on the old server in between are not carried over.
 
 ## Prototype results
 
@@ -519,7 +519,7 @@ A prototype answered all six open questions on 2026-12-16. It ran Stalwart 1.3.0
 
 Still open:
 
-- [ ] Can a repeat `posthold migrate` skip messages already imported, matching on Message-ID per mailbox? Today a second run imports duplicates.
+- [x] Can a repeat `posthold migrate` skip messages already imported, matching on Message-ID per mailbox? Yes: against a real Mail-in-a-Box backup on 17 December 2026, a second run imported only the one message added in between and skipped 712; Stalwart then held 713.
 - [ ] How well does the restic format deduplicate Stalwart's nightly full backups with compression off?
 - [ ] How do RAM and disk grow with real mailbox sizes? The prototype only measured a few megabytes of mail.
 - [ ] Does `preserve_hostname` keep the hostname across a reboot on Hetzner Cloud?
