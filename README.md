@@ -77,9 +77,8 @@ switch to bring over mail that arrived in between.
 
 **Early software.** It runs mail.posthold.org, and changes to the system it
 sets up are tested end to end in a Debian 13 test bed. Expect changes between releases,
-and read the release notes before upgrading. Known gaps: editing DNS records,
-websites and backups from the panel (they live in `posthold.toml` for now),
-sending mail over IPv6, and [a few more](docs/guide.md#known-limitations).
+and read the release notes before upgrading. See the
+[known limitations](docs/guide.md#known-limitations).
 
 Missing something you rely on? [Open an issue](https://github.com/zkanda/posthold/issues).
 

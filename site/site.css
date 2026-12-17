@@ -178,6 +178,8 @@
   /* Install */
   .install { padding-block: 4rem; color: var(--night-fg); background: var(--night); }
   .install h2 { color: #FFFDF9; }
+  .install p a { color: inherit; }
+  .install p a:hover { color: #FFFDF9; }
   .steps { padding-inline-start: 1.375rem; font-size: 1.1875rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(26.25rem, 100%), 1fr)); gap: .625rem 3rem; }
   .terminal {
     padding: 1.375rem 1.5rem; overflow-x: auto;
@@ -200,6 +202,22 @@
   .missing-text p { max-inline-size: 42.5rem; font-size: 1.1875rem; color: var(--soft); }
   .missing .actions { margin-block-start: .625rem; }
   .missing .pigeon { padding: 1rem; background: #EBDFCC; border-radius: 50%; }
+
+  /* The guide (guide/index.html, rendered from docs/guide.md) */
+  .doc { max-inline-size: 52rem; padding-block: 3.5rem 4.5rem; }
+  .doc > * + * { margin-block-start: 1rem; }
+  .doc h1 { font-size: clamp(2.25rem, 5vw, 3rem); }
+  .doc h2 { margin-block-start: 3.5rem; padding-block-start: 1.5rem; font-size: clamp(1.625rem, 3.5vw, 2.125rem); border-block-start: 1px solid var(--line); }
+  .doc ul, .doc ol { padding-inline-start: 1.5rem; }
+  .doc li + li { margin-block-start: .375rem; }
+  .doc pre { padding: 1rem 1.25rem; overflow-x: auto; font-size: .9375rem; line-height: 1.55; background: var(--code); border: 1px solid var(--line-soft); border-radius: var(--radius-l); }
+  .doc li code { padding: .125rem .375rem; background: var(--code); border-radius: .375rem; }
+  .doc table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 1rem; }
+  .doc th, .doc td { padding: .625rem .875rem; text-align: start; vertical-align: top; border: 1px solid var(--line); }
+  .doc th { background: var(--head); }
+  .doc figure { margin-inline: 0; }
+  .doc img { display: block; max-inline-size: 100%; block-size: auto; border: 1px solid var(--line); border-radius: var(--radius-l); }
+  .doc figcaption { margin-block-start: .5rem; font-size: 1rem; color: var(--muted); }
 
   /* Footer */
   .site-footer { background: var(--card); border-block-start: 1px solid var(--line); }
