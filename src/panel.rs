@@ -39,18 +39,31 @@ pub enum Request {
     Check,
 }
 
-/// The latest check: when it ran and what it found.
+/// The latest check: when it ran, who started it, and what it found.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     /// Unix seconds.
     pub at: u64,
+    /// `None` in a status saved before this was recorded.
+    #[serde(default)]
+    pub by: Option<By>,
     pub report: Report,
+}
+
+/// Who started a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    /// `posthold report`, from its nightly timer.
+    Nightly,
+    /// "Run check now".
+    Panel,
 }
 
 /// Saves a check for the status page. Root only: the panel reads it through
 /// a read-only view.
-pub fn save_status(report: Report) -> Result<()> {
-    let status = Status { at: now(), report };
+pub fn save_status(report: Report, by: By) -> Result<()> {
+    let status = Status { at: now(), by: Some(by), report };
     let json = serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(paths::PANEL_DIR).map_err(|e| format!("{}: {e}", paths::PANEL_DIR))?;
     system::write_file(paths::PANEL_STATUS, &json, 0o600, system::ROOT).map(|_| ())
@@ -119,7 +132,7 @@ pub fn run_queue() -> Result<()> {
             }
         };
         println!("queue: check: {} failed, {} warning(s){}", report.fails(), report.problems().count() - report.fails(), report.error.as_deref().map(|e| format!("; stopped: {e}")).unwrap_or_default());
-        save_status(report)
+        save_status(report, By::Panel)
     } else {
         Ok(())
     };

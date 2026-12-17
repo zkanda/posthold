@@ -401,9 +401,63 @@ The panel edits `posthold.toml` and runs `apply`, with the same parsing and chec
 - **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
 - **Sessions.** A cookie signed with HMAC-SHA256, holding the username and an expiry 12 hours on: `HttpOnly`, `Secure`, `SameSite=Lax` (Lax, so it survives the return from Stalwart when the mail hostname is on another site). The key is `/var/lib/posthold/panel/session.key`, made by `apply`, not backed up; a new key signs everyone out. Form posts carry a CSRF token (an HMAC of the session cookie), and a browser `Origin` must be the panel's or `null`. Pages forbid framing, caching and any outside resource. The referrer policy is `same-origin`: with `no-referrer`, browsers send `Origin: null` on every form post. Sign-out ends the cookie in that browser only; a copied cookie stays valid until it expires (server-side sessions are a later step).
 - **Queue.** `serve` has no privileges, so it writes requests (`{"action":"check"}`) into `/var/lib/posthold/panel/queue`, its only writable path. `posthold-queue.path` starts `posthold queue` as root whenever a request waits. It first takes every request (renamed `.taken`, which the path unit ignores), then loads `posthold.toml`, runs them, saves the result and removes them. Nothing that can fail comes before the taking, so a broken `posthold.toml` shows as the check's error on the status page instead of a request that restarts the service until systemd stops it. Several clicks are one check. `check` fails when the path unit is not active, and `apply` resets and starts it.
-- **Status.** `check` builds a typed `findings::Report`. The CLI prints it, the nightly report mails its problems, and both the nightly report and the queue save it to `/var/lib/posthold/panel/check.json`. The status page shows problems first, then waiting items, then every check, with "Run check now".
+- **Status.** `check` builds a typed `findings::Report`. The CLI prints it, the nightly report mails its problems, and both the nightly report and the queue save it to `/var/lib/posthold/panel/check.json`. The status page shows problems first, then waiting items, then every check, with "Run check now"; see Status page below.
 - **Redirects.** `/webmail`, `/users` and `/account` go to Stalwart's webmail, `/admin` and `/account` on the mail hostname.
 - **Checks.** `check` reports the client registration, the cookie key, the queue's path unit, and that `https://admin.<primary domain>/` answers 303 (to the sign-in).
+
+#### Status page
+
+Redesigned on 17 December 2026; mockup in the Posthold panel design canvas. The old page showed each finding as `level component: message`, the way `check` prints it. The redesign keeps the same report and the same order (problems, then waiting, then the rest) and changes what the admin reads.
+
+*The page, top to bottom*
+
+```
+ ┌─ trencadís band ────────────────────────────────────────────────────┐
+ │ [mark] posthold                Webmail ↗  Users ↗ │ admin@…  Sign out │
+ ├─────────────────────────────────────────────────────────────────────┤
+ │ (pigeon) One thing needs you                       [Run check now]  │
+ │          Checked 3 hours ago, by the nightly check.                 │
+ │ Needs you              FAIL  title · detail · raw line  [fix]       │
+ │ Waiting, nothing to do WAIT  title · detail · raw line              │
+ │ For your registrar     posthold.org  23131 13 2 …                   │
+ │ 22 checks pass                                        [Show all]    │
+ │ In Stalwart            Webmail · Users and aliases · Your account   │
+ └─────────────────────────────────────────────────────────────────────┘
+```
+
+- **Headline.** One sentence from the counts: "One thing needs you", "Everything checks out", or "Checking your server…" while a check runs. The pigeon mascot shows the same state: worried, happy or waiting. The line below says when the check ran and whether the nightly timer or a person started it.
+- **Problems in plain words.** Each `FAIL` and `warn` shows a title ("The off-site copy is 61 hours old"), one sentence on why it matters, the raw `check` line in small type for searching and support, and a fix: a command to run as root, or a link such as a blocklist's removal form. A finding without help shows its raw line as the title.
+- **Waiting.** `wait` findings get their own heading, "Waiting, nothing to do", so a new domain's pending certificate or DKIM key does not read as an alarm.
+- **For your registrar.** Each domain's DS record in its own box, selectable in one click, instead of an `info` line among the checks.
+- **Passing checks.** One count, "22 checks pass", and a "Show all" that lists them by area (DNS, Mail, Websites, Backups, Panel, Reputation, System). A `<details>` element, so it needs no script.
+- **In Stalwart.** Webmail, users and aliases, and the admin's own account, as today's Apps.
+- **Header.** No server name: the admin already typed the panel's address. No tabs until a second page exists.
+
+**Typing.** The wording lives in the checks, not in a table that matches messages in the panel, so a reworded message cannot lose its help. `findings::Finding` gains `help: Option<Help>`, with `Help { title, detail, fix: Option<Fix> }` and `Fix::Run { command }` or `Fix::Open { url }`. `Report::push` and `check` return the finding just added, so a check writes `r.check(ok, "backup", line).help(title, detail).fix(Fix::run("journalctl -u posthold-backup"))`; help on a passing check is dropped. `Report` gains `registrar: Vec<Ds>`, filled by `Report::ds`, which also pushes today's `info` line, so the CLI and the nightly mail print what they print now. `panel::Status` gains `by`, the nightly report or the panel, for the line under the headline. All three new fields default when missing, so a `check.json` saved by an older version still loads. The nightly mail can use the titles later; this change leaves it as it is.
+
+**Fonts.** Fraunces (headings), Alegreya Sans (text) and Gwendolyn (the wordmark), Latin subsets in WOFF2, about 175 KB, compiled into the binary and served by the panel under `/assets/fonts/`. Nothing loads from elsewhere. Assets are the only responses that may be cached, for a week; the stylesheet's URL carries the version, so an upgrade fetches it anew. All three are under the SIL Open Font License 1.1; their license files ship in the repository beside them. Code and raw lines use the system's monospace font.
+
+**Dark mode.** The panel follows the system setting today and keeps doing so, with a dark palette of the same colours: warm near-black ground, sand text, a lighter Mediterranean blue, and the same red, amber and green chips at contrast that passes 4.5:1.
+
+**Stylesheet.** One file, `assets/panel.css`, compiled into the binary and served at `/assets/panel.css`. Its rules sit in cascade layers (`reset, base, components, pages, utilities`), so a later layer wins without specificity contests; colours, spacing and fonts are custom properties, swapped for dark mode. Templates carry classes only, no `style` attributes or `<style>` blocks, so the content security policy is `default-src 'none'; style-src 'self'; font-src 'self'`, with no `'unsafe-inline'`. A test fails if a rendered page contains `style=`.
+
+**No script.** Pages stay plain HTML and CSS. "Run check now" stays a form post; while it runs, the page refreshes itself every 3 seconds, as now.
+
+**Motion.** CSS only, small and quick: 150 to 250 ms, moving only `opacity` and `transform`, and all of it inside `@media (prefers-reduced-motion: no-preference)`, so people who turn motion off get none. Where a browser lacks a feature, the page works the same without the motion.
+
+| Where | What moves | How |
+| --- | --- | --- |
+| Between pages and after "Run check now" | The old page fades into the new one; the headline and pigeon stay in place | Cross-document view transitions: `@view-transition { navigation: auto; }`, with `view-transition-name` on the headline and pigeon. Chromium and Safari support them; elsewhere the page swaps as today |
+| While a check runs | The pigeon's three waiting dots pulse one after another; the button shows "Checking…" | `@keyframes` on the dots' opacity |
+| Show all | The list of passing checks slides open | `interpolate-size: allow-keywords` and a transition on `::details-content`; browsers without them open it at once |
+| Buttons, links, cards | Border and background ease on hover and keyboard focus; a press sinks by 1 px | `transition` on colour and `transform` |
+| A finished check | The headline's pigeon changes mood with a short fade | Part of the view transition |
+
+No entrance animation on the findings: the page reloads every 3 seconds while a check runs, and rows sliding in each time would distract. To be checked in the bed: whether the timed refresh counts as a reload, which view transitions skip, and if so whether a refresh to `/` by URL keeps the fade.
+
+**Tests.** Unit tests: help is dropped on passing checks, an old `check.json` loads, the page renders problems, waiting items, DS records and the grouped passing checks from a sample report, and only the known assets are served. Still to do in the bed: the page with a failing S3 copy, a pending certificate and a clean run, in light and dark.
+
+**Later.** DNS, Websites and Backups pages (mocked up on the same canvas) need the queue to carry more than `check`: `apply`, "back up now" and "retry certificate". Tabs arrive with the second page.
 
 ### Websites
 

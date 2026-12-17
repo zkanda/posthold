@@ -1,0 +1,10 @@
+<div class="finding finding-{{ p.class }}">
+  <span class="chip chip-{{ p.class }}">{{ p.level }}</span>
+  <div class="finding-what">
+    <div class="finding-title">{{ p.title }}</div>
+    {% if let Some(detail) = p.detail %}<div class="finding-detail">{{ detail }}</div>{% endif %}
+    {% if p.show_raw %}<div class="finding-raw">{{ p.raw }}</div>{% endif %}
+  </div>
+  {% if let Some(command) = p.command %}<div class="finding-fix"><span class="finding-fix-label">On the server, as root:</span><code class="copyable">{{ command }}</code></div>{% endif %}
+  {% if let Some(url) = p.url %}<a class="button" href="{{ url }}" rel="noopener noreferrer">Ask for removal</a>{% endif %}
+</div>

@@ -4,61 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="/assets/panel.css?v={{ crate::serve::panel::ASSET_VERSION }}">
 {% block head %}{% endblock %}
-<title>{% block title %}{% endblock %} · {{ server }}</title>
-<style>
-  :root { --fg: #1d2125; --muted: #5d6670; --line: #d9dee3; --bg: #fff; --card: #f6f8fa;
-          --fail: #b42318; --fail-bg: #fef3f2; --warn: #9a6700; --warn-bg: #fff8e1;
-          --ok: #1a7f37; --accent: #0b57d0; }
-  @media (prefers-color-scheme: dark) {
-    :root { --fg: #e6e8eb; --muted: #a0a8b1; --line: #343a40; --bg: #15181b; --card: #1d2125;
-            --fail: #ff8a80; --fail-bg: #3a1d1b; --warn: #f2c94c; --warn-bg: #33290f;
-            --ok: #7ee2a8; --accent: #8ab4f8; }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
-  header { border-bottom: 1px solid var(--line); }
-  .bar { max-width: 56rem; margin: 0 auto; padding: .75rem 1.25rem; display: flex; gap: 1.25rem; align-items: center; flex-wrap: wrap; }
-  .brand { font-weight: 600; margin-right: auto; }
-  .brand span { color: var(--muted); font-weight: 400; }
-  nav a, nav button { color: var(--fg); text-decoration: none; background: none; border: 0; font: inherit; cursor: pointer; padding: 0; }
-  nav a:hover, nav button:hover { color: var(--accent); }
-  nav form { display: inline; }
-  main { max-width: 56rem; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
-  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
-  h2 { font-size: 1.05rem; margin: 2rem 0 .5rem; }
-  .muted { color: var(--muted); }
-  .button { display: inline-block; padding: .45rem .9rem; border: 1px solid var(--line); border-radius: 6px;
-            background: var(--card); color: var(--fg); font: inherit; cursor: pointer; text-decoration: none; }
-  .button:hover:not(:disabled) { border-color: var(--accent); }
-  .button:disabled { opacity: .6; cursor: default; }
-  ul.findings { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-  ul.findings li { padding: .5rem .75rem; border-top: 1px solid var(--line); display: flex; gap: .75rem; }
-  ul.findings li:first-child { border-top: 0; }
-  .level { flex: 0 0 3rem; font: 600 .75rem/1.9 ui-monospace, monospace; text-transform: uppercase; }
-  .component { color: var(--muted); }
-  li.fail { background: var(--fail-bg); } li.fail .level { color: var(--fail); }
-  li.warn { background: var(--warn-bg); } li.warn .level { color: var(--warn); }
-  li.ok .level { color: var(--ok); }
-  li.wait .level, li.info .level { color: var(--muted); }
-  .summary { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin: 1rem 0; }
-  .pill { font-weight: 600; }
-  .pill.bad { color: var(--fail); } .pill.good { color: var(--ok); }
-  details { margin-top: 2rem; } summary { cursor: pointer; font-weight: 600; }
-  details ul.findings { margin-top: .75rem; }
-  .apps { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; }
-  .apps a { display: block; padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 8px; color: var(--fg); text-decoration: none; background: var(--card); }
-  .apps a:hover { border-color: var(--accent); }
-  .apps b { display: block; }
-  .error { padding: .75rem 1rem; border-radius: 8px; background: var(--fail-bg); color: var(--fail); }
-</style>
+<title>{% block title %}{% endblock %} · Posthold</title>
 </head>
 <body>
-<header><div class="bar">
-  <div class="brand">Posthold <span>{{ server }}</span></div>
-  {% block nav %}{% endblock %}
-</div></header>
-<main>
+<header class="site-header">
+  <svg class="site-header-band" aria-hidden="true"><defs><pattern id="trencadis" width="64" height="8" patternUnits="userSpaceOnUse"><path d="M0 0h14l-3 8H0z" fill="#1D5B9E" stroke="#FFFDF9" stroke-width="1.2"/><path d="M14 0h11l2 8H11z" fill="#D9A441" stroke="#FFFDF9" stroke-width="1.2"/><path d="M25 0h13l-4 8h-7z" fill="#B5482A" stroke="#FFFDF9" stroke-width="1.2"/><path d="M38 0h9l3 8H34z" fill="#6E8B3D" stroke="#FFFDF9" stroke-width="1.2"/><path d="M47 0h17v8H50z" fill="#3E8FC4" stroke="#FFFDF9" stroke-width="1.2"/></pattern></defs><rect width="100%" height="8" fill="url(#trencadis)"/></svg>
+  <div class="site-header-bar">
+    <a class="brand" href="/">
+      <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><path d="M9 0H25L34 9V25L25 34H9L0 25V9Z" fill="#1D5B9E"/><path d="M10 17L4 20L10 22Z" fill="#F2A23A"/><circle cx="18" cy="19" r="9" fill="#fff"/><path d="M19 10c0-3 3-4 5.5-2" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/><circle cx="15.5" cy="17.5" r="2" fill="#1C1A17"/><path d="M11 27c4 4 12 4 16 0" stroke="#F2C46B" stroke-width="3" fill="none" stroke-linecap="round"/></svg>
+      <span class="brand-wordmark">posthold</span>
+    </a>
+    {% block nav %}{% endblock %}
+  </div>
+</header>
+<main class="page">
 {% block main %}{% endblock %}
 </main>
 </body>

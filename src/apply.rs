@@ -11,7 +11,7 @@ use crate::{
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
     dns::{self, Transport},
     paths, release,
-    findings::{Level, Report},
+    findings::{Fix, Level, Report},
     panel,
     stalwart::{self, Stalwart},
     system,
@@ -985,7 +985,10 @@ fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, r: &mut Report) {
                 let now = acme::now();
                 let ok = now < info.overdue_after();
                 let note = if ok { "" } else { "; Stalwart's renewal is failing, see `journalctl -u stalwart`" };
-                return r.check(ok, "stalwart", format!("certificate for {host}, {} days left{note}", info.days_left(now)));
+                r.check(ok, "stalwart", format!("certificate for {host}, {} days left{note}", info.days_left(now)))
+                    .help(format!("The mail certificate for {host} is not renewing"), format!("It has {} days left. Mail clients warn, then refuse to connect, once it expires.", info.days_left(now)))
+                    .fix(Fix::run("journalctl -u stalwart"));
+                return;
             }
             Err(e) => e,
         },
@@ -995,11 +998,16 @@ fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, r: &mut Report) {
     let zone = cfg.domains.iter().find(|d| host.is_in(d)).unwrap_or(host);
     let delegated = dns::ns(zone.as_str()).is_ok_and(|ns| ns.contains(&host.child("ns1").to_string()));
     if no_provider {
-        r.check(false, "stalwart", format!("{host} has no trusted certificate ({why}): Stalwart has no ACME provider; `posthold apply` registers one"));
+        r.check(false, "stalwart", format!("{host} has no trusted certificate ({why}): Stalwart has no ACME provider; `posthold apply` registers one"))
+            .help(format!("Mail on {host} has no trusted certificate"), "Mail clients warn or refuse to connect. Stalwart has no way to order one yet.")
+            .fix(Fix::run("posthold apply"));
     } else if !delegated {
-        r.push(Level::Wait, "stalwart", format!("{host}: the certificate waits until resolvers see this server's nameservers"));
+        r.push(Level::Wait, "stalwart", format!("{host}: the certificate waits until resolvers see this server's nameservers"))
+            .help(format!("The mail certificate for {host} waits for its nameservers"), format!("Resolvers don't see this server as {zone}'s nameserver yet. That can take up to a day after changing nameservers at the registrar."));
     } else {
-        r.check(false, "stalwart", format!("{host} has no trusted certificate ({why}); see `journalctl -u stalwart`"));
+        r.check(false, "stalwart", format!("{host} has no trusted certificate ({why}); see `journalctl -u stalwart`"))
+            .help(format!("Mail on {host} has no trusted certificate"), "Mail clients warn or refuse to connect. Stalwart's log says why ordering failed.")
+            .fix(Fix::run("journalctl -u stalwart"));
     }
 }
 
@@ -1009,27 +1017,44 @@ const STALWART_IMAPS: &str = "127.0.0.1:993";
 /// The daemon, each website's certificate, and what port 443 and 80 answer.
 fn check_web(cfg: &Config, r: &mut Report) {
     let running = system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok();
-    r.check(running, "web", "posthold serve running");
-    r.check(system::run("systemctl", &["is-enabled", "--quiet", "posthold-renew.timer"]).is_ok(), "web", "hourly certificate renewal enabled");
+    r.check(running, "web", "posthold serve running")
+        .help("Port 443 is not answering", "posthold serve is stopped, so websites, webmail over HTTPS and this panel are down.")
+        .fix(Fix::run("systemctl restart posthold-serve"));
+    r.check(system::run("systemctl", &["is-enabled", "--quiet", "posthold-renew.timer"]).is_ok(), "web", "hourly certificate renewal enabled")
+        .help("Website certificates are not renewing", "The hourly renewal is off, so certificates expire within 90 days.")
+        .fix(Fix::run("posthold apply"));
     let routes = web::routes(cfg);
     let now = acme::now();
     let mut served = Vec::new();
     for plan in routes.certs() {
         let names = plan.names.iter().map(Fqdn::as_str).collect::<Vec<_>>().join(", ");
         match acme::read(&plan.domain) {
-            Ok(Some(info)) if !info.covers(&plan) => r.check(false, "web", format!("{}: certificate does not cover {names}; `posthold renew` orders a new one", plan.domain)),
+            Ok(Some(info)) if !info.covers(&plan) => {
+                r.check(false, "web", format!("{}: certificate does not cover {names}; `posthold renew` orders a new one", plan.domain))
+                    .help(format!("{}'s certificate misses a name", plan.domain), format!("It must cover {names}. Visitors to a missing name see a warning."))
+                    .fix(Fix::run("posthold renew"));
+            }
             Ok(Some(info)) => {
                 let ok = now < info.overdue_after();
-                r.check(ok, "web", format!("{}: certificate for {names}, {} days left{}", plan.domain, info.days_left(now), if ok { "" } else { "; renewal is failing, see `journalctl -u posthold-renew`" }));
+                r.check(ok, "web", format!("{}: certificate for {names}, {} days left{}", plan.domain, info.days_left(now), if ok { "" } else { "; renewal is failing, see `journalctl -u posthold-renew`" }))
+                    .help(format!("{}'s certificate is not renewing", plan.domain), format!("It has {} days left. Visitors see a warning once it expires.", info.days_left(now)))
+                    .fix(Fix::run("journalctl -u posthold-renew"));
                 served.push(plan);
             }
             Ok(None) => match dns::ns(plan.domain.as_str()) {
                 Ok(ns) if ns.contains(&cfg.hostname.child("ns1").to_string()) => {
                     r.check(false, "web", format!("{}: no certificate yet; see `journalctl -u posthold-renew`", plan.domain))
+                        .help(format!("{} has no certificate", plan.domain), "Ordering one failed, so the site shows a self-signed certificate and visitors see a warning.")
+                        .fix(Fix::run("journalctl -u posthold-renew"));
                 }
-                _ => r.push(Level::Wait, "web", format!("{}: the certificate waits until resolvers see this server's nameservers", plan.domain)),
+                _ => {
+                    r.push(Level::Wait, "web", format!("{}: the certificate waits until resolvers see this server's nameservers", plan.domain))
+                        .help(format!("{}'s certificate waits for its nameservers", plan.domain), format!("Resolvers don't see this server as {}'s nameserver yet. Until they do, the site uses a self-signed certificate. That can take up to a day after changing nameservers at the registrar.", plan.domain));
+                }
             },
-            Err(e) => r.check(false, "web", format!("{}: {e}", plan.domain)),
+            Err(e) => {
+                r.check(false, "web", format!("{}: {e}", plan.domain));
+            }
         }
     }
     if !running {
@@ -1039,7 +1064,7 @@ fn check_web(cfg: &Config, r: &mut Report) {
     match serve::probe(cfg.hostname.as_str(), "/") {
         Ok(_) => r.check(true, "web", format!("{} reaches Stalwart through port 443", cfg.hostname)),
         Err(e) => r.check(false, "web", format!("{} through port 443: {e}", cfg.hostname)),
-    }
+    };
     for plan in served {
         let (crt, _) = acme::files(&plan.domain);
         let want = std::fs::read(&crt).ok().and_then(|pem| serve::leaf_der(&pem));
@@ -1057,13 +1082,13 @@ fn check_web(cfg: &Config, r: &mut Report) {
                     format!("https://{name}/ answers {}{}", p.status, if Some(&p.leaf) == want.as_ref() { "" } else { " with a different certificate than the stored one" }),
                 ),
                 Err(e) => r.check(false, "web", format!("https://{name}/: {e}")),
-            }
+            };
         }
     }
     match serve::probe_http(cfg.primary().as_str()) {
         Ok(location) => r.check(location == format!("https://{}/", cfg.primary()), "web", format!("http://{}/ redirects to {location}", cfg.primary())),
         Err(e) => r.check(false, "web", format!("http://{}/: {e}", cfg.primary())),
-    }
+    };
 }
 
 // ---------- check ----------
@@ -1120,10 +1145,14 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
     }
     for (zone, total, missing) in crate::records::status(cfg) {
         let note = if missing.is_empty() { String::new() } else { format!(" (missing: {}); run `posthold apply`", missing.join(", ")) };
-        r.check(missing.is_empty(), "dns", format!("{zone}: {} of {total} custom records served{note}", total - missing.len()));
+        r.check(missing.is_empty(), "dns", format!("{zone}: {} of {total} custom records served{note}", total - missing.len()))
+            .help(format!("Some of {zone}'s own DNS records are missing"), format!("{} of the [[record]] tables in posthold.toml are not served.", missing.len()))
+            .fix(Fix::run("posthold apply"));
     }
     for (name, missing, total) in dns_status(cfg, &s)? {
-        r.check(missing.is_empty(), "dns", format!("{name}: {} of {total} RRsets Stalwart intends are served{}", total - missing.len(), if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) }));
+        r.check(missing.is_empty(), "dns", format!("{name}: {} of {total} RRsets Stalwart intends are served{}", total - missing.len(), if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) }))
+            .help(format!("Some of {name}'s mail records are missing"), "Records Stalwart needs for mail, such as MX, SPF or DKIM, are not served. Mail to or from this domain may fail or land in spam.")
+            .fix(Fix::run("posthold apply"));
         let mut seen = Vec::new();
         for rec in own_records(cfg, &name).iter().filter(|rec| !matches!(rec.rdata, Rdata::Soa { .. })) {
             let key = (rec.owner.clone(), rec.rdata.rtype());
@@ -1150,11 +1179,17 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
                     r.check(served == want, "dns", format!("{name} CAA pins {who}{}", if served == want { "" } else { "; `posthold apply` writes it" }));
                 }
             }
-            Err(e) => r.check(false, "dns", format!("{name} CAA: {e}")),
+            Err(e) => {
+                r.check(false, "dns", format!("{name} CAA: {e}"));
+            }
         }
         match Knot.ds(&name) {
-            Some(ds) => r.push(Level::Info, name.as_str(), format!("DS for the registrar: {ds}")),
-            None => r.check(false, "dnssec", format!("{name} has no CDS record")),
+            Some(ds) => r.ds(name.as_str(), &ds),
+            None => {
+                r.check(false, "dnssec", format!("{name} has no CDS record"))
+                    .help(format!("{name} is not signed yet"), "Knot has not published the key the registrar needs for DNSSEC.")
+                    .fix(Fix::run("posthold apply"));
+            }
         }
     }
 
@@ -1167,7 +1202,9 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
                 Ok(n) => format!(" ({n} SOA records)"),
                 Err(e) => format!(" ({e})"),
             };
-            r.check(matches!(answer, Ok(1)), "dns", format!("Knot answers on {addr} over {transport}{detail}"));
+            r.check(matches!(answer, Ok(1)), "dns", format!("Knot answers on {addr} over {transport}{detail}"))
+                .help(format!("The nameserver is not answering on {addr} over {transport}"), "Resolvers that ask this way can't find your domains, so mail and websites fail for them.")
+                .fix(Fix::run("systemctl restart knot"));
         }
     }
 
@@ -1179,7 +1216,9 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
         let ok = lists.iter().any(|l| {
             l.value.name == POSTMASTER && stalwart::id_str(&l.value.domain_id) == domain.id && l.value.recipients.contains(&cfg.admin_email.to_string())
         });
-        r.check(ok, "stalwart", format!("postmaster@{zone} forwards to {}", cfg.admin_email));
+        r.check(ok, "stalwart", format!("postmaster@{zone} forwards to {}", cfg.admin_email))
+            .help(format!("postmaster@{zone} reaches no one"), format!("Reports about {zone}'s mail are sent there; they should reach {}.", cfg.admin_email))
+            .fix(Fix::run("posthold apply"));
     }
 
     // Advertised services match what is served.
@@ -1200,22 +1239,29 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
                 }
                 DkimRotationStage::Pending => {
                     pending += 1;
-                    r.push(Level::Wait, "dkim", format!("{zone}: key {selector} pending; mail from {zone} is unsigned until a key is active"));
+                    r.push(Level::Wait, "dkim", format!("{zone}: key {selector} pending; mail from {zone} is unsigned until a key is active"))
+                        .help(format!("{zone}'s signing key is pending"), format!("Mail from {zone} goes out unsigned until Stalwart sees the key in DNS and turns it on."));
                 }
                 DkimRotationStage::Retiring | DkimRotationStage::Retired => {}
             }
         }
         if active + pending == 0 {
-            r.check(false, "dkim", format!("{zone} has no active or pending key"));
+            r.check(false, "dkim", format!("{zone} has no active or pending key"))
+                .help(format!("{zone} has no signing key"), format!("Mail from {zone} goes out unsigned and is more likely to land in spam."))
+                .fix(Fix::run("posthold apply"));
         }
     }
 
     // System hostname matches posthold.toml.
     let host = system_hostname().unwrap_or_default();
-    r.check(host == cfg.hostname.as_str(), "system", format!("hostname is {host}{}", if host == cfg.hostname.as_str() { String::new() } else { format!(", not {}", cfg.hostname) }));
+    r.check(host == cfg.hostname.as_str(), "system", format!("hostname is {host}{}", if host == cfg.hostname.as_str() { String::new() } else { format!(", not {}", cfg.hostname) }))
+        .help(format!("The server calls itself {host}"), format!("It should be {}, the name mail is sent from.", cfg.hostname))
+        .fix(Fix::run("posthold apply"));
 
     let hosts = std::fs::read_to_string(paths::ETC_HOSTS).unwrap_or_default();
-    r.check(hosts_file(&hosts, &cfg.hostname) == hosts, "system", format!("/etc/hosts names {} at 127.0.1.1", cfg.hostname));
+    r.check(hosts_file(&hosts, &cfg.hostname) == hosts, "system", format!("/etc/hosts names {} at 127.0.1.1", cfg.hostname))
+        .help("/etc/hosts is out of date", format!("It should name {} at 127.0.1.1.", cfg.hostname))
+        .fix(Fix::run("posthold apply"));
 
     check_stalwart_certificate(cfg, &s, r);
 
@@ -1225,7 +1271,9 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
 
     // Backups: a snapshot from the last night, here and in the bucket.
     if cfg.backup.is_off() {
-        r.push(Level::Warn, "backup", "off; set `local = true` under [backup] or run `posthold backup setup`");
+        r.push(Level::Warn, "backup", "off; set `local = true` under [backup] or run `posthold backup setup`")
+            .help("Backups are off", "Nothing is copied, so a lost disk or a mistake loses mail for good.")
+            .fix(Fix::run("posthold backup setup"));
     } else {
         check_backups(cfg, r);
     }
@@ -1235,8 +1283,14 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
     for outcome in crate::blocklist::check(cfg) {
         match outcome {
             crate::blocklist::Outcome::Clear(list) => clear.push(list),
-            crate::blocklist::Outcome::Listed(item, list, removal) => r.push(Level::Warn, "blocklist", format!("{item} is listed on {list}; ask for removal at {removal}")),
-            crate::blocklist::Outcome::Unchecked(list, why) => r.push(Level::Info, "blocklist", format!("could not check {list}: {why}")),
+            crate::blocklist::Outcome::Listed(item, list, removal) => {
+                r.push(Level::Warn, "blocklist", format!("{item} is listed on {list}; ask for removal at {removal}"))
+                    .help(format!("{item} is on the {list} blocklist"), "Some receivers reject mail from listed addresses or file it as spam. Ask the list to remove it.")
+                    .fix(Fix::Open { url: removal.to_string() });
+            }
+            crate::blocklist::Outcome::Unchecked(list, why) => {
+                r.push(Level::Info, "blocklist", format!("could not check {list}: {why}"));
+            }
         }
     }
     if !clear.is_empty() {
@@ -1244,29 +1298,38 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
     }
 
     // Firewall loaded.
-    r.check(system::run("nft", &["list", "table", "inet", "posthold"]).is_ok(), "firewall", "posthold ruleset loaded");
+    r.check(system::run("nft", &["list", "table", "inet", "posthold"]).is_ok(), "firewall", "posthold ruleset loaded")
+        .help("The firewall is not loaded", "Every port on this server is open to the internet.")
+        .fix(Fix::run("posthold apply"));
 
     // Nightly status mail.
     r.check(
         system::run("systemctl", &["is-enabled", "--quiet", "posthold-report.timer"]).is_ok(),
         "report",
         format!("nightly status mail to {} enabled", cfg.admin_email),
-    );
+    )
+    .help("The nightly status mail is off", format!("{} won't hear about problems until someone opens this page.", cfg.admin_email))
+    .fix(Fix::run("posthold apply"));
     Ok(())
 }
 
 /// The panel's sign-in in Stalwart, and root's worker for its requests.
 fn check_panel(cfg: &Config, s: &Stalwart, r: &mut Report) {
     let Some(name) = panel::hostname(cfg) else {
-        return r.push(Level::Info, "panel", format!("none: admin.{} is taken by a [[record]] or the hostname", cfg.primary()));
+        r.push(Level::Info, "panel", format!("none: admin.{} is taken by a [[record]] or the hostname", cfg.primary()));
+        return;
     };
     let want = panel_client_value(&name);
     match s.get::<OAuthClient>("OAuthClient") {
         Ok(clients) => {
             let ok = clients.iter().any(|c| c.value.client_id == panel::CLIENT_ID && same_panel_client(&c.value, &want));
-            r.check(ok, "panel", format!("sign-in through Stalwart for https://{name}{}", if ok { "" } else { "; `posthold apply` registers it" }));
+            r.check(ok, "panel", format!("sign-in through Stalwart for https://{name}{}", if ok { "" } else { "; `posthold apply` registers it" }))
+                .help("Signing in to this panel may fail", "Stalwart doesn't know the panel as it should.")
+                .fix(Fix::run("posthold apply"));
         }
-        Err(e) => r.check(false, "panel", format!("sign-in: {e}")),
+        Err(e) => {
+            r.check(false, "panel", format!("sign-in: {e}"));
+        }
     }
     r.check(std::path::Path::new(paths::PANEL_KEY).exists(), "panel", "cookie key present");
     let enabled = system::run("systemctl", &["is-enabled", "--quiet", "posthold-queue.path"]).is_ok();
@@ -1275,28 +1338,43 @@ fn check_panel(cfg: &Config, s: &Stalwart, r: &mut Report) {
         enabled && active,
         "panel",
         format!("requests run as root through posthold-queue.path{}", if enabled && active { "" } else { "; `posthold apply` restarts it, see `journalctl -u posthold-queue`" }),
-    );
+    )
+    .help("\"Run check now\" won't run", "The panel hands checks to root through a queue, and nothing is reading it.")
+    .fix(Fix::run("posthold apply"));
 }
 
 /// Both copies: a snapshot from the last night, and the bucket's lock.
 fn check_backups(cfg: &Config, r: &mut Report) {
-    r.check(system::run("systemctl", &["is-enabled", "--quiet", "posthold-backup.timer"]).is_ok(), "backup", "nightly timer enabled");
-    let fresh = |store: backup::Store, what: &str| match backup::newest_age_hours(&store) {
-        Ok(Some(h)) => (h < backup::MAX_AGE_HOURS, format!("{what}: newest snapshot is {h} h old (limit {} h)", backup::MAX_AGE_HOURS)),
-        Ok(None) => (false, format!("{what}: no snapshot yet")),
-        Err(e) => (false, format!("{what}: {e}")),
+    r.check(system::run("systemctl", &["is-enabled", "--quiet", "posthold-backup.timer"]).is_ok(), "backup", "nightly timer enabled")
+        .help("Nightly backups are off", "The timer that runs them is disabled, so no new copies are made.")
+        .fix(Fix::run("posthold apply"));
+    // The line `check` prints, and the panel's title and detail should it fail.
+    let fresh = |r: &mut Report, store: backup::Store, what: &str, copy: &str| {
+        let (ok, line, title, detail) = match backup::newest_age_hours(&store) {
+            Ok(Some(h)) => (
+                h < backup::MAX_AGE_HOURS,
+                format!("{what}: newest snapshot is {h} h old (limit {} h)", backup::MAX_AGE_HOURS),
+                format!("The {copy} is {h} hours old"),
+                format!("The nightly backup should keep it under {} hours. Its log says why it didn't.", backup::MAX_AGE_HOURS),
+            ),
+            Ok(None) => (false, format!("{what}: no snapshot yet"), format!("There is no {copy} yet"), "The first one is made at 03:30, or now with `posthold backup`.".to_string()),
+            Err(e) => (false, format!("{what}: {e}"), format!("The {copy} can't be read"), e.to_string()),
+        };
+        r.check(ok, "backup", line).help(title, detail).fix(Fix::run("journalctl -u posthold-backup"));
     };
     if cfg.backup.local {
-        let (ok, line) = fresh(backup::Store::Local(paths::LOCAL_REPO), "local");
-        r.check(ok, "backup", line);
+        fresh(r, backup::Store::Local(paths::LOCAL_REPO), "local", "copy on this server");
     } else {
         r.push(Level::Info, "backup", "no copy on this server (local = false)");
     }
     match &cfg.backup.s3 {
-        None => r.push(Level::Warn, "backup", "no off-site copy; run `posthold backup setup`"),
+        None => {
+            r.push(Level::Warn, "backup", "no off-site copy; run `posthold backup setup`")
+                .help("Backups stay on this server", "If its disk dies, mail and settings are gone. An S3 bucket keeps a copy that can't be deleted.")
+                .fix(Fix::run("posthold backup setup"));
+        }
         Some(target) => {
-            let (ok, line) = fresh(backup::Store::S3(target), "S3");
-            r.check(ok, "backup", line);
+            fresh(r, backup::Store::S3(target), "S3", "off-site copy");
             match backup::bucket_lock(target) {
                 Ok(s3::LockState::Default(l)) => r.check(
                     l.days >= 30,
@@ -1304,13 +1382,19 @@ fn check_backups(cfg: &Config, r: &mut Report) {
                     format!("bucket {} locks new objects for {} days ({}{})", target.bucket, l.days, l.mode.to_lowercase(),
                         if l.mode == "GOVERNANCE" { "; a key allowed to bypass governance can still delete" } else { "" }),
                 ),
-                Ok(_) => r.check(false, "backup", format!("bucket {} does not lock new objects", target.bucket)),
+                Ok(_) => r
+                    .check(false, "backup", format!("bucket {} does not lock new objects", target.bucket))
+                    .help(format!("The bucket {} doesn't lock backups", target.bucket), "Anyone with its key could delete every copy. Object lock must be on for the bucket.")
+                    .fix(Fix::run("posthold backup setup")),
                 Err(e) => r.check(false, "backup", format!("bucket {}: {e}", target.bucket)),
-            }
+            };
             match backup::bucket_lifecycle(target) {
-                Ok(ok) => r.check(ok, "backup", format!("bucket {} removes unused data once unlocked (lifecycle rule)", target.bucket)),
+                Ok(ok) => r
+                    .check(ok, "backup", format!("bucket {} removes unused data once unlocked (lifecycle rule)", target.bucket))
+                    .help(format!("The bucket {} keeps old data forever", target.bucket), "Without its lifecycle rule, storage grows and so does the bill.")
+                    .fix(Fix::run("posthold backup setup")),
                 Err(e) => r.check(false, "backup", format!("bucket {} lifecycle: {e}", target.bucket)),
-            }
+            };
         }
     }
 }
