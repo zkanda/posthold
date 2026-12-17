@@ -1485,8 +1485,15 @@ fn check_backups(cfg: &Config, r: &mut Report) {
         .help("Nightly backups are off", "The timer that runs them is disabled, so no new copies are made.")
         .fix(Fix::run("posthold apply"));
     // The line `check` prints, and the panel's title and detail should it fail.
-    let fresh = |r: &mut Report, store: backup::Store, what: &str, copy: &str| {
-        let (ok, line, title, detail) = match backup::newest_age_hours(&store) {
+    // `false` when the repository can't be read at all.
+    let fresh = |r: &mut Report, store: backup::Store, what: &str, copy: &str| -> bool {
+        let reach = match store {
+            backup::Store::Local(_) => "Posthold couldn't open the backup repository on this disk.",
+            backup::Store::S3(_) => "Posthold couldn't reach the bucket, or read the backup in it.",
+        };
+        let read = backup::newest_age_hours(&store);
+        let readable = read.is_ok();
+        let (ok, line, title, detail) = match read {
             Ok(Some(h)) => (
                 h < backup::MAX_AGE_HOURS,
                 format!("{what}: newest snapshot is {h} h old (limit {} h)", backup::MAX_AGE_HOURS),
@@ -1499,9 +1506,10 @@ fn check_backups(cfg: &Config, r: &mut Report) {
                 format!("There is no {copy} yet"),
                 "The first one is made at 03:30, or now with `posthold backup`.".to_string(),
             ),
-            Err(e) => (false, format!("{what}: {e}"), format!("The {copy} can't be read"), e.to_string()),
+            Err(e) => (false, format!("{what}: {e}"), format!("The {copy} can't be read"), format!("{reach} The error is below.")),
         };
         r.check(ok, "backup", line).help(title, detail).fix(Fix::run("journalctl -u posthold-backup"));
+        readable
     };
     if cfg.backup.local {
         fresh(r, backup::Store::Local(paths::LOCAL_REPO), "local", "copy on this server");
@@ -1518,7 +1526,11 @@ fn check_backups(cfg: &Config, r: &mut Report) {
                 .fix(Fix::run("posthold backup setup"));
         }
         Some(target) => {
-            fresh(r, backup::Store::S3(target), "S3", "off-site copy");
+            // An unreadable bucket fails the checks below for the same
+            // reason; one problem is enough.
+            if !fresh(r, backup::Store::S3(target), "S3", "off-site copy") {
+                return;
+            }
             match backup::bucket_lock(target) {
                 Ok(s3::LockState::Default(l)) => r.check(
                     l.days >= 30,
