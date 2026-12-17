@@ -37,6 +37,13 @@
       {% endfor %}
       <div class="site-fact"><dt>Folder</dt><dd><code>{{ s.folder }}</code>{% if !s.uploaded %}<span class="site-note">Visitors see a placeholder until an <code>index.html</code> is here.</span>{% endif %}</dd></div>
       <div class="site-fact"><dt>Upload</dt><dd><code class="copyable">{{ s.upload }}</code><span class="site-note">From the site's folder on your computer, or use SFTP as root.</span></dd></div>
+      {% if let Some(d) = s.registrar %}
+      <div class="site-fact"><dt>At the registrar</dt><dd>
+        {% if !d.glue.is_empty() %}<span class="site-note">Glue records first:</span>{% for ip in d.glue %}<code class="table-line">{{ d.nameservers[0] }} {{ ip }}</code><code class="table-line">{{ d.nameservers[1] }} {{ ip }}</code>{% endfor %}{% endif %}
+        <span class="site-note">Nameservers:</span><code class="table-line">{{ d.nameservers[0] }}</code><code class="table-line">{{ d.nameservers[1] }}</code>
+        <span class="site-note">Set these at {{ s.domain }}'s registrar, if not done yet; mail and the certificate follow once resolvers see them. A day or two later, add the DS record from the Status page.</span>
+      </dd></div>
+      {% endif %}
     </dl>
     {% if s.cert.retry %}
     <form class="site-actions" method="post" action="/websites/renew">
@@ -47,6 +54,22 @@
   </section>
   {% endfor %}
 </div>
+
+<section class="section" aria-labelledby="add-domain">
+  <div><h2 id="add-domain">Add a domain</h2><p class="section-note">It gets mail, DNS and a website here. Saved to <code>posthold.toml</code> and applied at once. A domain inside one listed here joins its zone. To remove a domain, edit <code>posthold.toml</code> over SSH.</p></div>
+  <div class="card table-card">
+    <form class="add" method="post" action="/websites/add">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if let Some(error) = error %}<p class="add-error" id="domain-error" role="alert">{{ error }}</p>{% endif %}
+      <div class="add-fields">
+        <label class="field field-value"><span class="field-label">Domain</span>
+          <input name="domain" value="{{ domain }}" placeholder="example.net" autocomplete="off" spellcheck="false"{% if error.is_some() %} aria-describedby="domain-error"{% endif %}>
+        </label>
+        <button class="button button-primary"{% if running.is_some() %} disabled{% endif %}>Add domain</button>
+      </div>
+    </form>
+  </div>
+</section>
 
 <section class="section" aria-labelledby="port443">
   <div><h2 id="port443">Who answers on port 443</h2><p class="section-note"><code>posthold serve</code> routes by name. Any other name goes to Stalwart, including mail clients' <code>autoconfig</code> and <code>mta-sts</code>.</p></div>

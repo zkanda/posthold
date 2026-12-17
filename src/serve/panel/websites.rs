@@ -3,12 +3,13 @@
 //! 443. `serve` reads all of it itself: `posthold.toml`, the site folders and
 //! the certificates are in its read-only view. Why a certificate is missing
 //! comes from the latest check, which knows whether the domain is delegated.
-//! "Retry certificate now" queues [`Request::Renew`].
+//! "Retry certificate now" queues [`Request::Renew`]; "Add domain" queues
+//! [`Request::AddDomain`], asking [`Request::refused`] first, as the DNS page does.
 
 use super::{Panel, ago, message, render, wait_for};
 use crate::{
     acme::{self, CertInfo},
-    config::{Config, Fqdn},
+    config::{Config, Delegation, Fqdn},
     findings::{Finding, Level},
     panel::{self, Outcome, Request},
     paths,
@@ -32,10 +33,14 @@ struct WebsitesPage {
     running: Option<&'static str>,
     /// Why "Retry certificate now" was refused.
     refused: Option<String>,
-    /// The latest certificate retry.
+    /// The latest certificate retry or added domain.
     last: Option<Last>,
     sites: Vec<SiteCard>,
     routes: Vec<RouteRow>,
+    /// Why "Add domain" was refused.
+    error: Option<String>,
+    /// The add form's domain as typed, kept when refused.
+    domain: String,
 }
 
 struct Last {
@@ -52,6 +57,9 @@ struct SiteCard {
     also: Vec<(Fqdn, &'static str)>,
     folder: String,
     upload: String,
+    /// What to set at the registrar, while the latest check says resolvers
+    /// don't see this server as the domain's nameserver yet.
+    registrar: Option<Delegation>,
 }
 
 /// A certificate in words: `ok`, `wait` or `fail`, a title and a detail.
@@ -122,13 +130,29 @@ fn finding<'a>(saved: Option<&'a panel::Status>, domain: &Fqdn) -> Option<&'a Fi
     saved?.report.findings.iter().find(|f| f.component == "web" && f.level != Level::Ok && f.message.starts_with(&prefix))
 }
 
-fn last(outcomes: &[Outcome], now: u64) -> Option<Last> {
-    let o = outcomes.iter().find(|o| o.request == Request::Renew)?;
+fn last(outcomes: &[Outcome], cfg: &Config, now: u64) -> Option<Last> {
+    let o = outcomes.iter().find(|o| matches!(o.request, Request::Renew | Request::AddDomain { .. }))?;
     let when = ago(now.saturating_sub(o.at));
-    Some(match &o.error {
-        None => Last { ok: true, text: format!("Certificates checked and ordered where due, {when}.") },
-        Some(e) => Last { ok: false, text: format!("Ordering certificates failed, {when}: {e}") },
+    Some(match (&o.request, &o.error) {
+        (Request::AddDomain { domain }, None) => {
+            let next = match cfg.zone_of(domain) {
+                Some(zone) if zone == domain => " Next, at its registrar: the nameservers on its card below.".to_string(),
+                Some(zone) => format!(" It is served from {zone}'s zone, so there is nothing to change at a registrar."),
+                None => String::new(),
+            };
+            Last { ok: true, text: format!("Added {domain}, {when}.{next}") }
+        }
+        (Request::AddDomain { domain }, Some(e)) => Last { ok: false, text: format!("Could not add {domain}, {when}: {e}") },
+        (_, None) => Last { ok: true, text: format!("Certificates checked and ordered where due, {when}.") },
+        (_, Some(e)) => Last { ok: false, text: format!("Ordering certificates failed, {when}: {e}") },
     })
+}
+
+/// The registrar's part for `domain`: for a zone of its own whose certificate
+/// waits, which the latest check says is for its nameservers (or there is no
+/// check yet).
+fn registrar(cfg: &Config, domain: &Fqdn, cert: &CertState) -> Option<Delegation> {
+    (cfg.zone_of(domain) == Some(domain) && cert.class == "wait").then(|| cfg.delegation(domain))
 }
 
 impl WebsitesPage {
@@ -164,9 +188,11 @@ impl WebsitesPage {
                         (n.clone(), what)
                     })
                     .collect();
+                let cert = cert_state(&plan, read(&plan.domain), finding(saved, &plan.domain), now as i64);
                 SiteCard {
                     uploaded: folder.join("index.html").is_file(),
-                    cert: cert_state(&plan, read(&plan.domain), finding(saved, &plan.domain), now as i64),
+                    registrar: registrar(cfg, &plan.domain, &cert),
+                    cert,
                     also,
                     // Root-owned and readable by all: `serve` runs as root without the
                     // capability to read other users' files, so `-a`'s owners and modes could hide them.
@@ -194,9 +220,11 @@ impl WebsitesPage {
             csrf,
             running: running.as_ref().map(Request::doing),
             refused: None,
-            last: last(outcomes, now),
+            last: last(outcomes, cfg, now),
             sites,
             routes: rows,
+            error: None,
+            domain: String::new(),
         }
     }
 }
@@ -255,6 +283,71 @@ pub(super) async fn renew(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(
     }
     eprintln!("posthold serve: panel: {} asked to order certificates", session.user);
     Redirect::to("/websites").into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct AddForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    domain: String,
+}
+
+/// The domain the form names, parsed as `domains` in posthold.toml parses it.
+/// A pasted address (`https://example.net/`) counts as its name.
+fn domain(typed: &str) -> Result<Fqdn, String> {
+    let name = typed.trim();
+    let name = name.strip_prefix("https://").or_else(|| name.strip_prefix("http://")).unwrap_or(name);
+    let name = name.trim_end_matches('/');
+    if name.is_empty() {
+        return Err("Enter a domain, such as example.net.".into());
+    }
+    Fqdn::try_from(name.to_string()).map_err(|_| format!("{name} is not a domain name, such as example.net."))
+}
+
+pub(super) async fn add(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Form<AddForm>) -> Response {
+    let Some(session) = p.post_session(&headers, &form.csrf) else { return p.refused(&headers) };
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("posthold serve: panel: {e}");
+            return message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-serve`.");
+        }
+    };
+    let request = domain(&form.domain).map(|domain| Request::AddDomain { domain });
+    let refused = match &request {
+        Ok(r) => wait_for(panel::running(&p.queue).as_ref()).or_else(|| r.refused(&cfg)),
+        Err(e) => Some(e.clone()),
+    };
+    match (refused, request) {
+        (None, Ok(request)) => {
+            let what = match &request {
+                Request::AddDomain { domain } => domain.to_string(),
+                _ => String::new(),
+            };
+            if let Err(e) = panel::enqueue(&p.queue, &session.user, request) {
+                eprintln!("posthold serve: panel: cannot queue a change: {e}");
+                return message(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Not added",
+                    "The request could not be queued; see `journalctl -u posthold-serve`.",
+                );
+            }
+            eprintln!("posthold serve: panel: {} asked to add the domain {what}", session.user);
+            Redirect::to("/websites").into_response()
+        }
+        (error, _) => {
+            let csrf = p.session(&headers).map(|(_, cookie)| p.csrf(&cookie)).unwrap_or_default();
+            match load(&p, session.user, csrf) {
+                Ok(mut page) => {
+                    page.error = error;
+                    page.domain = form.domain;
+                    (StatusCode::UNPROCESSABLE_ENTITY, render(page)).into_response()
+                }
+                Err(r) => r,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -340,5 +433,70 @@ mod tests {
         assert!(page.last.as_ref().is_some_and(|l| !l.ok && l.text.contains("2 minutes ago: boom")));
         let html = page.render().unwrap();
         assert!(html.contains("Retry certificate now") && html.contains("Placeholder page"));
+        // example.org waits for its nameservers: its card says what to set; no glue outside the hostname's zone.
+        assert!(page.sites[0].registrar.is_none());
+        let d = page.sites[1].registrar.as_ref().unwrap();
+        assert_eq!(
+            (d.nameservers[0].as_str(), d.nameservers[1].as_str(), d.glue.is_empty()),
+            ("ns1.mail.example.com", "ns2.mail.example.com", true)
+        );
+        assert!(html.contains("Set these at example.org's registrar") && html.contains("Add domain"));
+    }
+
+    #[test]
+    fn the_add_form_takes_a_domain() {
+        assert_eq!(domain(" Example.NET ").unwrap().as_str(), "example.net");
+        assert_eq!(domain("https://example.net/").unwrap().as_str(), "example.net");
+        assert!(domain("").unwrap_err().contains("Enter a domain"));
+        assert_eq!(domain("not a domain").unwrap_err(), "not a domain is not a domain name, such as example.net.");
+        assert!(domain("net").is_err());
+    }
+
+    #[test]
+    fn an_added_domain_says_what_comes_next() {
+        let mut c = cfg();
+        let add = |d: &str, error: Option<&str>| Outcome {
+            at: 0,
+            user: "a".into(),
+            request: Request::AddDomain { domain: name(d) },
+            error: error.map(str::to_string),
+        };
+        c.domains.push(name("example.dev"));
+        let text = |o: Outcome| last(&[o], &c, 30).unwrap().text;
+        assert_eq!(
+            text(add("example.dev", None)),
+            "Added example.dev, just now. Next, at its registrar: the nameservers on its card below."
+        );
+        c.domains.push(name("lists.example.org"));
+        assert_eq!(
+            last(&[add("lists.example.org", None)], &c, 30).unwrap().text,
+            "Added lists.example.org, just now. It is served from example.org's zone, so there is nothing to change at a registrar."
+        );
+        let failed = last(&[add("example.dev", Some("apply: boom; posthold.toml is back as it was"))], &c, 30).unwrap();
+        assert!(!failed.ok && failed.text == "Could not add example.dev, just now: apply: boom; posthold.toml is back as it was");
+
+        // The new card: nameservers while it waits; a subdomain has none, and the hostname's zone needs glue.
+        let www = std::env::temp_dir().join(format!("posthold-websites-add-{}", std::process::id()));
+        let mut r = Report::default();
+        r.push(Level::Wait, "web", "example.dev: the certificate waits until resolvers see this server's nameservers");
+        let saved = panel::Status { at: 0, by: None, report: r };
+        let page = WebsitesPage::new("a".into(), "t".into(), &c, &www, |_| Ok(None), None, &[], Some(&saved), 0);
+        let regs: Vec<(&str, bool, bool)> = page
+            .sites
+            .iter()
+            .map(|s| (s.domain.as_str(), s.registrar.is_some(), s.registrar.as_ref().is_some_and(|d| !d.glue.is_empty())))
+            .collect();
+        assert_eq!(
+            regs,
+            [("example.com", true, true), ("example.dev", true, false), ("example.org", true, false), ("lists.example.org", false, false)]
+        );
+
+        // Refused: the form comes back with the domain and why.
+        let mut page = WebsitesPage::new("a".into(), "t".into(), &c, &www, |_| Ok(None), Some(Request::Check), &[], None, 0);
+        page.error = Request::AddDomain { domain: name("example.org") }.refused(&c);
+        page.domain = "example.org".into();
+        let html = page.render().unwrap();
+        assert!(html.contains("example.org is already a hosted domain") && html.contains("value=\"example.org\""), "{html}");
+        assert!(html.contains("disabled"));
     }
 }

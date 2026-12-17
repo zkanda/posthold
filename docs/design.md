@@ -423,7 +423,7 @@ With hyper: `serve` decrypts only the mail hostname on 443, with its own Let’s
 
 ### Panel
 
-The panel covers only what Stalwart’s WebUI lacks: status checks, custom DNS records, websites and backups. Users, aliases, quotas and two-factor sign-in stay in Stalwart’s `/admin`, and the panel links there.
+The panel covers only what Stalwart’s WebUI lacks: status checks, custom DNS records, websites, adding a domain, and backups. Users, aliases, quotas and two-factor sign-in stay in Stalwart’s `/admin`, and the panel links there.
 
 Admins sign in through Stalwart, which is an OAuth/OpenID Connect provider; the panel is its OAuth client. Posthold stores no passwords, and Stalwart’s two-factor sign-in covers the panel.
 
@@ -504,9 +504,9 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 
 **1. Groundwork.**
 
-- **Typed requests.** `panel::Request` grows from `Check` to `AddRecord(DnsRecord)`, `RemoveRecord(DnsRecord)`, `Renew`, `Backup` and `SetLocalBackup(bool)`. `serve` parses form input into these types and refuses what does not parse. Root parses the file again and trusts nothing in it. Adding a record refuses the panel's own name: `apply` would succeed and withdraw the panel mid-session, and only SSH could undo it. A record there stays possible by editing `posthold.toml`.
+- **Typed requests.** `panel::Request` grows from `Check` to `AddRecord(DnsRecord)`, `RemoveRecord(DnsRecord)`, `Renew`, `Backup`, `SetLocalBackup(bool)` and, later, `AddDomain(Fqdn)`. `serve` parses form input into these types and refuses what does not parse. Root parses the file again and trusts nothing in it. Adding a record refuses the panel's own name: `apply` would succeed and withdraw the panel mid-session, and only SSH could undo it. A record there stays possible by editing `posthold.toml`.
 - **Changes apply at once.** Each change edits `posthold.toml` and runs `apply`, as Mail-in-a-Box does. The mockup's "1 change is not applied yet" and Discard need a draft kept beside `posthold.toml`, a second copy of the desired state, so they are dropped.
-- **One writer for `posthold.toml`, keeping comments.** `Config::save` stays the only writer. It validates, then edits the file on disk with `toml_edit`, changing only the keys and `[[record]]` tables that differ, so the admin's comments survive. If the edited text does not read back as the same `Config`, or the file is missing or broken, it writes the whole struct fresh. Install, `backup setup`, restore and the panel all use it.
+- **One writer for `posthold.toml`, keeping comments.** `Config::save` stays the only writer. It validates, then edits the file on disk with `toml_edit`, changing only the keys, array values (such as a domain added to `domains`) and `[[record]]` tables that differ, so the admin's comments survive. If the edited text does not read back as the same `Config`, or the file is missing or broken, it writes the whole struct fresh. Install, `backup setup`, restore and the panel all use it.
 - **Results.** `posthold queue` saves each request's outcome to `/var/lib/posthold/panel/results.json`, newest first, the last 20: the request, who asked, when, and the error if any. A failed `apply` saves the previous `Config` and applies it again, so the server and `posthold.toml` stay as they were. Each page shows the latest result for its own requests.
 - **Busy.** Requests run one at a time, in the order made. While one runs, every form is disabled and the page says what is running ("Adding the record…", "Backing up…") and refreshes every 3 seconds.
 - **Audit.** Every request is logged to the journal with the user's name, as "Run check now" is.
@@ -523,7 +523,7 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 - Per domain: whether an `index.html` was uploaded or the placeholder shows, the certificate (issuer and days left, or self-signed and why), the other names it answers (`www` redirecting, the panel), the folder, and the upload command to copy. `serve` reads all of this itself: the routes, the certificates and the site folders are already in its read-only view. Why a certificate is missing (not delegated yet, or ordering failed) is the latest check's finding for the domain, since only root can tell.
 - **Retry certificate now:** shown when the certificate is missing, misses a name, or is not renewing; queues `Renew`. Refused with the reason while another request runs, as on the DNS page.
 - **Who answers on port 443:** the routing table from `web::routes`.
-- Adding a domain stays out until `posthold domain add` exists.
+- **Add a domain:** a form under the sites, since every hosted domain has a card there. It queues `AddDomain(Fqdn)`, which appends the domain to `domains` in `posthold.toml` and runs `apply`; a failed `apply` puts both back, as for records. The form parses the name as `domains` does and asks `Request::refused` first. Refused: a name already listed; the names Posthold answers for this server (the hostname, `ns1` and `ns2` under it, the panel, a domain's `www`, Stalwart's `autoconfig`-style names); a parent of a hosted zone, which would take that zone over; and whatever `Config::validate` refuses, such as an `admin_email` at the new domain's `postmaster@`. A domain inside a listed one joins its zone (`Config::zones`), and the notice says there is nothing to change at a registrar. For a zone of its own, the card shows the nameservers (and glue, only for the hostname's own zone) from `Config::delegation`, which install prints too, while the latest check says its certificate waits for them; the DS record stays in the Status page's registrar box. Removing a domain stays in `posthold.toml`: it would delete a zone, mail routing and a site.
 
 **4. Backups page.**
 
@@ -532,7 +532,7 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 - **Back up now:** queues `Backup`, refused while both copies are off. A failure points to Recent runs, since the service's own error only says it failed; a run is recorded even when it stops before staging, such as for an unreadable `backup.toml`. A run that stopped before copying shows as failed on both copies' cards. **Turn the copy on this server off or on:** queues `SetLocalBackup`. Root refuses to turn it off when there is no bucket, since it is then the only copy; the page hides the button in that case. Editing `posthold.toml` still allows it.
 - S3 settings and restore stay on the command line: the keys and the repository password never pass through the panel, and a restore replaces the server it runs on.
 
-**Not in these steps.** Adding domains, editing users (Stalwart's admin does it), and sessions held on the server.
+**Not in these steps.** Removing domains, editing users (Stalwart's admin does it), and sessions held on the server.
 
 **Tests.** Unit tests for each request's parsing, for `config::edit` keeping comments and refusing invalid results, and for each page's rendering from a sample. In the bed: add and remove a record and see Knot serve it, retry a certificate against Pebble, back up now, and switch the local copy off and on, each from the panel.
 

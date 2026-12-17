@@ -49,6 +49,8 @@ pub enum Request {
     Backup,
     /// Keep a copy on this server, or not: `local` under `[backup]`, then `apply`.
     SetLocalBackup { on: bool },
+    /// Add a domain to `domains` in `posthold.toml`, then `apply`.
+    AddDomain { domain: Fqdn },
 }
 
 impl Request {
@@ -62,6 +64,7 @@ impl Request {
             Request::Backup => "Backing up…",
             Request::SetLocalBackup { on: true } => "Turning the local copy on…",
             Request::SetLocalBackup { on: false } => "Turning the local copy off…",
+            Request::AddDomain { .. } => "Adding the domain…",
         }
     }
 
@@ -87,6 +90,7 @@ impl Request {
                 cfg.backup.local = *on;
                 Ok(())
             }
+            Request::AddDomain { domain } => add_domain(cfg, domain),
             Request::Check | Request::Renew | Request::Backup => return None,
         })
     }
@@ -332,6 +336,43 @@ fn add_record(cfg: &mut Config, record: &DnsRecord) -> Result<()> {
     Ok(())
 }
 
+/// The panel's add-domain change. It refuses the names Posthold already
+/// answers for this server, and a parent of a hosted domain, whose zone would
+/// then move into the new one. Removing a domain stays in posthold.toml.
+fn add_domain(cfg: &mut Config, domain: &Fqdn) -> Result<()> {
+    if domain.as_str().rsplit('.').next().is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(format!("{domain} is not a domain name"));
+    }
+    if cfg.domains.contains(domain) {
+        return Err(format!("{domain} is already a hosted domain"));
+    }
+    let routes = web::routes(cfg);
+    let ns = cfg.delegation(cfg.primary()).nameservers;
+    let used = if *domain == cfg.hostname {
+        Some("this server's hostname".to_string())
+    } else if ns.contains(domain) {
+        Some("one of this server's nameservers".to_string())
+    } else {
+        match routes.iter().find(|(name, _)| *name == domain).map(|(_, route)| route) {
+            Some(web::Route::Panel(_)) => Some("this panel's address".to_string()),
+            Some(web::Route::RedirectToApex(apex)) => Some(format!("{apex}'s www name")),
+            Some(_) => Some("a name Stalwart answers for mail clients".to_string()),
+            None => None,
+        }
+    };
+    if let Some(what) = used {
+        return Err(format!("{domain} is {what}"));
+    }
+    if let Some(inside) = cfg.zones().find(|z| z.is_in(domain)) {
+        return Err(format!(
+            "{inside} is hosted already and would move into {domain}'s zone. \
+             To add it anyway, edit posthold.toml over SSH and run posthold apply."
+        ));
+    }
+    cfg.domains.push(domain.clone());
+    Ok(())
+}
+
 /// A new random key, hex-encoded: the panel's cookie key on first `apply`.
 pub fn new_key() -> Result<String> {
     Ok(random::<32>()?.iter().map(|b| format!("{b:02x}")).collect())
@@ -425,6 +466,48 @@ mod tests {
                 .unwrap();
         add_record(&mut cfg, &elsewhere).unwrap();
         assert!(add_record(&mut cfg, &elsewhere).unwrap_err().contains("already"));
+    }
+
+    #[test]
+    fn add_domain_refuses_names_posthold_uses() {
+        let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let add = |d: &str| Request::AddDomain { domain: Fqdn::try_from(d.to_string()).unwrap() }.refused(&cfg);
+        assert_eq!(add("example.dev"), None);
+        // A subdomain joins its parent's zone.
+        assert_eq!(add("lists.example.org"), None);
+        for (name, why) in [
+            ("example.org", "already a hosted domain"),
+            ("mail.example.com", "this server's hostname"),
+            ("ns2.mail.example.com", "nameservers"),
+            ("admin.example.com", "this panel's address"),
+            ("www.example.org", "example.org's www name"),
+            ("autoconfig.example.com", "Stalwart answers"),
+            ("com", "invalid"),
+            ("10.0.0.1", "not a domain name"),
+            // admin_email is postmaster@example.net: Config::validate refuses it.
+            ("example.net", "forward to itself"),
+        ] {
+            let err = match Fqdn::try_from(name.to_string()) {
+                Ok(_) => add(name).unwrap_or_default(),
+                Err(e) => e,
+            };
+            assert!(err.contains(why), "{name}: {err}");
+        }
+        // A parent of a hosted zone would take that zone over.
+        let mut sub = cfg.clone();
+        sub.domains.push(Fqdn::try_from("shop.example.net".to_string()).unwrap());
+        sub.admin_email = crate::config::Email::try_from("me@elsewhere.test".to_string()).unwrap();
+        let err = Request::AddDomain { domain: Fqdn::try_from("example.net".to_string()).unwrap() }.refused(&sub).unwrap();
+        assert!(err.contains("shop.example.net is hosted already"), "{err}");
+
+        let mut added = cfg.clone();
+        add_domain(&mut added, &Fqdn::try_from("example.dev".to_string()).unwrap()).unwrap();
+        assert_eq!(added.domains.last().unwrap().as_str(), "example.dev");
+        assert_eq!(added.primary(), cfg.primary());
+        let q: Queued = serde_json::from_str(r#"{"user":"a","action":"add_domain","domain":"Example.DEV."}"#).unwrap();
+        assert_eq!(q.request, Request::AddDomain { domain: Fqdn::try_from("example.dev".to_string()).unwrap() });
+        assert_eq!(q.request.doing(), "Adding the domain…");
+        assert!(serde_json::from_str::<Queued>(r#"{"action":"add_domain","domain":"a b.dev"}"#).is_err());
     }
 
     #[test]

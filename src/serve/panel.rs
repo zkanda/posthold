@@ -74,6 +74,7 @@ pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
         .route("/dns/remove", post(dns::remove))
         .route("/websites", get(websites::page))
         .route("/websites/renew", post(websites::renew))
+        .route("/websites/add", post(websites::add))
         .route("/backups", get(backups::page))
         .route("/backups/run", post(backups::back_up))
         .route("/backups/local", post(backups::local))

@@ -8,6 +8,7 @@ posthold.org.
 - [What install does](#what-install-does)
 - [The panel](#the-panel)
 - [Websites](#websites)
+- [Adding a domain](#adding-a-domain)
 - [Custom DNS records](#custom-dns-records)
 - [IPv6](#ipv6)
 - [Backups](#backups)
@@ -112,7 +113,9 @@ password; the panel never sees it.
 - **Websites:** each domain's site: whether your upload or the placeholder
   shows, its certificate and days left (or why it is self-signed), its
   folder and the command to upload into it, and "Retry certificate now".
-  Below, which program answers each name on port 443.
+  "Add a domain" adds one to `domains` in `posthold.toml` and applies it at
+  once (see Adding a domain). Below, which program answers each name on
+  port 443.
 - **Backups:** each copy and how its latest run went, what the latest
   check found wrong, and recent runs. "Back up now", and a switch for the
   copy on this server (not while it is the only copy). Bucket settings and
@@ -177,6 +180,27 @@ websites and the certificates; Stalwart's and Knot's data are hidden from it.
 panel's files; `check` fails if that drifts. `systemctl reload
 posthold-serve` rereads the certificates. After a change to `posthold.toml`,
 run `posthold apply`: it restarts `posthold serve` so it reads the new file.
+
+## Adding a domain
+
+Add it on the panel's Websites page, or add it to `domains` in
+`posthold.toml` and run `posthold apply`. Either way it gets a zone in Knot,
+mail in Stalwart (with `postmaster@` forwarding to the admin email) and a
+website.
+
+- **A domain of its own** (`example.net`): at its registrar, set the
+  nameservers to `ns1.<hostname>` and `ns2.<hostname>`; its card on the
+  Websites page shows them until resolvers see them. No glue records: those
+  are only for the hostname's own domain. Mail signing and the certificate
+  follow within a day. Add the DS record from `posthold check` (or the Status
+  page) 24 to 48 hours after the nameserver change.
+- **A domain inside a hosted one** (`lists.example.org`): it is served from
+  its parent's zone, so there is nothing to do at a registrar.
+
+The panel refuses a name already listed, the names Posthold uses for this
+server (the hostname, `ns1`, `ns2`, the panel, `www.` and Stalwart's names),
+and a parent of a hosted domain. Removing a domain is done in
+`posthold.toml` only.
 
 ## Custom DNS records
 

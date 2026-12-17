@@ -11,6 +11,7 @@ request renames that section to the new version.
 - IPv6, optional: set `ipv6` in `posthold.toml` (install and restore ask for it) to publish AAAA records beside the A records and let Stalwart send over IPv6 from that address, after IPv4. `check` reports that the address is on the server and that its reverse DNS is the hostname; ask your hosting provider to set that first. Install prints the IPv6 glue records.
 - `posthold check` reports changes made in Stalwart's web UI to its listeners, to the webmail, and to Stalwart's own scheduled backup.
 - `check` (and the panel's Status page) reports what only your hosting provider or registrar can fix: the server's reverse DNS, whether it reaches other mail servers on port 25, each domain's nameservers, glue and DS record as the parent zone holds them, and disks more than 85% full.
+- Add a domain from the panel's Websites page. It is saved to `posthold.toml` and applied at once, and its card shows the nameservers to set at its registrar.
 
 ### Fixed
 - Browsers no longer get "too many redirects" on a website or the panel. A browser reuses one connection for every name the certificate covers (such as `example.org`, `www.example.org` and `admin.example.org`), and `posthold serve` answered a request for one name as if it were for another. It now tells the browser to open a connection for that name.
@@ -21,6 +22,7 @@ request renames that section to the new version.
 
 ### Changed
 - `posthold serve` now runs as its own unprivileged user, `posthold-web`, instead of root. The first `posthold apply` after upgrading creates the user and restarts the web server. Website files must be readable by everyone (mode 0644); files only root can read are no longer served.
+- Saving `posthold.toml` keeps comments beside a changed value, such as the `domains` line.
 
 ## [0.0.14] - 2026-12-18
 
