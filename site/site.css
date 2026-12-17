@@ -1,0 +1,191 @@
+/* posthold.org: the home page. Same palette and fonts as the panel
+   (assets/panel.css); the fonts are copied in at deploy, see site/README.md.
+   Layers, lowest to highest priority: the order decides, not selector weight. */
+@layer reset, base, components, sections, utilities;
+
+@font-face { font-family: "Alegreya Sans"; font-weight: 400; font-display: swap; src: url(fonts/alegreya-sans-400.woff2) format("woff2"); }
+@font-face { font-family: "Alegreya Sans"; font-weight: 700; font-display: swap; src: url(fonts/alegreya-sans-700.woff2) format("woff2"); }
+@font-face { font-family: "Alegreya Sans"; font-weight: 800; font-display: swap; src: url(fonts/alegreya-sans-800.woff2) format("woff2"); }
+@font-face { font-family: "Fraunces"; font-weight: 600 700; font-display: swap; src: url(fonts/fraunces.woff2) format("woff2"); }
+@font-face { font-family: "Gwendolyn"; font-weight: 700; font-display: block; src: url(fonts/gwendolyn-700.woff2) format("woff2"); }
+
+@layer reset {
+  *, *::before, *::after { box-sizing: border-box; }
+  body, h1, h2, h3, p, ol, pre { margin: 0; }
+  svg { display: block; }
+}
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+
+    --font-text: "Alegreya Sans", system-ui, sans-serif;
+    --font-heading: Fraunces, Georgia, serif;
+    --font-mark: Gwendolyn, Georgia, serif;
+    --font-code: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+    --page-width: 75rem;
+    --gutter: 2rem;
+    --radius-s: .5rem; --radius-l: .75rem;
+    --quick: .15s;
+
+    --bg: #F6F1E9; --card: #FFFDF9; --line: #E6DCCD; --line-soft: #EFE7DA; --input: #D8CAB5;
+    --fg: #1C1A17; --soft: #47403A; --muted: #6A6157; --code: #F1EADF; --tint: #EBDFCC; --head: #FBF7F1;
+    --accent: #1D5B9E; --accent-hover: #143F6E; --on-accent: #FFFFFF;
+    /* The install band stays dark in both schemes. */
+    --night: #1F2A44; --night-deep: #141C30; --night-line: #33415F; --night-fg: #F1EADF;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #171512; --card: #211E1A; --line: #3A342C; --line-soft: #2C2823; --input: #4A4238;
+      --fg: #EFE8DC; --soft: #D2C9BB; --muted: #ADA394; --code: #2A2621; --tint: #2E2923; --head: #1C1A16;
+      --accent: #8FB6E8; --accent-hover: #B8D0F2; --on-accent: #10213A;
+      --night: #10182B; --night-deep: #0B1120; --night-line: #2A3550;
+    }
+  }
+
+  html { scroll-behavior: smooth; scroll-padding-block-start: 1rem; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 1.125rem/1.5 var(--font-text);
+    font-variant-numeric: lining-nums tabular-nums;
+  }
+  h1, h2, h3 { font-family: var(--font-heading); font-weight: 600; text-wrap: balance; }
+  h1 { font-size: clamp(2.375rem, 6vw, 3.75rem); font-weight: 700; line-height: 1.05; letter-spacing: -.02em; }
+  h2 { font-size: clamp(1.75rem, 4vw, 2.5rem); line-height: 1.15; letter-spacing: -.01em; }
+  h3 { font-size: 1.375rem; }
+  p { text-wrap: pretty; }
+  a { color: var(--accent); }
+  a:hover { color: var(--accent-hover); }
+  code { font-family: var(--font-code); font-size: .875em; }
+  p code, td code { padding: .125rem .375rem; background: var(--code); border-radius: .375rem; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-s); }
+}
+
+@layer components {
+  .wrap { max-inline-size: var(--page-width); margin-inline: auto; padding-inline: var(--gutter); }
+  .stack { display: flex; flex-direction: column; gap: 1.75rem; }
+  .section { padding-block: 4rem; }
+  .intro { max-inline-size: 47.5rem; display: flex; flex-direction: column; gap: .75rem; }
+  .intro p { font-size: 1.1875rem; color: var(--soft); }
+  .note { font-size: 1.0625rem; color: var(--muted); }
+
+  .wordmark { font-family: var(--font-mark); font-size: 2.125rem; font-weight: 700; line-height: 1; }
+  .wordmark-small { font-size: 1.75rem; }
+
+  .button {
+    display: inline-flex; align-items: center; padding: .8125rem 1.375rem;
+    font-size: 1.0625rem; font-weight: 700; color: var(--fg); text-decoration: none;
+    background: var(--card); border: 1px solid var(--input); border-radius: var(--radius-s);
+  }
+  .button:hover { color: var(--fg); border-color: var(--accent); }
+  .button-primary { padding: .875rem 1.5rem; font-weight: 800; color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+  .button-primary:hover { color: var(--on-accent); background: var(--accent-hover); border-color: var(--accent-hover); }
+  .actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-l); }
+  .pill { font-size: .875rem; font-weight: 700; color: var(--soft); background: var(--tint); border-radius: 999px; padding: .125rem .625rem; }
+
+  .pigeon { inline-size: 17.5rem; block-size: 17.5rem; }
+  .pigeon-small { inline-size: 10rem; block-size: 10rem; flex: none; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .button, .site-nav a, .card { transition: color var(--quick), background-color var(--quick), border-color var(--quick), transform var(--quick); }
+    .button:active { transform: translateY(1px); }
+  }
+}
+
+@layer sections {
+  /* Header */
+  .site-header { background: var(--card); border-block-end: 1px solid var(--line); }
+  .band { inline-size: 100%; block-size: 8px; }
+  .site-header-bar { padding-block: .875rem; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+  .brand { display: flex; align-items: center; gap: .625rem; margin-inline-end: auto; color: var(--fg); text-decoration: none; }
+  .brand:hover { color: var(--fg); }
+  .site-nav { display: flex; flex-wrap: wrap; gap: .25rem; }
+  .site-nav a { padding: .625rem .75rem; font-size: 1.0625rem; font-weight: 700; color: var(--soft); text-decoration: none; border-radius: var(--radius-s); }
+  .site-nav a:hover { color: var(--fg); background: var(--line-soft); }
+  .site-header .button { padding: .5625rem 1rem; }
+
+  /* Hero */
+  .hero { padding-block: 4.5rem 3.5rem; display: flex; flex-wrap: wrap; align-items: center; gap: 2.5rem; }
+  .hero-text { flex: 1 1 32.5rem; min-inline-size: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1.25rem; }
+  .tag { font-size: .9375rem; font-weight: 700; color: var(--muted); background: var(--line-soft); border-radius: 999px; padding: .25rem .75rem; text-decoration: none; }
+  .tag:hover { color: var(--fg); }
+  .lead { max-inline-size: 37.5rem; font-size: 1.3125rem; color: var(--soft); }
+  .hero .actions { margin-block-start: .5rem; }
+  .hero-art { flex: 0 1 23.75rem; display: flex; justify-content: center; }
+  /* The pigeon's ink is dark, so its tile stays sand in both schemes. */
+  .hero-art .pigeon {
+    inline-size: 22.5rem; block-size: 22.5rem; padding: 2.5rem;
+    background: #EBDFCC;
+    clip-path: polygon(28% 0, 72% 0, 100% 28%, 100% 72%, 72% 100%, 28% 100%, 0 72%, 0 28%);
+  }
+
+  /* Mail-in-a-Box */
+  .band-section { padding-block: 4rem; background: var(--card); border-block: 1px solid var(--line); }
+  .table-scroll { overflow-x: auto; }
+  .compare { inline-size: 100%; min-inline-size: 45rem; border-collapse: separate; border-spacing: 0; overflow: clip; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-l); }
+  .compare th, .compare td { padding: .875rem 1.125rem; text-align: start; vertical-align: top; border-block-end: 1px solid var(--line-soft); }
+  .compare thead > tr > * { font-size: .875rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); background: var(--head); }
+  .compare tbody th { inline-size: 22%; font-weight: 700; }
+  .compare tbody td:nth-child(2) { inline-size: 39%; color: var(--soft); }
+  .compare tbody tr:last-child > * { border-block-end: 0; }
+
+  /* Giants */
+  .giants { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(21.25rem, 100%), 1fr)); gap: 1.25rem; }
+  .giant { padding: 1.375rem 1.5rem; display: flex; flex-direction: column; gap: .5rem; }
+  .giant p { flex: 1 1 auto; color: var(--soft); }
+  .giant > a { font-size: 1rem; font-weight: 700; }
+  .giant-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .375rem .75rem; }
+  #giants { padding-block-end: 0; }
+
+  /* Features */
+  .features { display: flex; flex-wrap: wrap; gap: 1.25rem; }
+  .feature { flex: 1 1 20rem; padding: 1.5rem; }
+  .feature .icon { stroke: var(--accent); }
+  .feature h3 { margin-block: .75rem .375rem; }
+  .feature p { color: var(--soft); }
+
+  /* Install */
+  .install { padding-block: 4rem; color: var(--night-fg); background: var(--night); }
+  .install h2 { color: #FFFDF9; }
+  .steps { padding-inline-start: 1.375rem; font-size: 1.1875rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(26.25rem, 100%), 1fr)); gap: .625rem 3rem; }
+  .terminal {
+    padding: 1.375rem 1.5rem; overflow-x: auto;
+    font-family: var(--font-code); font-size: .9375rem; line-height: 1.7; color: var(--night-fg);
+    background: var(--night-deep); border: 1px solid var(--night-line); border-radius: var(--radius-l);
+  }
+  .terminal code { font-size: inherit; user-select: all; }
+
+  /* Missing something? */
+  .missing { display: flex; flex-wrap: wrap; align-items: center; gap: 2rem; }
+  .missing-text { flex: 1 1 32.5rem; min-inline-size: 0; display: flex; flex-direction: column; gap: .75rem; }
+  .missing-text p { max-inline-size: 42.5rem; font-size: 1.1875rem; color: var(--soft); }
+  .missing .actions { margin-block-start: .625rem; }
+  .missing .pigeon { padding: 1rem; background: #EBDFCC; border-radius: 50%; }
+
+  /* Footer */
+  .site-footer { background: var(--card); border-block-start: 1px solid var(--line); }
+  .footer-bar { padding-block: 1.75rem; display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 2rem; font-size: 1rem; color: var(--muted); }
+  .footer-note { flex: 1 1 22.5rem; }
+}
+
+@layer utilities {
+  @media (max-width: 40rem) {
+    :root { --gutter: 1rem; }
+    .hero { padding-block: 2.5rem; }
+    .hero-art .pigeon { inline-size: 14rem; block-size: 14rem; padding: 1.5rem; }
+    .section, .band-section, .install { padding-block: 3rem; }
+    /* One line of header: the page is short enough to scroll. */
+    .site-nav { display: none; }
+    /* All three columns fit, wrapped, instead of scrolling sideways. */
+    .compare { min-inline-size: 0; font-size: 1rem; }
+    .compare th, .compare td { padding: .75rem .625rem; }
+    .compare thead > tr > * { font-size: .75rem; }
+  }
+}

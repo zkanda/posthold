@@ -269,6 +269,7 @@ posthold restore    # answer /srv/backup
 - `src/acme.rs`: Let's Encrypt certificates by DNS-01 through Knot
 - `src/miab.rs`: Mail-in-a-Box migration (users, aliases, Maildir, Nextcloud DAV)
 - `tests/make_miab_fixture.py`: builds a synthetic Mail-in-a-Box data directory
+- `site/`: the posthold.org home page, served by Posthold as a website (`site/README.md`)
 
 Builds with Rust 1.98 or newer (required by Stalwart's crates).
 
