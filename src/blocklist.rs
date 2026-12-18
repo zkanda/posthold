@@ -158,6 +158,6 @@ mod tests {
 
     #[test]
     fn reversed_address() {
-        assert_eq!(reverse("5.222.127.119"), "119.127.222.5");
+        assert_eq!(reverse("192.0.2.1"), "1.2.0.192");
     }
 }
