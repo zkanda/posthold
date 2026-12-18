@@ -131,10 +131,12 @@ not in this repository.
   read-modify-writes of `posthold.toml` lose a change; a failed `apply`'s
   undo can drop the admin's edit. One `flock` on `/run/posthold.lock`;
   `queue` waits, the rest fail fast with a clear message.
-- [ ] **The webmail bundle has no pinned hash** (`src/release.rs:11`,
+- [x] **The webmail bundle has no pinned hash** (`src/release.rs:11`,
   `apply.rs:757-777`). Stalwart fetches it from a GitHub release asset and
   serves it same-origin with JMAP. Pin and verify a SHA-256 and serve it
   locally, or turn off auto-update and name it in `SECURITY.md`.
+  Done: `install::webmail_bundle` checks the pin (it matches GitHub's
+  digest for the asset); Stalwart loads it from `file://`.
 - [ ] **`flush ruleset`** (`src/firewall.rs:36`) wipes Docker's,
   fail2ban's or the provider's tables. Flush only `table inet posthold`, or
   document it.

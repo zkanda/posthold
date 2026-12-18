@@ -373,6 +373,36 @@ pub(crate) fn stalwart_binary() -> Result<bool> {
     Ok(true)
 }
 
+/// Puts the pinned webmail bundle at [`release::BULWARK_FILE`] unless it is
+/// already there, checked; says nothing then. Other bundles in its folder,
+/// left by earlier pins, are removed. Returns whether it downloaded.
+pub(crate) fn webmail_bundle() -> Result<bool> {
+    let path = release::BULWARK_FILE;
+    if std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == release::BULWARK_SHA256) {
+        return Ok(false);
+    }
+    println!("downloading {}", release::BULWARK_URL);
+    let bytes = download(release::BULWARK_URL)?;
+    let digest = sha256_hex(&bytes);
+    if digest != release::BULWARK_SHA256 {
+        return Err(format!("webmail bundle checksum mismatch: got {digest}, pinned {}", release::BULWARK_SHA256));
+    }
+    let dir = std::path::Path::new(path).parent().ok_or("webmail bundle has no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let staged = format!("{path}.posthold-new");
+    std::fs::write(&staged, &bytes).map_err(|e| format!("{staged}: {e}"))?;
+    system::run("chmod", &["0644", &staged])?;
+    std::fs::rename(&staged, path).map_err(|e| format!("{path}: {e}"))?;
+    for old in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+        let name = old.file_name();
+        if old.path() != std::path::Path::new(path) && name.to_string_lossy().starts_with("bulwark-") {
+            system::remove_file(&old.path().to_string_lossy())?;
+        }
+    }
+    println!("webmail: {} saved (sha256 verified)", path);
+    Ok(true)
+}
+
 /// For `install` and `restore`, which announce each step.
 pub(crate) fn stalwart_binary_step() -> Result<()> {
     if !stalwart_binary()? {

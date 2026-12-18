@@ -101,13 +101,13 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 
 1. **Preflight** refuses to continue unless the server runs Debian 13, has a public IPv4 address and can reach port 25 outbound. It reports, but does not block on, a missing reverse-DNS (PTR) record for either address.
 2. **Delegation first.** After its questions, install prints the glue records and nameservers for the registrar and waits for Enter. Delegation needs only the hostname and addresses. Set later, resolvers keep the registrar’s placeholder records cached for hours; on the field test that delayed DKIM activation and the Let’s Encrypt certificate.
-3. **Packages.** Posthold pins Stalwart and Bulwark in its release manifest and checks Stalwart's download against a pinned SHA-256. Knot comes from Debian 13, so it follows Debian's security updates.
+3. **Packages.** Posthold pins Stalwart and Bulwark in its release manifest and checks both downloads against a pinned SHA-256. Knot comes from Debian 13, so it follows Debian's security updates.
 4. **Secrets.** Posthold generates one TSIG key, `stalwart`, for Stalwart's DNS updates.
 5. **Knot.** Posthold renders `knot.conf` from `KnotConf` and creates each zone through the control socket with SOA, NS and A/AAAA records. A zone with no zone file cannot be created by an RFC 2136 update (Knot answers SERVFAIL), so the control socket is the one way in for Posthold.
 
    The Debian package starts Knot with its own default config, which listens nowhere, and a reload does not open listening sockets. Posthold restarts Knot when the `server:` block changes, and whenever Knot does not accept TCP on port 53.
 6. **Stalwart.** Posthold starts Stalwart in bootstrap mode and completes setup with one `x:Bootstrap/set` call: hostname, domain, RocksDB path, log path and the Knot `DnsServer`. Stalwart returns the admin credentials in the response. A restart leaves bootstrap mode.
-7. **Webmail.** Posthold creates the Bulwark Lite `Application` under `/webmail` and runs the `UpdateApps` action.
+7. **Webmail.** Posthold downloads the Bulwark Lite bundle, checks its pinned SHA-256 (the one GitHub lists for the release asset) and keeps it at `/usr/local/share/posthold/`. It creates the `Application` under `/webmail` with a `file://` URL to that copy and runs the `UpdateApps` action. Stalwart serves the bundle on the same origin as JMAP, so a changed bundle could act as any signed-in user: Stalwart never fetches it from the internet itself. `check` compares the copy with the pin, and `apply` replaces a changed copy and has Stalwart load it again.
 8. **Listeners.** Posthold removes the POP3 and ManageSieve listeners, binds HTTP to `127.0.0.1:8080` for its own use, and restarts Stalwart. A reload does not apply listener changes; a restart does.
 
    Every domain publishes Stalwart’s default record list except CAA, which Posthold writes itself (DNS with Knot, below). Outbound mail goes over IPv4 only unless `posthold.toml` sets `ipv6`; see IPv6, below.
@@ -706,7 +706,7 @@ Risks:
 - **Port 25 and IP reputation.** Many cloud providers block outbound port 25, and some IP ranges are already blocklisted. Posthold can detect both but fix neither.
 - **Release coupling.** Stalwart shipped 1.0 in October 2026 and 1.3.0 in December 2026. Every Stalwart release needs a Posthold release, because the types are pinned.
 - **Enterprise fields in the release binary.** The binary Posthold installs includes Stalwart's enterprise schema, which is under the Stalwart Enterprise License. Posthold stays AGPL by never compiling that feature, so it relies on Stalwart keeping those fields optional.
-- **Runtime downloads.** Stalwart downloads its WebUI and the Bulwark bundle from GitHub when it starts or updates applications. The server needs outbound HTTPS, and Posthold pins both URLs.
+- **Runtime downloads.** Stalwart downloads its WebUI from GitHub when it starts or updates applications. The server needs outbound HTTPS. The Bulwark bundle is downloaded by Posthold instead, and checked against its pinned SHA-256.
 - **Submission on port 465 only.** Older mail clients that try only port 587 need manual setup.
 - **Registrars without DNSSEC or glue support.** Such domains cannot use the server as their nameserver.
 - **nginx sits in front of webmail.** If nginx stops, webmail, JMAP and autoconfig stop with it; SMTP and IMAP do not. It runs under systemd, `check` reports it, and its configuration is rendered and tested by `nginx -t` before it is used.

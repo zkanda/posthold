@@ -136,9 +136,9 @@ fn is_webmail(app: &Application) -> bool {
     serde_json::to_value(&app.url_prefix).ok().is_some_and(|p| p.get(WEBMAIL_PREFIX).is_some())
 }
 
-/// Whether the webmail is on, at the pinned release.
+/// Whether the webmail is on, from the checked copy of the pinned release.
 fn webmail_current(app: &Application) -> bool {
-    app.enable && app.resource_url == release::BULWARK_URL
+    app.enable && app.resource_url == release::bulwark_resource()
 }
 
 /// Where Stalwart's own backup task writes, from `DataRetention`.
@@ -941,14 +941,16 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
         }
     }
 
-    // Webmail: Bulwark Lite at the pinned version.
+    // Webmail: Bulwark Lite at the pinned version, from the checked copy.
+    // Here rather than in `apply`, so `install` and `restore` get it too.
+    let fresh = install::webmail_bundle()?;
     let apps = s.get::<Application>("Application")?;
     let webmail = apps.iter().find(|a| is_webmail(&a.value));
     match webmail {
         None => {
             let app = Application {
                 description: "Bulwark Webmail".into(),
-                resource_url: release::BULWARK_URL.into(),
+                resource_url: release::bulwark_resource(),
                 url_prefix: serde_json::from_value(json!({ WEBMAIL_PREFIX: true })).map_err(|e| e.to_string())?,
                 ..Default::default()
             };
@@ -957,9 +959,14 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
             println!("stalwart: webmail installed at {WEBMAIL_PREFIX}");
         }
         Some(a) if !webmail_current(&a.value) => {
-            s.update("Application", &a.id, json!({ "resourceUrl": release::BULWARK_URL, "enable": true }))?;
+            s.update("Application", &a.id, json!({ "resourceUrl": release::bulwark_resource(), "enable": true }))?;
             s.action("UpdateApps")?;
             println!("stalwart: webmail updated");
+        }
+        // A new copy of the same file: Stalwart loads it again only when told.
+        Some(_) if fresh => {
+            s.action("UpdateApps")?;
+            println!("stalwart: webmail reloaded");
         }
         Some(_) => {}
     }
@@ -1573,7 +1580,10 @@ fn check_stalwart_settings(s: &Stalwart, r: &mut Report) -> Result<()> {
         None => Err(format!("no webmail at {WEBMAIL_PREFIX}")),
         Some(a) if !a.enable => Err(format!("webmail at {WEBMAIL_PREFIX} is turned off")),
         Some(a) if !webmail_current(a) => Err(format!("webmail at {WEBMAIL_PREFIX} is not the pinned Bulwark release")),
-        Some(_) => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release")),
+        Some(_) if !std::fs::read(release::BULWARK_FILE).is_ok_and(|b| install::sha256_hex(&b) == release::BULWARK_SHA256) => {
+            Err(format!("webmail bundle {} does not match the pinned SHA-256", release::BULWARK_FILE))
+        }
+        Some(_) => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release, checked")),
     };
     r.check(line.is_ok(), "stalwart", line.unwrap_or_else(|e| e))
         .help("The webmail is not as Posthold sets it", format!("Users may find no webmail at {WEBMAIL_PREFIX}, or an older one."))
@@ -2814,9 +2824,11 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
             ..Default::default()
         };
         assert!(is_webmail(&app(WEBMAIL_PREFIX, "", false)));
-        assert!(!is_webmail(&app("/other", release::BULWARK_URL, true)));
-        assert!(webmail_current(&app(WEBMAIL_PREFIX, release::BULWARK_URL, true)));
-        assert!(!webmail_current(&app(WEBMAIL_PREFIX, release::BULWARK_URL, false)));
+        assert!(!is_webmail(&app("/other", &release::bulwark_resource(), true)));
+        assert!(webmail_current(&app(WEBMAIL_PREFIX, &release::bulwark_resource(), true)));
+        assert!(!webmail_current(&app(WEBMAIL_PREFIX, &release::bulwark_resource(), false)));
+        // The download address itself is not current: Stalwart would fetch unchecked code.
+        assert!(!webmail_current(&app(WEBMAIL_PREFIX, release::BULWARK_URL, true)));
         assert!(!webmail_current(&app(WEBMAIL_PREFIX, "https://example.org/old.zip", true)));
     }
 

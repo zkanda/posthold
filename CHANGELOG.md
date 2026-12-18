@@ -8,6 +8,7 @@ request renames that section to the new version.
 ## [Unreleased]
 
 ### Changed
+- The webmail is downloaded by Posthold and checked against a pinned SHA-256, then served from `/usr/local/share/posthold/`; Stalwart no longer fetches it from GitHub. `check` reports a copy that changed, and `apply` replaces it.
 - `posthold upgrade` downloads releases from GitHub instead of posthold.org. It still installs only a release signed with Posthold's key.
 
 ### Fixed
