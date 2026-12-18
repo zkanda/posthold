@@ -298,15 +298,15 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
 | Firewall | The nftables ruleset is not loaded | Built |
-| Reverse DNS | The PTR record for `ipv4` is not the hostname | Planned; install's preflight reports it |
+| Reverse DNS | The PTR record for `ipv4` is missing or does not name the hostname. Install's preflight and `check` ask the same function (`install::reverse_dns_of`); a failed lookup is `info` | Built |
 | IPv6 | With `ipv6` set: the address is on no interface of this host, or its PTR record is not the hostname; without it, a lookup error is a warning | Built |
 | Outbound route | Stalwart's MX route or source address differs from `posthold.toml`: IPv4 only, or IPv4 then IPv6 from `ipv6` | Built |
-| Outbound port 25 | The server cannot open an SMTP connection to the outside | Planned; install's preflight checks it |
+| Outbound port 25 | Neither Gmail's nor Outlook's mail server greets the server on port 25. Install's preflight refuses; `check` fails, with the same function (`install::outbound_smtp`); a failed MX lookup is `info` | Built |
 | Blocklists | `warn` when the server's IPv4 address is on Spamhaus ZEN, Barracuda or PSBL, or a domain is on Spamhaus DBL or URIBL, with where to ask for removal. Each list is asked at its own nameservers, because Spamhaus and URIBL refuse queries through shared resolvers such as a hosting provider's, and each lookup first asks for the list's always-listed test entry, so a list that does not really answer reads "could not check" (`info`), never "not listed". SpamCop, Mailspike and SURBL are left out: their test entries do not answer this way | Built |
-| Delegation | The parent zone's NS or glue records differ from what Posthold serves | Planned |
-| DS record | The DS record at the parent does not match Knot's key | Planned |
+| Delegation | The parent zone's NS records are not exactly `ns1` and `ns2` under the hostname, or, when those names are inside the zone, its glue is not `ipv4`. Asked without recursion at the parent's own servers (the nearest ancestor with NS records), since a resolver answers from the child's NS set | Built |
+| DS record | The parent's DS records do not include Knot's CDS key (`FAIL`: validating resolvers reject the zone), or it has none (`warn`: DNSSEC is off). A DS for the same key tag and algorithm with another digest type counts as a match, since a registrar may hash the key itself. Asked only once the zone is delegated here | Built |
 | Secondaries | A configured secondary serves an older SOA serial | Planned, with secondaries |
-| Disk | The data volume is more than 85% full | Planned |
+| Disk | `/var/lib` (mail, zones) or the local backup copy's volume is more than 85% full (`warn`) or 95% (`FAIL`), counted as `df` does. Read with `statvfs`, each volume once. The disk, reverse DNS, port 25, delegation and DS checks run even when Stalwart does not answer and the rest of `check` stops, since a full disk is a common reason it stops | Built |
 
 ### Backups
 

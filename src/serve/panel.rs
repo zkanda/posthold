@@ -188,7 +188,7 @@ struct AreaLine {
 fn area(component: &str) -> &'static str {
     match component {
         "dns" | "dnssec" => "DNS",
-        "stalwart" | "dkim" => "Mail",
+        "stalwart" | "dkim" | "mail" => "Mail",
         "web" => "Websites",
         "backup" => "Backups",
         "panel" => "Panel",

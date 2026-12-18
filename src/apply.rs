@@ -1559,10 +1559,15 @@ pub fn check(cfg: &Config) -> Result<()> {
 
 /// Every check, into `r`. When one cannot run at all, such as when Stalwart
 /// does not answer, the report keeps what it found and records why it stopped.
+/// The disk and how the outside sees this server need no Stalwart, so they
+/// run either way: a full disk is a common reason Stalwart stops.
 pub fn check_report(cfg: &Config, mut r: Report) -> Report {
     if let Err(e) = run_checks(cfg, &mut r) {
         r.error = Some(e);
     }
+    check_disk(cfg, &mut r);
+    // Reverse DNS, port 25, and each zone's delegation and DS at its parent.
+    crate::reach::check(cfg, &mut r);
     r
 }
 
@@ -1891,6 +1896,56 @@ fn check_panel(cfg: &Config, s: &Stalwart, r: &mut Report) {
     )
     .help("\"Run check now\" won't run", "The panel hands checks to root through a queue, and nothing is reading it.")
     .fix(Fix::run("posthold apply"));
+}
+
+/// Disk use above which `check` warns, and above which it fails.
+const DISK_WARN: u64 = 85;
+const DISK_FAIL: u64 = 95;
+
+/// The volumes that hold mail, zones and the local backup copy, each once.
+fn check_disk(cfg: &Config, r: &mut Report) {
+    let mut dirs = vec!["/var/lib"];
+    if cfg.backup.local {
+        dirs.push(if std::path::Path::new(paths::LOCAL_REPO).exists() { paths::LOCAL_REPO } else { "/var/backups" });
+    }
+    let mut seen = Vec::new();
+    for path in dirs {
+        let stat = match rustix::fs::statvfs(path) {
+            Ok(stat) => stat,
+            Err(e) => {
+                r.push(Level::Info, "system", format!("could not read the disk use of {path}: {e}"));
+                continue;
+            }
+        };
+        if seen.contains(&stat.f_fsid) {
+            continue;
+        }
+        seen.push(stat.f_fsid);
+        let (used, free) = disk_use(stat.f_blocks, stat.f_bfree, stat.f_bavail);
+        let free_bytes = free.saturating_mul(stat.f_frsize);
+        let line = format!("{path} is {used}% full ({} free)", backup::bytes(free_bytes));
+        let level = if used > DISK_FAIL {
+            Level::Fail
+        } else if used > DISK_WARN {
+            Level::Warn
+        } else {
+            Level::Ok
+        };
+        r.push(level, "system", line).help(
+            format!("The disk is {used}% full"),
+            format!("{path} has {} left. When it fills up, mail can't be received and backups stop.", backup::bytes(free_bytes)),
+        );
+    }
+}
+
+/// Percent used, rounded up as `df` does, and the blocks an ordinary user may still use.
+fn disk_use(blocks: u64, free: u64, available: u64) -> (u64, u64) {
+    let used = blocks.saturating_sub(free);
+    let total = used + available;
+    if total == 0 {
+        return (0, available);
+    }
+    (used.saturating_mul(100).div_ceil(total), available)
 }
 
 /// Both copies: a snapshot from the last night, and the bucket's lock.
@@ -2323,6 +2378,15 @@ mod tests {
         assert_eq!(owned, [paths::PANEL_QUEUE]);
         // Nothing it reads is writable by its group or by anyone.
         assert!(files.iter().all(|(_, mode, _)| mode & 0o022 == 0));
+    }
+
+    #[test]
+    fn disk_use_as_df_shows_it() {
+        // 1000 blocks, 100 free, 50 of those reserved for root: 900 of 950 usable are used.
+        assert_eq!(disk_use(1000, 100, 50), (95, 50));
+        assert_eq!(disk_use(1000, 1000, 1000), (0, 1000));
+        assert_eq!(disk_use(0, 0, 0), (0, 0));
+        assert_eq!(disk_use(3, 2, 2), (34, 2)); // rounded up
     }
 
     #[test]
