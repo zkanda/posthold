@@ -5,6 +5,7 @@
 #   tests/bed/bed.sh server ph1 10       a test server at 45.89.0.10 and 2a0e:89::10 (10 or 11), binaries copied in
 #   tests/bed/bed.sh exec ph1 posthold install   a command on it, pointed at Pebble
 #   tests/bed/bed.sh down                remove every container and network
+#   tests/bed/bed.sh test                all of it, scripted: install, apply twice, check, backup, restore
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -101,7 +102,11 @@ server() {
   podman rm -f "$name" >/dev/null 2>&1 || true
   podman run -d --name "$name" --privileged --systemd=always \
     --network $pub_net:ip=$pub_prefix.$octet,ip=$pub6_prefix:$octet --network $priv_net:ip=$priv_prefix.$octet \
-    --hostname mail.example.test --dns $fakenet_ip posthold-deb13
+    --hostname mail.example.test --dns $fakenet_ip "${acme_env[@]/#/--env=}" posthold-deb13
+  # example.test now goes to this server alone.
+  printf 'stub-zone:\n  name: "example.test."\n  stub-addr: %s.%s\n' $pub_prefix "$octet" |
+    podman exec -i fakenet tee /etc/unbound/example-test.conf >/dev/null
+  podman kill -s HUP fakenet >/dev/null
   podman cp "$bin" "$name:/usr/local/bin/posthold"
   podman cp "$(stalwart_binary)" "$name:/usr/local/bin/stalwart"
   podman cp pebble:/test/certs/pebble.minica.pem "$name:/root/pebble.minica.pem"
@@ -136,10 +141,9 @@ EOF
 # A command on a test server, pointed at Pebble; interactive from a terminal.
 run() {
   local name=${1:?name}; shift
-  local flags=(-i) env=()
+  local flags=(-i)
   [ -t 0 ] && flags+=(-t)
-  for e in "${acme_env[@]}"; do env+=(--env "$e"); done
-  podman exec "${flags[@]}" "${env[@]}" "$name" "$@"
+  podman exec "${flags[@]}" "$name" "$@"
 }
 
 down() {
@@ -153,10 +157,63 @@ down() {
   echo "test bed removed; images and $cache are kept"
 }
 
+fail() { echo "FAILED: $*" >&2; exit 1; }
+
+# One command's output on a server, with nothing on its stdin.
+out() { run "$@" </dev/null 2>&1; }
+
+# The README's whole sequence on fresh servers, stopping at the first
+# failure: install, a second apply that changes nothing, check, backup
+# setup and a backup, then a restore onto a second server.
+test_all() {
+  [ -x "$repo/target/release/posthold" ] || fail "build first: cargo build --release"
+  up
+  # Fresh servers: nothing left from an earlier run.
+  podman rm -f ph1 ph2 >/dev/null 2>&1 || true
+  server ph1 10 >/dev/null
+
+  say "ph1: install"
+  printf '\n\nadmin@elsewhere.test\n%s.10\n\n\n' $pub_prefix | run ph1 posthold install || fail "install"
+
+  say "ph1: a second apply changes nothing"
+  local again
+  again=$(out ph1 posthold apply) || fail "apply: $again"
+  [ "$again" = "apply: done" ] || fail "second apply printed more than 'apply: done':"$'\n'"$again"
+
+  say "ph1: check"
+  out ph1 posthold check || fail "check on ph1"
+
+  # A new bucket each run: moto keeps buckets for as long as it runs.
+  local bucket=phbackup-$(date +%s) answers
+  answers=$(printf 'http://%s:5000\nus-east-1\n%s\ntest\ntest\n' $moto_ip "$bucket")
+  say "ph1: backup setup and a backup into $bucket"
+  out ph1 curl -fsS -X PUT -H 'x-amz-bucket-object-lock-enabled: true' "http://$moto_ip:5000/$bucket" >/dev/null || fail "creating $bucket"
+  printf '%s\n' "$answers" | run ph1 posthold backup setup || fail "backup setup"
+  out ph1 posthold backup || fail "backup"
+
+  # The old server stops before the restore, as on a real move.
+  local password
+  password=$(podman exec ph1 sed -n 's/^password = "\(.*\)"$/\1/p' /etc/posthold/backup.toml)
+  [ -n "$password" ] || fail "no repository password in ph1's backup.toml"
+  server ph2 11 >/dev/null
+  podman stop ph1 >/dev/null
+
+  say "ph2: restore"
+  printf '%s\n%s\n%s.11\n\n' "$answers" "$password" $pub_prefix | run ph2 posthold restore || fail "restore"
+
+  say "ph2: a second apply changes nothing, and check"
+  again=$(out ph2 posthold apply) || fail "apply on ph2: $again"
+  [ "$again" = "apply: done" ] || fail "apply on ph2 printed more than 'apply: done':"$'\n'"$again"
+  out ph2 posthold check || fail "check on ph2"
+
+  say "passed"
+}
+
 case ${1:-} in
   up) up ;;
+  test) test_all ;;
   server) shift; server "$@" ;;
   exec) shift; run "$@" ;;
   down) down ;;
-  *) sed -n '2,7p' "$0"; exit 2 ;;
+  *) sed -n '2,8p' "$0"; exit 2 ;;
 esac

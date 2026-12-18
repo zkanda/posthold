@@ -23,6 +23,10 @@ use std::{collections::BTreeSet, time::Duration};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// The TTL of Posthold's challenge values: Stalwart's for its own, at the
+/// same names. One RRset with two TTLs makes Knot's journal unloadable.
+const CHALLENGE_TTL: u32 = 300;
+
 /// Tests point these at a Pebble server; a server always uses Let's Encrypt.
 const DIRECTORY_ENV: &str = "POSTHOLD_ACME_DIRECTORY";
 const ROOT_ENV: &str = "POSTHOLD_ACME_ROOT";
@@ -286,7 +290,7 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
             let mut pending = pending()?;
             pending.push(left);
             save_pending(&pending)?;
-            Knot.add_txt(zone, &owner, 60, &value)?;
+            Knot.add_txt(zone, &owner, CHALLENGE_TTL, &value)?;
             records.push((owner, value));
             challenge.set_ready().await.map_err(|e| e.to_string())?;
         }
@@ -424,6 +428,13 @@ pub(crate) fn remove_leftovers() {
 mod tests {
     use super::{CertInfo, parse};
     use crate::{config::Fqdn, web::CertPlan};
+
+    #[test]
+    fn challenges_use_stalwarts_ttl() {
+        // Posthold leaves the TTL of Stalwart's DNS server entry at its default.
+        let stalwart = registry::schema::structs::DnsServerTsig::default().ttl;
+        assert_eq!(stalwart.into_inner().as_secs(), u64::from(super::CHALLENGE_TTL));
+    }
 
     #[test]
     fn reads_names_and_validity() {
