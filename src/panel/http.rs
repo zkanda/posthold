@@ -9,7 +9,12 @@
 //! server, it expires within the hour, and revoking it would also delete
 //! Stalwart's record of the user's consent, asking for it at every sign-in.
 //!
-//! Every change goes to root through the queue (see [`crate::panel`]).
+//! Signing out ends every session of that user, in every browser: the panel
+//! counts each user's sign-outs in [`paths::PANEL_SESSIONS`], each cookie
+//! carries the count from its sign-in, and a cookie with an older count is
+//! refused. A count, not a time, so a clock that moves back changes nothing.
+//! The cookies are `__Host-`, so no other name under the domain, such as a
+//! website on it, can set them.
 
 mod backups;
 mod dns;
@@ -40,8 +45,10 @@ use std::{path::PathBuf, sync::Arc};
 const SESSION_SECS: u64 = 12 * 3600;
 /// How long Stalwart's login page may take.
 const SIGNIN_SECS: u64 = 10 * 60;
-const SESSION_COOKIE: &str = "posthold_session";
-const SIGNIN_COOKIE: &str = "posthold_signin";
+const SESSION_COOKIE: &str = "__Host-posthold_session";
+const SIGNIN_COOKIE: &str = "__Host-posthold_signin";
+/// [`paths::PANEL_SIGN_OUTS`], in the sessions folder.
+const SIGN_OUTS: &str = "sign-outs.json";
 /// `openid` plus Stalwart's full access: reading the system settings needs it.
 const SCOPE: &str = "openid urn:stalwart:oauth:scope:full";
 
@@ -53,6 +60,11 @@ pub struct Panel {
     /// The cookie key; `None` until `apply` has made one.
     key: Option<Vec<u8>>,
     queue: PathBuf,
+    /// Where the sign-outs are kept. Read on each request, not kept in
+    /// memory: the file is the record, and a repair of it counts at once.
+    sessions: PathBuf,
+    /// One sign-out writes at a time, so two cannot lose a count.
+    writing: std::sync::Mutex<()>,
 }
 
 /// `posthold panel`: the panel on [`paths::PANEL_SOCKET`], where nginx
@@ -84,7 +96,7 @@ pub fn run() -> Result<(), String> {
 /// The router for the panel's hostname.
 pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
     let key = std::fs::read_to_string(paths::PANEL_KEY).ok().map(|k| k.trim().as_bytes().to_vec()).filter(|k| !k.is_empty());
-    let panel = Arc::new(Panel { server: server.clone(), name: name.clone(), key, queue: PathBuf::from(paths::PANEL_QUEUE) });
+    let panel = Arc::new(Panel::new(server, name, key, PathBuf::from(paths::PANEL_QUEUE), PathBuf::from(paths::PANEL_SESSIONS)));
     let app = |path: &'static str| {
         let to = format!("https://{server}{path}");
         get(move || async move { Redirect::to(&to) })
@@ -378,7 +390,7 @@ async fn signin(State(p): State<Arc<Panel>>) -> Response {
     .map(|(k, v)| format!("{k}={}", encode(v)))
     .collect::<Vec<_>>()
     .join("&");
-    let cookie = cookie(SIGNIN_COOKIE, &seal(key, SIGNIN_COOKIE, &attempt), "/signin", SIGNIN_SECS);
+    let cookie = cookie(SIGNIN_COOKIE, &seal(key, SIGNIN_COOKIE, &attempt), SIGNIN_SECS);
     ([(header::SET_COOKIE, cookie)], Redirect::to(&format!("https://{}/login?{query}", p.server))).into_response()
 }
 
@@ -394,7 +406,7 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
     let Some(key) = &p.key else { return not_set_up() };
     let attempt: Option<Attempt> =
         read_cookie(&headers, SIGNIN_COOKIE).and_then(|c| open(key, SIGNIN_COOKIE, c)).filter(|a: &Attempt| a.expires > panel::now());
-    let clear = cookie(SIGNIN_COOKIE, "", "/signin", 0);
+    let clear = cookie(SIGNIN_COOKIE, "", 0);
     let fail = |text: &str| {
         eprintln!("posthold panel: sign-in refused: {text}");
         ([(header::SET_COOKIE, clear.clone())], message(StatusCode::FORBIDDEN, "Not signed in", text)).into_response()
@@ -420,8 +432,11 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
     match who {
         Ok((user, true)) => {
             eprintln!("posthold panel: {user} signed in");
-            let session = Session { user, expires: panel::now() + SESSION_SECS };
-            let set = cookie(SESSION_COOKIE, &seal(key, SESSION_COOKIE, &session), "/", SESSION_SECS);
+            let Some(sign_outs) = p.sign_outs(&user) else {
+                return fail("The panel cannot read its record of sign-outs; see `journalctl -u posthold-panel`.");
+            };
+            let session = Session { user, expires: panel::now() + SESSION_SECS, sign_outs };
+            let set = cookie(SESSION_COOKIE, &seal(key, SESSION_COOKIE, &session), SESSION_SECS);
             let mut res = Redirect::to("/").into_response();
             res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&set).expect("cookie is ASCII"));
             res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&clear).expect("cookie is ASCII"));
@@ -441,11 +456,22 @@ struct Csrf {
 }
 
 async fn signout(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Form<Csrf>) -> Response {
-    if p.post_session(&headers, &form.csrf).is_none() {
-        return p.refused(&headers);
-    }
-    let clear = cookie(SESSION_COOKIE, "", "/", 0);
-    ([(header::SET_COOKIE, clear)], message(StatusCode::OK, "Signed out", "You are signed out of the panel.")).into_response()
+    // Signed, current and posted from the panel, even if the record of
+    // sign-outs cannot be read: this browser's cookie goes either way.
+    let Some(session) = p.posted(&headers, &form.csrf, p.signed_cookie(&headers)) else { return p.refused(&headers) };
+    let clear = cookie(SESSION_COOKIE, "", 0);
+    let text = match p.sign_out(&session) {
+        Ok(false) => "You are signed out of the panel.",
+        Ok(true) => {
+            eprintln!("posthold panel: {} signed out", session.user);
+            "You are signed out of the panel, in every browser."
+        }
+        Err(e) => {
+            eprintln!("posthold panel: cannot record the sign-out of {}: {e}", session.user);
+            "You are signed out in this browser. Other browsers may still be signed in: the sign-out could not be saved."
+        }
+    };
+    ([(header::SET_COOKIE, clear)], message(StatusCode::OK, "Signed out", text)).into_response()
 }
 
 async fn run_check(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Form<Csrf>) -> Response {
@@ -478,6 +504,9 @@ struct Session {
     user: String,
     #[serde(rename = "e")]
     expires: u64,
+    /// The user's sign-outs when it was made: a sign-out since ends it.
+    #[serde(rename = "n")]
+    sign_outs: u64,
 }
 
 /// One sign-in in progress: what the browser must bring back.
@@ -492,12 +521,67 @@ struct Attempt {
 }
 
 impl Panel {
-    /// The signed-in session and its cookie, if the cookie is valid and current.
+    fn new(server: &Fqdn, name: &Fqdn, key: Option<Vec<u8>>, queue: PathBuf, sessions: PathBuf) -> Panel {
+        Panel { server: server.clone(), name: name.clone(), key, queue, sessions, writing: std::sync::Mutex::new(()) }
+    }
+
+    /// Every user's sign-outs. `apply` creates the file with the key, so a
+    /// missing or unreadable one is an error, which refuses every session
+    /// rather than bringing back ones that were ended; `apply` then replaces
+    /// the key.
+    fn read_sign_outs(&self) -> Result<SignOuts, String> {
+        let path = self.sessions.join(SIGN_OUTS);
+        let read = std::fs::read(&path)
+            .map_err(|e| format!("{}: {e}; `posthold apply` makes a new one and signs everyone out", path.display()))
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())));
+        if let Err(e) = &read {
+            eprintln!("posthold panel: every session refused until this is fixed: {e}");
+        }
+        read
+    }
+
+    /// How many times `user` signed out; `None` when that is unknown.
+    fn sign_outs(&self, user: &str) -> Option<u64> {
+        Some(self.read_sign_outs().ok()?.get(user).copied().unwrap_or(0))
+    }
+
+    /// The signed-in session and its cookie, if the cookie is valid and
+    /// current, and its user has not signed out since.
     fn session(&self, headers: &HeaderMap) -> Option<(Session, String)> {
+        let (s, c) = self.signed_cookie(headers)?;
+        (s.sign_outs == self.sign_outs(&s.user)?).then_some((s, c))
+    }
+
+    /// The session cookie, if this panel signed it and it has not expired;
+    /// sign-outs are not looked at.
+    fn signed_cookie(&self, headers: &HeaderMap) -> Option<(Session, String)> {
         let key = self.key.as_ref()?;
         let c = read_cookie(headers, SESSION_COOKIE)?;
         let s: Session = open(key, SESSION_COOKIE, c)?;
         (s.expires > panel::now()).then(|| (s, c.to_string()))
+    }
+
+    /// Ends every session of the user made until now, on disk before it
+    /// says so, so a power loss right after cannot bring them back. A session
+    /// already ended, such as an old page's form, ends nothing more:
+    /// `Ok(false)`.
+    fn sign_out(&self, session: &Session) -> Result<bool, String> {
+        let _writing = self.writing.lock().map_err(|e| e.to_string())?;
+        let mut next = self.read_sign_outs()?;
+        let count = next.entry(session.user.clone()).or_insert(0);
+        if *count != session.sign_outs {
+            return Ok(false);
+        }
+        *count += 1;
+        let text = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        let path = self.sessions.join(SIGN_OUTS);
+        let staged = self.sessions.join(format!("{SIGN_OUTS}.new"));
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::create(&staged).map_err(failed)?;
+        std::io::Write::write_all(&mut file, &text).and_then(|()| file.sync_all()).map_err(failed)?;
+        std::fs::rename(&staged, &path).map_err(failed)?;
+        std::fs::File::open(&self.sessions).and_then(|d| d.sync_all()).map_err(failed)?;
+        Ok(true)
     }
 
     /// The session for a form post: the cookie, the form's CSRF token, and,
@@ -505,13 +589,18 @@ impl Panel {
     /// (privacy settings, some extensions) proves nothing either way, so the
     /// CSRF token decides.
     fn post_session(&self, headers: &HeaderMap, csrf: &str) -> Option<Session> {
+        self.posted(headers, csrf, self.session(headers))
+    }
+
+    /// `session`, if the post came from this panel with its CSRF token.
+    fn posted(&self, headers: &HeaderMap, csrf: &str, session: Option<(Session, String)>) -> Option<Session> {
         if let Some(origin) = headers.get(header::ORIGIN)
             && origin.as_bytes() != b"null"
             && origin.as_bytes() != format!("https://{}", self.name).as_bytes()
         {
             return None;
         }
-        let (session, cookie) = self.session(headers)?;
+        let (session, cookie) = session?;
         verify(self.key.as_ref()?, "csrf", cookie.as_bytes(), &B64.decode(csrf).ok()?).then_some(session)
     }
 
@@ -580,10 +669,14 @@ fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 /// Lax, so the browser brings it back from Stalwart's login page when the
-/// mail hostname is on another site than the panel.
-fn cookie(name: &str, value: &str, path: &str, max_age: u64) -> String {
-    format!("{name}={value}; Path={path}; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax")
+/// mail hostname is on another site than the panel. `__Host-` cookies need
+/// `Path=/`, `Secure` and no `Domain`.
+fn cookie(name: &str, value: &str, max_age: u64) -> String {
+    format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax")
 }
+
+/// Each user's sign-outs, as `sign-outs.json` holds them.
+type SignOuts = std::collections::HashMap<String, u64>;
 
 /// Percent-encodes everything but the unreserved characters.
 fn encode(s: &str) -> String {
@@ -618,7 +711,7 @@ mod tests {
 
     #[test]
     fn sealed_values_are_bound_to_key_and_purpose() {
-        let s = Session { user: "admin".into(), expires: 9 };
+        let s = Session { user: "admin".into(), expires: 9, sign_outs: 0 };
         let sealed = seal(b"key", SESSION_COOKIE, &s);
         let back: Session = open(b"key", SESSION_COOKIE, &sealed).unwrap();
         assert_eq!((back.user.as_str(), back.expires), ("admin", 9));
@@ -632,9 +725,11 @@ mod tests {
 
     #[test]
     fn posts_need_the_session_csrf_and_origin() {
-        let p =
-            Panel { server: name("mail.example.org"), name: name("admin.example.org"), key: Some(b"key".to_vec()), queue: PathBuf::new() };
-        let c = seal(b"key", SESSION_COOKIE, &Session { user: "admin".into(), expires: u64::MAX });
+        let dir = std::env::temp_dir().join(format!("posthold-sessions-posts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SIGN_OUTS), "{}").unwrap();
+        let p = Panel::new(&name("mail.example.org"), &name("admin.example.org"), Some(b"key".to_vec()), PathBuf::new(), dir.clone());
+        let c = seal(b"key", SESSION_COOKIE, &Session { user: "admin".into(), expires: u64::MAX, sign_outs: 0 });
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, HeaderValue::from_str(&format!("other=1; {SESSION_COOKIE}={c}")).unwrap());
         let token = p.csrf(&c);
@@ -648,9 +743,72 @@ mod tests {
         h.insert(header::ORIGIN, HeaderValue::from_static("null"));
         assert!(p.post_session(&h, &token).is_some());
         assert!(p.post_session(&h, "AAAA").is_none());
-        let expired = seal(b"key", SESSION_COOKIE, &Session { user: "admin".into(), expires: 1 });
+        let expired = seal(b"key", SESSION_COOKIE, &Session { user: "admin".into(), expires: 1, sign_outs: 0 });
         h.insert(header::COOKIE, HeaderValue::from_str(&format!("{SESSION_COOKIE}={expired}")).unwrap());
         assert!(p.session(&h).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn signing_out_ends_every_session_of_that_user() {
+        let dir = std::env::temp_dir().join(format!("posthold-sessions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let panel =
+            || Panel::new(&name("mail.example.org"), &name("admin.example.org"), Some(b"key".to_vec()), PathBuf::new(), dir.clone());
+        // No record at all refuses everyone: `apply` makes one with the key.
+        let _ = std::fs::remove_file(dir.join(SIGN_OUTS));
+        assert_eq!(panel().sign_outs("admin"), None);
+        std::fs::write(dir.join(SIGN_OUTS), "{}").unwrap();
+        let p = panel();
+        let headers = |user: &str, sign_outs| {
+            let c = seal(b"key", SESSION_COOKIE, &Session { user: user.into(), expires: u64::MAX, sign_outs });
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, HeaderValue::from_str(&format!("{SESSION_COOKIE}={c}")).unwrap());
+            h
+        };
+        let (here, elsewhere, other) = (headers("admin", 0), headers("admin", 0), headers("other", 0));
+        assert!(p.session(&here).is_some());
+        let session = |user: &str, sign_outs| Session { user: user.into(), expires: u64::MAX, sign_outs };
+        assert!(p.sign_out(&session("admin", 0)).unwrap());
+        assert!(!p.sign_out(&session("admin", 0)).unwrap(), "an old page's form ends nothing more");
+        assert!(p.session(&here).is_none() && p.session(&elsewhere).is_none());
+        assert!(p.session(&other).is_some(), "another user stays signed in");
+        assert_eq!(p.sign_outs("admin"), Some(1));
+        assert!(p.session(&headers("admin", 1)).is_some(), "a new sign-in works");
+        // A restarted panel remembers.
+        let again = panel();
+        assert!(again.session(&here).is_none() && again.session(&other).is_some());
+        // An unreadable record refuses everyone rather than forgetting sign-outs,
+        // in a running panel too, and a repair counts at once.
+        let good = std::fs::read(dir.join(SIGN_OUTS)).unwrap();
+        std::fs::write(dir.join(SIGN_OUTS), "not json").unwrap();
+        assert!(p.session(&other).is_none() && p.session(&headers("admin", 1)).is_none());
+        assert!(p.sign_out(&session("other", 0)).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(SIGN_OUTS)).unwrap(), "not json", "a sign-out does not overwrite it");
+        std::fs::write(dir.join(SIGN_OUTS), good).unwrap();
+        assert!(p.session(&headers("admin", 1)).is_some() && p.session(&other).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_sign_out_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("posthold-sessions-failed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SIGN_OUTS), "{}").unwrap();
+        // The staged file cannot be made: a folder is in its place.
+        std::fs::create_dir_all(dir.join(format!("{SIGN_OUTS}.new"))).unwrap();
+        let p = Panel::new(&name("mail.example.org"), &name("admin.example.org"), Some(b"key".to_vec()), PathBuf::new(), dir.clone());
+        assert!(p.sign_out(&Session { user: "admin".into(), expires: u64::MAX, sign_outs: 0 }).is_err());
+        assert_eq!(p.sign_outs("admin"), Some(0), "nothing was recorded");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cookies_are_host_only() {
+        for name in [SESSION_COOKIE, SIGNIN_COOKIE] {
+            let c = cookie(name, "v", 60);
+            assert!(name.starts_with("__Host-") && c.contains("; Path=/;") && c.contains("Secure") && !c.contains("Domain"), "{c}");
+        }
     }
 
     #[test]
