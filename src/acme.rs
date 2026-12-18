@@ -293,8 +293,8 @@ fn problem_text(p: &Problem) -> String {
 fn store(domain: &Fqdn, chain: &str, key: &str) -> Result<CertInfo> {
     let info = parse(chain.as_bytes())?;
     let (crt, key_file) = files(domain);
-    system::write_file(&key_file, key, 0o600, system::ROOT)?;
-    system::write_file(&crt, chain, 0o600, system::ROOT)?;
+    system::write_file(&key_file, key, 0o640, system::SERVE_READS)?;
+    system::write_file(&crt, chain, 0o640, system::SERVE_READS)?;
     Ok(info)
 }
 

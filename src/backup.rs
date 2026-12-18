@@ -360,7 +360,7 @@ fn save_run(run: Run) -> Result<()> {
     runs.truncate(RUNS_KEPT);
     let json = serde_json::to_string_pretty(&runs).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(paths::PANEL_DIR).map_err(|e| format!("{}: {e}", paths::PANEL_DIR))?;
-    system::write_file(paths::PANEL_BACKUPS, &json, 0o600, ROOT).map(|_| ())
+    system::write_file(paths::PANEL_BACKUPS, &json, 0o640, system::SERVE_READS).map(|_| ())
 }
 
 /// The latest runs, newest first.

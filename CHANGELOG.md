@@ -13,6 +13,9 @@ request renames that section to the new version.
 ### Fixed
 - DNS records you removed no longer come back after Knot restarts. Debian's Knot 3.4 could lose a removal once more than 20 changes had piled up. `posthold check` warns when Knot still holds removals from older releases that a restart could undo; don't restart Knot while it does.
 
+### Changed
+- `posthold serve` now runs as its own unprivileged user, `posthold-web`, instead of root. The first `posthold apply` after upgrading creates the user and restarts the web server. Website files must be readable by everyone (mode 0644); files only root can read are no longer served.
+
 ## [0.0.14] - 2026-12-18
 
 ### Added

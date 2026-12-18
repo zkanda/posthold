@@ -45,7 +45,8 @@ guide in the same PR as the behavior it describes.
   - Every Stalwart call goes through `stalwart.rs`.
   - Every certificate order goes through `acme.rs`.
   - Everything the panel changes goes through the queue (`panel.rs`), which
-    root runs; `posthold serve` itself holds no privileges.
+    root runs; `posthold serve` itself runs as the unprivileged
+    `posthold-web` user, allowed only to bind ports 443 and 80.
 - **One writer per DNS record.** The table in `docs/design.md` says who owns
   which records. Posthold never replaces an RRset that another writer shares:
   custom records are added and removed one value at a time.
