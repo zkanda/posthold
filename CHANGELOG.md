@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.15] - 2026-12-18
+
 ### Added
 - IPv6, optional: set `ipv6` in `posthold.toml` (install and restore ask for it) to publish AAAA records beside the A records and let Stalwart send over IPv6 from that address, after IPv4. `check` reports that the address is on the server and that its reverse DNS is the hostname; ask your hosting provider to set that first. Install prints the IPv6 glue records.
 - `posthold check` reports changes made in Stalwart's web UI to its listeners, to the webmail, and to Stalwart's own scheduled backup.
