@@ -397,15 +397,18 @@ impl Knot {
         Ok(risky.into_iter().collect())
     }
 
-    /// Sets one TXT RRset to `value`, replacing it, in its own transaction.
-    /// Takes owners `Fqdn` rejects, such as `_acme-challenge.` names.
-    pub fn set_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
+    /// Adds one TXT value at `owner`, in its own transaction; other values
+    /// there, such as Stalwart's own challenges, stay. Takes owners `Fqdn`
+    /// rejects, such as `_acme-challenge.` names.
+    pub fn add_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
-        self.edit(zone, |t| {
-            // Fails only when there is no such RRset yet; `set` fails on anything else.
-            let _ = t.unset(owner, "TXT");
-            t.set(owner, ttl, &rdata)
-        })
+        self.edit(zone, |t| t.set(owner, ttl, &rdata))
+    }
+
+    /// Removes the one TXT value `add_txt` added, in its own transaction.
+    pub fn remove_txt(&self, zone: &Fqdn, owner: &str, value: &str) -> Result<()> {
+        let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
+        self.edit(zone, |t| t.unset_value(owner, &rdata))
     }
 
     /// Deletes one RRset, in its own transaction.

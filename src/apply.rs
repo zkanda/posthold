@@ -732,11 +732,6 @@ pub fn caa(cfg: &Config) -> Result<()> {
 
 // ---------- Stalwart ----------
 
-/// Stalwart's own certificate, for the hostname's domain: an ACME provider
-/// (DNS-01 through Knot), and that domain on automatic certificates. Bootstrap
-/// sets up both, but only when its account registration succeeds; this
-/// repairs an install where it did not. Stalwart registers the account when
-/// the provider is created, and orders as soon as the domain points at it.
 /// The panel's OAuth client in Stalwart: public (PKCE, no secret), allowed
 /// full access, and sending browsers back only to the panel.
 fn panel_client(cfg: &Config, s: &Stalwart) -> Result<()> {
@@ -787,6 +782,11 @@ fn same_panel_client(a: &OAuthClient, b: &OAuthClient) -> bool {
         && a.secret.is_none()
 }
 
+/// Stalwart's own certificate, for the hostname's domain: an ACME provider
+/// (DNS-01 through Knot), and that domain on automatic certificates. Bootstrap
+/// sets up both, but only when its account registration succeeds; this
+/// repairs an install where it did not. Stalwart registers the account when
+/// the provider is created, and orders as soon as the domain points at it.
 fn stalwart_certificate(cfg: &Config, s: &Stalwart) -> Result<()> {
     let host = &cfg.hostname;
     let Some(zone) = cfg.domains.iter().find(|d| host.is_in(d)) else { return Ok(()) };

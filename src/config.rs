@@ -36,6 +36,9 @@ impl TryFrom<String> for Fqdn {
     }
 }
 
+/// The longest label Posthold puts under a hosted name, with its dot.
+const CHILD_ROOM: usize = "ua-auto-config.".len();
+
 impl Fqdn {
     pub fn as_str(&self) -> &str {
         &self.0
@@ -44,7 +47,10 @@ impl Fqdn {
     pub fn is_in(&self, zone: &Fqdn) -> bool {
         self.0 == zone.0 || self.0.ends_with(&format!(".{}", zone.0))
     }
+    /// `label.self`. Not checked again: `Config::validate` keeps hosted
+    /// names short enough for every label Posthold adds.
     pub fn child(&self, label: &str) -> Fqdn {
+        debug_assert!(label.len() < CHILD_ROOM, "{label} is longer than CHILD_ROOM allows");
         Fqdn(format!("{label}.{}", self.0))
     }
 }
@@ -277,16 +283,18 @@ impl TryFrom<String> for S3Endpoint {
     fn try_from(s: String) -> Result<Self, String> {
         let s = s.trim().trim_end_matches('/').to_string();
         let host_port = |rest: &str| rest.split('/').next().unwrap_or_default().to_string();
+        // A port, when there is one, is a number.
+        let port_ok = |host: &str| host.rsplit_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok_and(|p| p > 0));
         if let Some(rest) = s.strip_prefix("https://") {
             let host = host_port(rest);
             let name = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h).to_string();
-            if Fqdn::try_from(name.clone()).is_ok() || name.parse::<Ipv4Addr>().is_ok() {
+            if port_ok(&host) && (Fqdn::try_from(name.clone()).is_ok() || name.parse::<Ipv4Addr>().is_ok()) {
                 return Ok(S3Endpoint(s));
             }
         } else if let Some(rest) = s.strip_prefix("http://") {
             let host = host_port(rest);
             let ip = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h);
-            if ip.parse::<Ipv4Addr>().is_ok() && PublicIpv4::try_from(ip.to_string()).is_err() {
+            if port_ok(&host) && ip.parse::<Ipv4Addr>().is_ok() && PublicIpv4::try_from(ip.to_string()).is_err() {
                 return Ok(S3Endpoint(s));
             }
             return Err(format!("{s}: use https://, plain http:// is allowed only to a private IPv4 address"));
@@ -412,6 +420,13 @@ impl Config {
     pub fn validate(&self) -> Result<(), String> {
         if self.domains.is_empty() {
             return Err("domains must list at least one domain".into());
+        }
+        // Posthold names children of these (`ua-auto-config.` is the longest,
+        // `hostmaster.` is the SOA's), and a name stops at 253 characters.
+        for name in std::iter::once(&self.hostname).chain(&self.domains) {
+            if name.as_str().len() + CHILD_ROOM > 253 {
+                return Err(format!("{name} is too long: names under it, such as ua-auto-config.{name}, would pass 253 characters"));
+            }
         }
         if !self.domains.iter().any(|d| self.hostname.is_in(d)) {
             return Err(format!("hostname {} must be inside one of the hosted domains", self.hostname));
@@ -607,6 +622,25 @@ mod tests {
     }
 
     #[test]
+    fn hosted_names_leave_room_for_the_labels_posthold_adds() {
+        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        // Three 60-character labels, then one of `last` characters.
+        let long =
+            |last: usize| super::Fqdn::try_from(format!("{a}.{a}.{a}.{}.example.com", "b".repeat(last), a = "a".repeat(60))).unwrap();
+        let (ok, too_long) = (long(40), long(50));
+        assert!(ok.as_str().len() + super::CHILD_ROOM <= 253 && too_long.as_str().len() + super::CHILD_ROOM > 253);
+        cfg.domains.push(ok.clone());
+        assert!(cfg.validate().is_ok());
+        cfg.domains.push(too_long);
+        assert!(cfg.validate().unwrap_err().contains("too long"));
+        cfg.domains.pop();
+        // Every label Posthold adds fits.
+        for label in crate::web::STALWART_LABELS.iter().chain(&["hostmaster", "www", "ns1", "ns2", crate::web::PANEL_LABEL]) {
+            assert!(super::Fqdn::try_from(ok.child(label).to_string()).is_ok(), "{label}");
+        }
+    }
+
+    #[test]
     fn a_subdomain_is_served_from_its_parents_zone() {
         let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
         let name = |s: &str| super::Fqdn::try_from(s.to_string()).unwrap();
@@ -682,7 +716,16 @@ mod tests {
         ] {
             assert!(S3Endpoint::try_from(ok.to_string()).is_ok(), "{ok}");
         }
-        for bad in ["http://s3.amazonaws.com", "http://45.10.20.30:9000", "s3.amazonaws.com", "ftp://x.example.com", "https://"] {
+        for bad in [
+            "http://s3.amazonaws.com",
+            "http://45.10.20.30:9000",
+            "s3.amazonaws.com",
+            "ftp://x.example.com",
+            "https://",
+            "https://minio.lan:port",
+            "https://minio.lan:0",
+            "http://10.0.0.5:99999",
+        ] {
             assert!(S3Endpoint::try_from(bad.to_string()).is_err(), "{bad}");
         }
         assert!(Bucket::try_from("posthold-backups".to_string()).is_ok());

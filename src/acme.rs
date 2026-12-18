@@ -278,8 +278,9 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
             }
             let mut challenge = auth.challenge(ChallengeType::Dns01).ok_or("Let's Encrypt offered no DNS-01 challenge")?;
             let owner = format!("_acme-challenge.{}", challenge.identifier());
-            Knot.set_txt(zone, &owner, 60, &challenge.key_authorization().dns_value())?;
-            records.push(owner);
+            let value = challenge.key_authorization().dns_value();
+            Knot.add_txt(zone, &owner, 60, &value)?;
+            records.push((owner, value));
             challenge.set_ready().await.map_err(|e| e.to_string())?;
         }
         let policy = RetryPolicy::new().timeout(Duration::from_secs(120));
@@ -292,10 +293,10 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
         Ok((chain, key))
     }
     .await;
-    // The order's own result is what counts; a challenge left behind is
-    // replaced by the next order's `set_txt`.
-    for owner in records {
-        if let Err(e) = Knot.remove(zone, &owner, "TXT") {
+    // The order's own result is what counts. Only Posthold's own values go:
+    // Stalwart may have a challenge of its own at the same name.
+    for (owner, value) in records {
+        if let Err(e) = Knot.remove_txt(zone, &owner, &value) {
             println!("acme: {owner} TXT not removed: {e}");
         }
     }

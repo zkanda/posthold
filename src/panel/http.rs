@@ -400,6 +400,8 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
         ([(header::SET_COOKIE, clear.clone())], message(StatusCode::FORBIDDEN, "Not signed in", text)).into_response()
     };
     if let Some(error) = &done.error {
+        // It comes from the address bar: no control characters into the journal, and short.
+        let error: String = error.chars().filter(|c| !c.is_control()).take(100).collect();
         return fail(&format!("Stalwart ended the sign-in ({error})."));
     }
     let (Some(attempt), Some(code), Some(state)) = (attempt, done.code, done.state) else {
