@@ -1254,23 +1254,30 @@ fn web_dirs(cfg: &Config) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     }
     let key_existed = std::path::Path::new(paths::PANEL_KEY).exists();
-    let record_lost = key_existed && !std::path::Path::new(paths::PANEL_SIGN_OUTS).exists();
-    // Without the record of sign-outs, cookies of users who signed out would
-    // pass again: a new key ends every session instead.
+    let record_lost = sign_outs_record().is_err();
+    // Without a readable record of sign-outs, cookies of users who signed out
+    // would pass again once it is made anew: a new key ends every session
+    // instead. The panel is stopped first, since it keeps the old key in
+    // memory; `serve_web` starts it again.
     if !key_existed || record_lost {
+        if key_existed && system::run("systemctl", &["is-active", "--quiet", "posthold-panel"]).is_ok() {
+            system::systemctl(&["stop", "posthold-panel"])?;
+        }
         system::write_file(paths::PANEL_KEY, &panel::new_key()?, 0o640, system::PANEL_READS)?;
         match key_existed {
-            true => println!("web: panel sign-in key replaced, since its record of sign-outs was missing; everyone signs in again"),
+            true => println!(
+                "web: panel sign-in key replaced, since its record of sign-outs was missing or unreadable; everyone signs in again"
+            ),
             false => println!("web: panel sign-in key created"),
         }
     }
-    if !std::path::Path::new(paths::PANEL_SIGN_OUTS).exists() {
-        let panel = system::Owner(paths::PANEL_USER, paths::PANEL_USER);
-        system::write_file(paths::PANEL_SIGN_OUTS, "{}", 0o600, panel)?;
-    }
-    // The panel reads its key when it starts.
-    if record_lost && system::run("systemctl", &["is-active", "--quiet", "posthold-panel"]).is_ok() {
-        system::systemctl(&["restart", "posthold-panel"])?;
+    if record_lost {
+        // Removing a name does not follow it, whatever the panel put there.
+        match std::fs::remove_file(paths::PANEL_SIGN_OUTS) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", paths::PANEL_SIGN_OUTS)),
+            _ => {}
+        }
+        new_sign_outs_record()?;
     }
     // A directory per site, so uploading means filling it in. Existing ones are left as they are.
     for (_, route) in web::routes(cfg).iter() {
@@ -1284,6 +1291,33 @@ fn web_dirs(cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The panel's record of sign-outs, read without following a link.
+fn sign_outs_record() -> Result<std::collections::HashMap<String, u64>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = paths::PANEL_SIGN_OUTS;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("not a file".into());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 1 << 20), &mut bytes).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// An empty record of sign-outs, the panel's. Its folder is the panel's to
+/// write, so root creates the file new, never through a name already there,
+/// and hands it over by the open file.
+fn new_sign_outs_record() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = paths::PANEL_SIGN_OUTS;
+    let failed = |e: std::io::Error| format!("{path}: {e}");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(failed)?;
+    std::io::Write::write_all(&mut file, b"{}").map_err(failed)?;
+    let (uid, gid) = (system::uid(paths::PANEL_USER)?, system::gid(paths::PANEL_USER)?);
+    std::os::unix::fs::fchown(&file, Some(uid), Some(gid)).map_err(failed)
 }
 
 /// What a server still running `posthold serve` needs for nginx to take its
@@ -2094,6 +2128,16 @@ fn check_panel(cfg: &Config, s: &Stalwart, r: &mut Report) {
         }
     }
     r.check(std::path::Path::new(paths::PANEL_KEY).exists(), "panel", "cookie key present");
+    match sign_outs_record() {
+        Ok(_) => r.check(true, "panel", "record of sign-outs readable"),
+        Err(e) => r
+            .check(false, "panel", format!("record of sign-outs {}: {e}", paths::PANEL_SIGN_OUTS))
+            .help(
+                "Nobody can sign in to the panel",
+                "The panel refuses every session while it cannot read who signed out. `posthold apply` makes a new record and a new key, which signs everyone out.",
+            )
+            .fix(Fix::run("posthold apply")),
+    };
     let enabled = system::run("systemctl", &["is-enabled", "--quiet", "posthold-queue.path"]).is_ok();
     let active = system::run("systemctl", &["is-active", "--quiet", "posthold-queue.path"]).is_ok();
     r.check(

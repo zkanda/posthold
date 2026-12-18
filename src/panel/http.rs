@@ -460,8 +460,9 @@ async fn signout(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): Fo
     // sign-outs cannot be read: this browser's cookie goes either way.
     let Some(session) = p.posted(&headers, &form.csrf, p.signed_cookie(&headers)) else { return p.refused(&headers) };
     let clear = cookie(SESSION_COOKIE, "", 0);
-    let text = match p.sign_out(&session.user) {
-        Ok(()) => {
+    let text = match p.sign_out(&session) {
+        Ok(false) => "You are signed out of the panel.",
+        Ok(true) => {
             eprintln!("posthold panel: {} signed out", session.user);
             "You are signed out of the panel, in every browser."
         }
@@ -560,12 +561,18 @@ impl Panel {
         (s.expires > panel::now()).then(|| (s, c.to_string()))
     }
 
-    /// Ends every session of `user` made until now, on disk before it says
-    /// so, so a power loss right after cannot bring them back.
-    fn sign_out(&self, user: &str) -> Result<(), String> {
+    /// Ends every session of the user made until now, on disk before it
+    /// says so, so a power loss right after cannot bring them back. A session
+    /// already ended, such as an old page's form, ends nothing more:
+    /// `Ok(false)`.
+    fn sign_out(&self, session: &Session) -> Result<bool, String> {
         let _writing = self.writing.lock().map_err(|e| e.to_string())?;
         let mut next = self.read_sign_outs()?;
-        *next.entry(user.to_string()).or_insert(0) += 1;
+        let count = next.entry(session.user.clone()).or_insert(0);
+        if *count != session.sign_outs {
+            return Ok(false);
+        }
+        *count += 1;
         let text = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
         let path = self.sessions.join(SIGN_OUTS);
         let staged = self.sessions.join(format!("{SIGN_OUTS}.new"));
@@ -573,7 +580,8 @@ impl Panel {
         let mut file = std::fs::File::create(&staged).map_err(failed)?;
         std::io::Write::write_all(&mut file, &text).and_then(|()| file.sync_all()).map_err(failed)?;
         std::fs::rename(&staged, &path).map_err(failed)?;
-        std::fs::File::open(&self.sessions).and_then(|d| d.sync_all()).map_err(failed)
+        std::fs::File::open(&self.sessions).and_then(|d| d.sync_all()).map_err(failed)?;
+        Ok(true)
     }
 
     /// The session for a form post: the cookie, the form's CSRF token, and,
@@ -760,7 +768,9 @@ mod tests {
         };
         let (here, elsewhere, other) = (headers("admin", 0), headers("admin", 0), headers("other", 0));
         assert!(p.session(&here).is_some());
-        p.sign_out("admin").unwrap();
+        let session = |user: &str, sign_outs| Session { user: user.into(), expires: u64::MAX, sign_outs };
+        assert!(p.sign_out(&session("admin", 0)).unwrap());
+        assert!(!p.sign_out(&session("admin", 0)).unwrap(), "an old page's form ends nothing more");
         assert!(p.session(&here).is_none() && p.session(&elsewhere).is_none());
         assert!(p.session(&other).is_some(), "another user stays signed in");
         assert_eq!(p.sign_outs("admin"), Some(1));
@@ -773,7 +783,7 @@ mod tests {
         let good = std::fs::read(dir.join(SIGN_OUTS)).unwrap();
         std::fs::write(dir.join(SIGN_OUTS), "not json").unwrap();
         assert!(p.session(&other).is_none() && p.session(&headers("admin", 1)).is_none());
-        assert!(p.sign_out("other").is_err());
+        assert!(p.sign_out(&session("other", 0)).is_err());
         assert_eq!(std::fs::read_to_string(dir.join(SIGN_OUTS)).unwrap(), "not json", "a sign-out does not overwrite it");
         std::fs::write(dir.join(SIGN_OUTS), good).unwrap();
         assert!(p.session(&headers("admin", 1)).is_some() && p.session(&other).is_some());
@@ -788,7 +798,7 @@ mod tests {
         // The staged file cannot be made: a folder is in its place.
         std::fs::create_dir_all(dir.join(format!("{SIGN_OUTS}.new"))).unwrap();
         let p = Panel::new(&name("mail.example.org"), &name("admin.example.org"), Some(b"key".to_vec()), PathBuf::new(), dir.clone());
-        assert!(p.sign_out("admin").is_err());
+        assert!(p.sign_out(&Session { user: "admin".into(), expires: u64::MAX, sign_outs: 0 }).is_err());
         assert_eq!(p.sign_outs("admin"), Some(0), "nothing was recorded");
         std::fs::remove_dir_all(&dir).unwrap();
     }
