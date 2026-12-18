@@ -47,9 +47,10 @@ guide in the same PR as the behavior it describes.
   - Every zone change goes through one `Knot::edit` transaction.
   - Every Stalwart call goes through `stalwart.rs`.
   - Every certificate order goes through `acme.rs`.
-  - Everything the panel changes goes through the queue (`panel.rs`), which
-    root runs; `posthold panel` itself runs as the unprivileged
-    `posthold-web` user, with no capabilities and no ports.
+  - Everything the panel changes on the server goes through the queue
+    (`panel.rs`), which root runs; `posthold panel` itself runs as the
+    unprivileged `posthold-web` user, with no capabilities and no ports.
+    Its one record of its own, the sign-outs, it writes itself.
 - **One writer per DNS record.** The table in `docs/design.md` says who owns
   which records. Posthold never replaces an RRset that another writer shares:
   custom records are added and removed one value at a time.

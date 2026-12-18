@@ -60,10 +60,11 @@ pub struct Panel {
     /// The cookie key; `None` until `apply` has made one.
     key: Option<Vec<u8>>,
     queue: PathBuf,
-    /// Where the sign-outs are kept, and what it holds; an error when the
-    /// file could not be read, which refuses every session.
+    /// Where the sign-outs are kept. Read on each request, not kept in
+    /// memory: the file is the record, and a repair of it counts at once.
     sessions: PathBuf,
-    sign_outs: std::sync::Mutex<Result<SignOuts, String>>,
+    /// One sign-out writes at a time, so two cannot lose a count.
+    writing: std::sync::Mutex<()>,
 }
 
 /// `posthold panel`: the panel on [`paths::PANEL_SOCKET`], where nginx
@@ -518,24 +519,28 @@ struct Attempt {
 
 impl Panel {
     fn new(server: &Fqdn, name: &Fqdn, key: Option<Vec<u8>>, queue: PathBuf, sessions: PathBuf) -> Panel {
-        let path = sessions.join(SIGN_OUTS);
-        // No file means nobody signed out yet. Anything else unreadable must
-        // not bring back sessions that were ended: every session is refused.
-        let sign_outs = match std::fs::read(&path) {
+        Panel { server: server.clone(), name: name.clone(), key, queue, sessions, writing: std::sync::Mutex::new(()) }
+    }
+
+    /// Every user's sign-outs. No file means nobody signed out yet; anything
+    /// else unreadable is an error, which refuses every session rather than
+    /// bringing back ones that were ended.
+    fn read_sign_outs(&self) -> Result<SignOuts, String> {
+        let path = self.sessions.join(SIGN_OUTS);
+        let read = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SignOuts::new()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         };
-        if let Err(e) = &sign_outs {
-            eprintln!("posthold panel: every sign-in refused until this is fixed: {e}");
+        if let Err(e) = &read {
+            eprintln!("posthold panel: every session refused until this is fixed: {e}");
         }
-        Panel { server: server.clone(), name: name.clone(), key, queue, sessions, sign_outs: std::sync::Mutex::new(sign_outs) }
+        read
     }
 
     /// How many times `user` signed out; `None` when that is unknown.
     fn sign_outs(&self, user: &str) -> Option<u64> {
-        let sign_outs = self.sign_outs.lock().ok()?;
-        Some(sign_outs.as_ref().ok()?.get(user).copied().unwrap_or(0))
+        Some(self.read_sign_outs().ok()?.get(user).copied().unwrap_or(0))
     }
 
     /// The signed-in session and its cookie, if the cookie is valid and
@@ -548,18 +553,20 @@ impl Panel {
         (s.expires > panel::now() && s.sign_outs == current).then(|| (s, c.to_string()))
     }
 
-    /// Ends every session of `user` made until now, and keeps that across
-    /// restarts. Takes effect only once saved, so a failure changes nothing.
+    /// Ends every session of `user` made until now, on disk before it says
+    /// so, so a power loss right after cannot bring them back.
     fn sign_out(&self, user: &str) -> Result<(), String> {
-        let mut live = self.sign_outs.lock().map_err(|e| e.to_string())?;
-        let mut next = live.as_ref().map_err(Clone::clone)?.clone();
+        let _writing = self.writing.lock().map_err(|e| e.to_string())?;
+        let mut next = self.read_sign_outs()?;
         *next.entry(user.to_string()).or_insert(0) += 1;
         let text = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
         let path = self.sessions.join(SIGN_OUTS);
         let staged = self.sessions.join(format!("{SIGN_OUTS}.new"));
-        std::fs::write(&staged, text).and_then(|()| std::fs::rename(&staged, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
-        *live = Ok(next);
-        Ok(())
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::create(&staged).map_err(failed)?;
+        std::io::Write::write_all(&mut file, &text).and_then(|()| file.sync_all()).map_err(failed)?;
+        std::fs::rename(&staged, &path).map_err(failed)?;
+        std::fs::File::open(&self.sessions).and_then(|d| d.sync_all()).map_err(failed)
     }
 
     /// The session for a form post: the cookie, the form's CSRF token, and,
@@ -741,12 +748,15 @@ mod tests {
         // A restarted panel remembers.
         let again = panel();
         assert!(again.session(&here).is_none() && again.session(&other).is_some());
-        // An unreadable record refuses everyone rather than forgetting sign-outs.
+        // An unreadable record refuses everyone rather than forgetting sign-outs,
+        // in a running panel too, and a repair counts at once.
+        let good = std::fs::read(dir.join(SIGN_OUTS)).unwrap();
         std::fs::write(dir.join(SIGN_OUTS), "not json").unwrap();
-        let broken = panel();
-        assert!(broken.session(&other).is_none() && broken.session(&headers("admin", 1)).is_none());
-        assert!(broken.sign_out("other").is_err());
+        assert!(p.session(&other).is_none() && p.session(&headers("admin", 1)).is_none());
+        assert!(p.sign_out("other").is_err());
         assert_eq!(std::fs::read_to_string(dir.join(SIGN_OUTS)).unwrap(), "not json", "a sign-out does not overwrite it");
+        std::fs::write(dir.join(SIGN_OUTS), good).unwrap();
+        assert!(p.session(&headers("admin", 1)).is_some() && p.session(&other).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
