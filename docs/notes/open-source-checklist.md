@@ -8,6 +8,10 @@ Order: **before publishing** blocks making the repository public. **Soon
 after** can follow in the first weeks. **Gradually** is for contributors'
 sake and has no deadline.
 
+Pull request numbers here (#69 to #83) are from the history before the
+rewrite of 18 December 2026; those pull requests are in a private archive,
+not in this repository.
+
 ## Already in place
 
 - [x] License: AGPL-3.0 in `LICENSE`; cargo-deny refuses licenses that don't combine with it.
@@ -20,12 +24,18 @@ sake and has no deadline.
 
 ### Decisions
 
-- [ ] **Author email in history.** 43 commits carry the author's personal
+- [x] **Author email in history.** 43 commits carry the author's personal
   address; the rest use GitHub's no-reply address. Hiding it means rewriting
   history, which changes every commit hash and the tags `v0.0.1`–`v0.0.14`.
   Possible only before publishing.
-- [ ] **`Claude-Session:` lines** in 45 commit messages link to private
+- [x] **`Claude-Session:` lines** in 45 commit messages link to private
   sessions. Only worth removing in the same rewrite.
+- Done on 18 December 2026 with `git filter-repo`: every author, committer
+  and tagger uses the GitHub no-reply address, and no message has a
+  `Claude-Session:` line. The files of `main` and of every tag are unchanged.
+  GitHub keeps each pull request's original commits, which a force-push
+  can't remove, so the rewritten history went to a new repository, with the
+  releases copied over.
 
 ### Repository content
 
@@ -92,8 +102,11 @@ sake and has no deadline.
 
 - [x] Pin Actions in `ci.yml` and `release.yml` to commit SHAs; checkout keeps no credentials (zizmor: no findings).
 - [ ] Turn on private vulnerability reporting (`SECURITY.md` links to it).
-- [ ] Branch protection on `main`, requiring CI.
-- [ ] Dependabot alerts.
+  GitHub's free plan offers it only on public repositories.
+- [ ] Branch protection on `main`, requiring CI (`check` and `deny`).
+  Also public repositories only, on the free plan.
+- [x] Dependabot alerts, and its security update pull requests.
+- [x] Description, homepage and topics.
 - [ ] Put the repository, issues and release-notes links back on the home
   page and in `CHANGELOG.md`'s intro; redeploy the site.
 - [ ] Optional: `CONTRIBUTING.md` (build and test commands, `AGENTS.md`'s
