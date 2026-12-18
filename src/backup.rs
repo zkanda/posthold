@@ -396,6 +396,10 @@ fn stage(cfg: &Config) -> Result<()> {
 
     // Knot: every zone, journal included (there are no zone files). Knot
     // creates the directory itself, as the knot user, inside a directory it can enter.
+    // No certificate order is running (the command lock), so any challenge
+    // value of Posthold's left in a zone is from an interrupted one: removed
+    // first, so a restore does not bring back a value nothing records.
+    crate::acme::remove_leftovers();
     std::fs::create_dir_all(paths::STAGED_KNOT_PARENT).map_err(|e| e.to_string())?;
     system::run("chown", &["knot:knot", paths::STAGED_KNOT_PARENT])?;
     let zones: Vec<_> = cfg.zones().cloned().collect();

@@ -380,9 +380,18 @@ fn save_pending(pending: &[Challenge]) -> Result<()> {
     system::write_file(paths::ACME_CHALLENGES, &text, 0o600, system::ROOT).map(|_| ())
 }
 
-/// Removes the values an interrupted run left, before new orders add theirs.
-/// Only values Posthold recorded go; another writer's at the same name stay.
-fn remove_leftovers() {
+/// Whether a recorded challenge is one Posthold could have added: a valid
+/// TXT value at an `_acme-challenge` name in its zone. Anything else in the
+/// record is not acted on.
+fn is_challenge(c: &Challenge) -> bool {
+    c.owner.strip_prefix("_acme-challenge.").and_then(|name| Fqdn::try_from(name.to_string()).ok()).is_some_and(|name| name.is_in(&c.zone))
+        && crate::config::TxtValue::try_from(c.value.clone()).is_ok()
+}
+
+/// Removes the values an interrupted run left, before new orders add theirs
+/// and before a backup takes the zones. Only values Posthold recorded go;
+/// another writer's at the same name stay.
+pub(crate) fn remove_leftovers() {
     let pending = match pending() {
         Ok(p) => p,
         Err(e) => return println!("acme: {e}; leftover challenge values are not removed"),
@@ -392,6 +401,11 @@ fn remove_leftovers() {
     }
     let mut left = Vec::new();
     for c in pending {
+        if !is_challenge(&c) {
+            println!("acme: {}: not a challenge value, left alone: {} {}", paths::ACME_CHALLENGES, c.owner, c.value);
+            left.push(c);
+            continue;
+        }
         match Knot.remove_txt(&c.zone, &c.owner, &c.value) {
             Ok(true) => println!("acme: removed a challenge value left at {}", c.owner),
             Ok(false) => {}
