@@ -126,18 +126,23 @@ not in this repository.
   `Panel::session`). Sign-out only clears the cookie; demoting the user in
   Stalwart has no effect for 12 hours. A server-side "not before" epoch
   that sign-out bumps, or re-check admin rights; `__Host-` cookie prefix.
-- [ ] **No lock between mutating commands** (`main.rs`; `apply`, `queue`,
+- [x] **No lock between mutating commands** (`main.rs`; `apply`, `queue`,
   `renew`, `backup`, `backup setup`, `restore`). Concurrent
   read-modify-writes of `posthold.toml` lose a change; a failed `apply`'s
   undo can drop the admin's edit. One `flock` on `/run/posthold.lock`;
   `queue` waits, the rest fail fast with a clear message.
+  Done: every changing command waits, saying so; timers' runs must not
+  fail. `queue` locks per settings change, since it waits on the backup
+  and renew services, which lock themselves.
 - [ ] **The webmail bundle has no pinned hash** (`src/release.rs:11`,
   `apply.rs:757-777`). Stalwart fetches it from a GitHub release asset and
   serves it same-origin with JMAP. Pin and verify a SHA-256 and serve it
   locally, or turn off auto-update and name it in `SECURITY.md`.
-- [ ] **`flush ruleset`** (`src/firewall.rs:36`) wipes Docker's,
+- [x] **`flush ruleset`** (`src/firewall.rs:36`) wipes Docker's,
   fail2ban's or the provider's tables. Flush only `table inet posthold`, or
   document it.
+  Done: `destroy table inet posthold`, and no forward chain, whose drop
+  would have been final for Docker's tables too.
 - [x] **Root's queue reader** (`src/panel.rs:221-224`, `252-266`), once
   `serve` is not root: open with `O_NOFOLLOW | O_NONBLOCK`, require a
   regular file owned by the serve user, cap the size (about 64 KB).

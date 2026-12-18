@@ -58,6 +58,18 @@ fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Commands that change the server run one at a time. `queue` locks per
+    // change instead: it starts the backup and renew services and waits for them.
+    let _lock = match args.as_slice() {
+        ["install" | "apply" | "backup" | "restore" | "renew" | "upgrade"] | ["backup", "setup"] | ["migrate", _] => match system::lock() {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => None,
+    };
     let result = match args.as_slice() {
         ["install"] => install::install(),
         ["apply"] => Config::load().and_then(|c| apply::apply(&c)),

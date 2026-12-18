@@ -77,6 +77,9 @@ pub const PANEL_USER: &str = "posthold-web";
 pub const PANEL_UNIT: &str = "/etc/systemd/system/posthold-panel.service";
 /// The panel's socket, in the unit's runtime directory; nginx proxies to it.
 pub const PANEL_SOCKET: &str = "/run/posthold/panel.sock";
+/// One command at a time changes the server: each holds this file's lock.
+/// Not in `/run/posthold`, which belongs to the panel's unit.
+pub const LOCK: &str = "/run/posthold.lock";
 /// The unit of `posthold serve`, the daemon nginx replaced: `apply` removes it.
 pub const OLD_SERVE_UNIT: &str = "/etc/systemd/system/posthold-serve.service";
 
