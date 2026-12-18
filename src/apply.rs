@@ -1332,6 +1332,31 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
         }
     }
 
+    // Removals Knot may undo when it starts: Knot before 3.5.6 journals a
+    // single value's removal in a way its journal merge loses. Posthold no
+    // longer removes values that way; older releases did.
+    for zone in cfg.zones() {
+        match Knot.risky_removals(zone) {
+            Ok(risky) if risky.is_empty() => {
+                r.check(true, "dns", format!("{zone}: Knot's journal holds no removal a restart could undo"));
+            }
+            Ok(risky) => {
+                let shown = match risky.len() {
+                    0..=5 => risky.join("; "),
+                    n => format!("{} and {} more", risky[..5].join("; "), n - 5),
+                };
+                r.push(Level::Warn, "dns", format!("{zone}: a Knot restart may serve removed records again: {shown}"))
+                    .help(
+                        format!("{zone} may get old DNS records back"),
+                        "Knot 3.4 keeps some removals made by older Posthold releases in a form it can lose when it restarts, so records you removed could come back. Posthold no longer removes records that way. Until they are repaired, avoid restarting Knot.",
+                    );
+            }
+            Err(e) => {
+                r.push(Level::Warn, "dns", format!("{zone}: could not read Knot's journal: {e}"));
+            }
+        }
+    }
+
     // Knot answers on port 53 itself: the reads above go through its control socket.
     for addr in knot::local_addrs(knot::host_has_ipv6()) {
         for transport in [Transport::Udp, Transport::Tcp] {

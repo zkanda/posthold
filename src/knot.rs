@@ -175,10 +175,13 @@ pub struct Record {
 
 // ---------- control socket ----------
 
-/// One line of `knotc zone-read`: `[zone.] owner. ttl TYPE rdata...`.
+/// One record as Knot prints it: `[zone.] owner. ttl TYPE rdata...` from
+/// `knotc zone-read` and `zone-get`, or `owner.<tab>ttl<tab>TYPE<tab>rdata`
+/// from `kjournalprint`.
 struct ZoneLine {
     /// Lowercase, without the trailing dot.
     owner: String,
+    ttl: u32,
     rtype: String,
     /// As Knot prints it; compared with `Rdata::text`.
     rdata: String,
@@ -186,15 +189,25 @@ struct ZoneLine {
 
 impl ZoneLine {
     fn parse(line: &str) -> Option<ZoneLine> {
-        let mut it = line.splitn(5, ' ');
-        let (_, owner, _, rtype, rdata) = (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
-        Some(ZoneLine {
-            owner: owner.trim_end_matches('.').to_ascii_lowercase(),
-            rtype: rtype.to_string(),
-            rdata: rdata.trim().to_string(),
-        })
+        let mut rest = line.trim();
+        let mut field = || {
+            let (f, r) = rest.split_once(char::is_whitespace)?;
+            rest = r.trim_start();
+            Some(f)
+        };
+        let mut owner = field()?;
+        if owner.starts_with('[') {
+            owner = field()?;
+        }
+        let ttl = field()?.parse().ok()?;
+        let rtype = field()?.to_string();
+        let rdata = rest.trim().to_string();
+        (!rdata.is_empty()).then(|| ZoneLine { owner: owner.trim_end_matches('.').to_ascii_lowercase(), ttl, rtype, rdata })
     }
 }
+
+/// Types Knot writes itself when it signs.
+const KNOT_OWN_TYPES: [&str; 8] = ["RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CDS", "CDNSKEY", "ZONEMD"];
 
 /// An open zone transaction; see `Knot::edit`. Owners are names without the
 /// trailing dot, and may have `_` labels.
@@ -212,13 +225,24 @@ impl Txn<'_> {
         Knot.knotc(&args).map(|_| ())
     }
 
-    /// Removes one value from the RRset at `owner`.
+    /// Removes one value from the RRset at `owner`: the whole RRset goes,
+    /// and its other values are set again, as this transaction holds them.
+    /// Knot before 3.5.6 journals a single value's removal with TTL 0, so
+    /// once it merges its journal the removal no longer matches the record,
+    /// and the next start brings the value back. A whole RRset's removal
+    /// keeps its TTL. Other writers' values at `owner` stay as they were.
     pub fn unset_value(&self, owner: &str, rdata: &Rdata) -> Result<()> {
-        let o = format!("{owner}.");
-        let mut args = vec!["zone-unset", self.zone.as_str(), &o, rdata.rtype()];
-        let values = rdata.args();
-        args.extend(values.iter().map(String::as_str));
-        Knot.knotc(&args).map(|_| ())
+        let (o, rtype, value) = (format!("{owner}."), rdata.rtype(), rdata.text());
+        let out = Knot.knotc(&["zone-get", self.zone.as_str(), &o, rtype])?;
+        let lines: Vec<ZoneLine> = out.lines().filter_map(ZoneLine::parse).filter(|l| l.rtype == rtype).collect();
+        if !lines.iter().any(|l| l.rdata == value) {
+            return Err(format!("{owner} {rtype} {value}: not in {}", self.zone));
+        }
+        self.unset(owner, rtype)?;
+        for l in lines.iter().filter(|l| l.rdata != value) {
+            Knot.knotc(&["zone-set", self.zone.as_str(), &o, &l.ttl.to_string(), rtype, &l.rdata])?;
+        }
+        Ok(())
     }
 
     /// Removes the whole `rtype` RRset at `owner`.
@@ -344,6 +368,27 @@ impl Knot {
         out.lines().filter_map(ZoneLine::parse).filter(|l| rtype.is_none_or(|t| l.rtype == t)).collect()
     }
 
+    /// Removals Knot may undo at its next start, as `owner TYPE rdata`: the
+    /// records its journal holds with TTL 0. Knot before 3.5.6 journals a
+    /// single value's removal through the control socket that way, and once
+    /// it merges the journal such a removal no longer matches its record.
+    /// Knot's own DNSSEC records may have TTL 0 and are left out. Read-only:
+    /// `kjournalprint` reads the journal beside the running Knot.
+    pub fn risky_removals(&self, zone: &Fqdn) -> Result<Vec<String>> {
+        let out = system::run("kjournalprint", &["-x", "-c", paths::KNOT_CONF, zone.as_str()])?;
+        if !out.lines().any(|l| l.starts_with(";;")) {
+            return Err(format!("kjournalprint printed no journal for {zone}"));
+        }
+        let risky: BTreeSet<String> = out
+            .lines()
+            .filter(|l| !l.starts_with(';'))
+            .filter_map(ZoneLine::parse)
+            .filter(|l| l.ttl == 0 && !KNOT_OWN_TYPES.contains(&l.rtype.as_str()))
+            .map(|l| format!("{} {} {}", l.owner, l.rtype, l.rdata))
+            .collect();
+        Ok(risky.into_iter().collect())
+    }
+
     /// Sets one TXT RRset to `value`, replacing it, in its own transaction.
     /// Takes owners `Fqdn` rejects, such as `_acme-challenge.` names.
     pub fn set_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
@@ -412,6 +457,10 @@ mod tests {
         assert_eq!((l.owner.as_str(), l.rtype.as_str()), ("example.org", "TXT"));
         assert_eq!(l.rdata, "\"v=spf1 mx -all\" \"two words\"");
         assert!(ZoneLine::parse("OK").is_none());
+        // kjournalprint: tabs and padding, no zone prefix.
+        let l = ZoneLine::parse("www.example.test.   \t3600\tAAAA\t2001:db8::99").unwrap();
+        assert_eq!((l.owner.as_str(), l.ttl, l.rtype.as_str(), l.rdata.as_str()), ("www.example.test", 3600, "AAAA", "2001:db8::99"));
+        assert!(ZoneLine::parse(";; Changes between zone versions: 1 -> 2").is_none());
     }
 
     #[test]

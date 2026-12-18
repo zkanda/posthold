@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Fixed
+- DNS records you removed no longer come back after Knot restarts. Debian's Knot 3.4 could lose a removal once more than 20 changes had piled up. `posthold check` warns when Knot still holds removals from older releases that a restart could undo; don't restart Knot while it does.
+
 ## [0.0.14] - 2026-12-18
 
 ### Added

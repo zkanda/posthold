@@ -315,5 +315,10 @@ secrets (users enroll again in Stalwart), custom DNS records (they belong in
 - **Governance mode can be bypassed.** A key allowed to bypass governance
   retention can delete locked backups. Where the provider's keys cannot be
   limited, that includes the key on this server.
+- **Records removed by older releases may come back.** Debian's Knot 3.4
+  stored some removals made by Posthold 0.0.14 and older in a form it can
+  lose when it restarts. `posthold check` warns while Knot still holds any
+  (`a Knot restart may serve removed records again`); until they are
+  repaired, avoid restarting Knot or the server. Removals made now are kept.
 - **Restore needs a fresh server.** It does not merge into a running
   install.
