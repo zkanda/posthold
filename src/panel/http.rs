@@ -55,6 +55,32 @@ pub struct Panel {
     queue: PathBuf,
 }
 
+/// `posthold panel`: the panel on [`paths::PANEL_SOCKET`], where nginx
+/// sends `admin.<primary domain>`. It binds no port and holds no
+/// capability. The socket is `0660`, group `www-data`, so only nginx's
+/// workers reach it. `posthold.toml` is read once: `apply` restarts the
+/// unit when the file changes.
+pub fn run() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let cfg = crate::config::Config::load()?;
+    // Without a panel name nginx sends nothing here; the router still needs one.
+    let name = panel::hostname(&cfg).unwrap_or_else(|| cfg.primary().child(crate::web::PANEL_LABEL));
+    let app = router(&cfg.hostname, &name);
+    let path = paths::PANEL_SOCKET;
+    // Left by a process that did not exit cleanly.
+    let _ = std::fs::remove_file(path);
+    let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| format!("{path}: {e}"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).map_err(|e| format!("{path}: {e}"))?;
+    std::os::unix::fs::chown(path, None, Some(crate::system::gid(paths::NGINX_USER)?)).map_err(|e| format!("{path}: {e}"))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
+        eprintln!("posthold panel: {name} on {path}");
+        axum::serve(listener, app).await.map_err(|e| e.to_string())
+    })
+}
+
 /// The router for the panel's hostname.
 pub fn router(server: &Fqdn, name: &Fqdn) -> Router {
     let key = std::fs::read_to_string(paths::PANEL_KEY).ok().map(|k| k.trim().as_bytes().to_vec()).filter(|k| !k.is_empty());
@@ -370,7 +396,7 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
         read_cookie(&headers, SIGNIN_COOKIE).and_then(|c| open(key, SIGNIN_COOKIE, c)).filter(|a: &Attempt| a.expires > panel::now());
     let clear = cookie(SIGNIN_COOKIE, "", "/signin", 0);
     let fail = |text: &str| {
-        eprintln!("posthold serve: panel: sign-in refused: {text}");
+        eprintln!("posthold panel: sign-in refused: {text}");
         ([(header::SET_COOKIE, clear.clone())], message(StatusCode::FORBIDDEN, "Not signed in", text)).into_response()
     };
     if let Some(error) = &done.error {
@@ -393,7 +419,7 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
     .and_then(|r| r);
     match who {
         Ok((user, true)) => {
-            eprintln!("posthold serve: panel: {user} signed in");
+            eprintln!("posthold panel: {user} signed in");
             let session = Session { user, expires: panel::now() + SESSION_SECS };
             let set = cookie(SESSION_COOKIE, &seal(key, SESSION_COOKIE, &session), "/", SESSION_SECS);
             let mut res = Redirect::to("/").into_response();
@@ -403,7 +429,7 @@ async fn signin_done(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(done
         }
         Ok((user, false)) => fail(&format!("{user} is not an administrator of this server.")),
         Err(e) => {
-            eprintln!("posthold serve: panel: sign-in failed: {e}");
+            eprintln!("posthold panel: sign-in failed: {e}");
             fail("Stalwart did not confirm the sign-in. Try again.")
         }
     }
@@ -426,13 +452,13 @@ async fn run_check(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(form): 
     let Some(session) = p.post_session(&headers, &form.csrf) else { return p.refused(&headers) };
     if !panel::busy(&p.queue) {
         match panel::enqueue(&p.queue, &session.user, Request::Check) {
-            Ok(()) => eprintln!("posthold serve: panel: {} asked for a check", session.user),
+            Ok(()) => eprintln!("posthold panel: {} asked for a check", session.user),
             Err(e) => {
-                eprintln!("posthold serve: panel: cannot queue a check: {e}");
+                eprintln!("posthold panel: cannot queue a check: {e}");
                 return message(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Check not started",
-                    "The request could not be queued; see `journalctl -u posthold-serve`.",
+                    "The request could not be queued; see `journalctl -u posthold-panel`.",
                 );
             }
         }
@@ -649,7 +675,7 @@ mod tests {
             "example.org's signing key is pending",
             "Mail from example.org goes out unsigned until Stalwart sees the key in DNS and turns it on.",
         );
-        r.check(true, "web", "posthold serve running");
+        r.check(true, "web", "nginx running");
         r.push(Level::Wait, "web", "example.org: the certificate waits until resolvers see this server's nameservers").help(
             "example.org's certificate waits for its nameservers",
             "Resolvers don't see this server as example.org's nameserver yet.",

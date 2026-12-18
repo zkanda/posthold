@@ -1,7 +1,8 @@
 # Working on Posthold
 
 Posthold is one Rust binary that turns a fresh Debian 13 server into a mail
-host: Stalwart for mail, Knot for DNS, `posthold serve` on ports 443 and 80.
+host: Stalwart for mail, Knot for DNS, nginx on ports 443 and 80 in front of
+Stalwart, the websites and the panel (`posthold panel`).
 
 Read `docs/design.md` before changing behavior. The README is for people
 deciding whether to use Posthold; `docs/guide.md` is for operators. Update the
@@ -27,7 +28,8 @@ guide in the same PR as the behavior it describes.
 - **One renderer per format.** Each external format is written and read in
   exactly one place:
   - `knot::Rdata`: record data to `knotc` arguments and to Knot's text
-  - `web::routes(&Config)`: the routing table for `apply`, `check` and `serve`
+  - `web::routes(&Config)`: the routing table for `apply`, `check` and `nginx.conf`
+  - `NginxConf::render`: `nginx.conf`, the whole file
   - `KnotConf::render`: `knot.conf`
   - `Knot::read`: Knot's zone text
   - `stalwart::id` and `id_str`: Stalwart's registry ids
@@ -45,8 +47,8 @@ guide in the same PR as the behavior it describes.
   - Every Stalwart call goes through `stalwart.rs`.
   - Every certificate order goes through `acme.rs`.
   - Everything the panel changes goes through the queue (`panel.rs`), which
-    root runs; `posthold serve` itself runs as the unprivileged
-    `posthold-web` user, allowed only to bind ports 443 and 80.
+    root runs; `posthold panel` itself runs as the unprivileged
+    `posthold-web` user, with no capabilities and no ports.
 - **One writer per DNS record.** The table in `docs/design.md` says who owns
   which records. Posthold never replaces an RRset that another writer shares:
   custom records are added and removed one value at a time.
@@ -96,8 +98,10 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/s3.rs`: the bucket's object lock, lifecycle and retention calls
 - `src/rustic_s3.rs`: the off-site repository's storage: S3 through OpenDAL, with only S3 compiled in
 - `src/web.rs`: `Routes`, the typed table of which name goes where on port 443
-- `src/serve/`: `posthold serve`: name routing, the passthrough to Stalwart, websites, redirects, the panel's HTTP side, and `check`'s probes
+- `src/nginx.rs`: `NginxConf`, the typed `nginx.conf` rendered from `Routes`
 - `src/panel.rs`: the panel's sign-in, its queue to root, and the saved check
+- `src/panel/http.rs`, `src/panel/http/`: `posthold panel`: the panel's pages on a Unix socket behind nginx
+- `src/probe.rs`: `check`'s probes of ports 443, 80 and 993
 - `src/acme.rs`: Let's Encrypt certificates by DNS-01 through Knot
 - `src/miab.rs`: Mail-in-a-Box migration (users, aliases, Maildir, Nextcloud DAV)
 - `templates/panel/`, `assets/`: the panel's pages, stylesheet and fonts

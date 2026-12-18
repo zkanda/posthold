@@ -11,7 +11,7 @@ pub struct Ruleset {
 }
 
 /// 25 SMTP, 53 DNS, 80 redirects to HTTPS, 443 HTTPS (websites, and Stalwart's
-/// webmail, JMAP and DAV behind `posthold serve`), 465 submission, 993 IMAP.
+/// webmail, JMAP and DAV behind nginx), 465 submission, 993 IMAP.
 pub const SERVICE_TCP: [u16; 6] = [25, 53, 80, 443, 465, 993];
 pub const SERVICE_UDP: [u16; 1] = [53];
 

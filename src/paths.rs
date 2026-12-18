@@ -62,21 +62,39 @@ pub const RECORDS_STATE: &str = "/var/lib/posthold/custom-records.json";
 
 /// Websites: one directory per hosted domain, uploaded over SFTP.
 pub const WWW_DIR: &str = "/var/lib/posthold/www";
-/// The websites' certificates: `<domain>.crt` (chain) and `<domain>.key`, root's, readable by `posthold serve`.
+/// The websites' certificates: `<domain>.crt` (chain) and `<domain>.key`, root's, the chains readable by the panel, the keys by root alone (nginx reads them).
 pub const CERTS_DIR: &str = "/var/lib/posthold/certs";
 /// The Let's Encrypt account Posthold orders the websites' certificates with.
 pub const ACME_ACCOUNT: &str = "/etc/posthold/acme-account.json";
-/// Stalwart's HTTPS listener, behind `posthold serve`. It trusts PROXY headers from loopback.
+/// Stalwart's HTTPS listener, behind nginx's `stream` on port 443. It trusts PROXY headers from loopback.
 pub const STALWART_HTTPS: &str = "127.0.0.1:8443";
-/// The unprivileged user `posthold serve` runs as. Its group reads the
+/// The unprivileged user `posthold panel` runs as. Its group reads the
 /// certificates and the panel's files; it owns only the panel's queue.
-pub const SERVE_USER: &str = "posthold-web";
-pub const SERVE_UNIT: &str = "/etc/systemd/system/posthold-serve.service";
+pub const PANEL_USER: &str = "posthold-web";
+pub const PANEL_UNIT: &str = "/etc/systemd/system/posthold-panel.service";
+/// The panel's socket, in the unit's runtime directory; nginx proxies to it.
+pub const PANEL_SOCKET: &str = "/run/posthold/panel.sock";
+/// The unit of `posthold serve`, the daemon nginx replaced: `apply` removes it.
+pub const OLD_SERVE_UNIT: &str = "/etc/systemd/system/posthold-serve.service";
+
+/// nginx: ports 443 and 80. Posthold writes the whole file.
+pub const NGINX_CONF: &str = "/etc/nginx/nginx.conf";
+/// Where `stream` hands Posthold's own names, still encrypted, to `http`:
+/// in the runtime directory [`NGINX_DROPIN`] gives nginx.
+pub const NGINX_HTTPS_SOCKET: &str = "/run/nginx-posthold/https.sock";
+/// Posthold's additions to Debian's `nginx.service`.
+pub const NGINX_DROPIN: &str = "/etc/systemd/system/nginx.service.d/posthold.conf";
+/// The user nginx's workers run as (Debian's).
+pub const NGINX_USER: &str = "www-data";
+pub const NGINX_BIN: &str = "/usr/sbin/nginx";
+/// The stream module, from Debian's `libnginx-mod-stream`.
+pub const NGINX_STREAM_MODULE: &str = "/usr/lib/nginx/modules/ngx_stream_module.so";
+pub const NGINX_LOG_DIR: &str = "/var/log/nginx";
 pub const RENEW_SERVICE: &str = "/etc/systemd/system/posthold-renew.service";
 pub const RENEW_TIMER: &str = "/etc/systemd/system/posthold-renew.timer";
 pub const STAGED_WWW: &str = "/var/lib/posthold/staging/posthold/www";
 
-/// The panel: what `posthold serve` reads (the session key, the latest check)
+/// The panel: what `posthold panel` reads (the session key, the latest check)
 /// and the one directory it writes, the queue of requests for root.
 pub const PANEL_DIR: &str = "/var/lib/posthold/panel";
 /// The key the panel signs its cookies with.

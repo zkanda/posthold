@@ -181,7 +181,7 @@ mod tests {
         let f = Finding { level: Level::Ok, component: "dns".into(), message: "example.org NS served".into(), help: None };
         assert_eq!(f.to_string(), "ok   dns: example.org NS served");
         let mut r = Report::default();
-        r.check(false, "web", "posthold serve running");
+        r.check(false, "web", "nginx running");
         r.push(Level::Warn, "backup", "no off-site copy");
         r.ds("example.org", "1 13 2 AB");
         assert_eq!(r.fails(), 1);
@@ -193,8 +193,8 @@ mod tests {
     #[test]
     fn help_only_on_problems() {
         let mut r = Report::default();
-        r.check(true, "web", "posthold serve running").help("Websites are down", "…").fix(Fix::run("posthold apply"));
-        r.check(false, "web", "posthold serve running").help("Websites are down", "…").fix(Fix::run("posthold apply"));
+        r.check(true, "web", "nginx running").help("Websites are down", "…").fix(Fix::run("posthold apply"));
+        r.check(false, "web", "nginx running").help("Websites are down", "…").fix(Fix::run("posthold apply"));
         assert_eq!(r.findings[0].help, None);
         assert_eq!(r.findings[1].help.as_ref().and_then(|h| h.fix.clone()), Some(Fix::run("posthold apply")));
     }

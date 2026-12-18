@@ -2,7 +2,7 @@
 
 use std::{
     io::Read,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::Command,
     thread,
@@ -31,8 +31,8 @@ pub fn run_visible(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner(pub &'static str, pub &'static str);
 pub const ROOT: Owner = Owner("root", "root");
-/// Root's files that `posthold serve` reads: its group may read them.
-pub const SERVE_READS: Owner = Owner("root", crate::paths::SERVE_USER);
+/// Root's files that `posthold panel` reads: its group may read them.
+pub const PANEL_READS: Owner = Owner("root", crate::paths::PANEL_USER);
 
 /// Writes `contents` atomically with `mode` and `owner`. Returns `true` if the
 /// file changed. A file with the same contents keeps its mode and owner fixed.
@@ -43,13 +43,25 @@ pub fn write_file(path: &str, contents: &str, mode: u32, owner: Owner) -> Result
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let tmp = format!("{path}.posthold-new");
-        std::fs::write(&tmp, contents).map_err(|e| format!("{tmp}: {e}"))?;
+        create_with_mode(&tmp, contents, mode)?;
         set_mode_owner(&tmp, mode, &owner)?;
         std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
     } else {
         set_mode_owner(path, mode, &owner)?;
     }
     Ok(changed)
+}
+
+/// Writes a new file that has `mode` from its creation, so a key is never
+/// readable by others, even for a moment. A file left at `path` by an
+/// interrupted run is removed first: a mode applies only when a file is created.
+fn create_with_mode(path: &str, contents: &str, mode: u32) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{path}: {e}")),
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path).map_err(|e| format!("{path}: {e}"))?;
+    std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|e| format!("{path}: {e}"))
 }
 
 fn set_mode_owner(path: &str, mode: u32, owner: &Owner) -> Result<()> {
@@ -160,6 +172,22 @@ pub fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Result<T>) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_staged_file_has_its_mode_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("posthold-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("example.org.key.posthold-new");
+        let path = path.to_str().unwrap();
+        // Left by an interrupted run, readable by everyone.
+        std::fs::write(path, "old").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::create_with_mode(path, "secret", 0o600).unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "secret");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::{group_id, wait_for};
 
     #[test]

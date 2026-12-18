@@ -26,7 +26,7 @@ posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 posthold backup setup         add an off-site copy in an S3 bucket with object lock
 posthold backup               back up now (the nightly timer runs this)
 posthold restore              rebuild a fresh server from its newest backup
-posthold serve                the web server on ports 443 and 80 (run by systemd)
+posthold panel                the panel, behind nginx (run by systemd)
 posthold renew                order due certificates (the hourly timer runs this)
 posthold report               mail the admin when check's problems change (nightly)
 posthold queue                run the panel's requests (run by systemd)
@@ -81,11 +81,12 @@ nothing.
    from that address), installs Bulwark at
    `/webmail`, removes the POP3 and ManageSieve listeners and stops advertising
    them (SRV records, autoconfig), binds HTTP to loopback and HTTPS to
-   `127.0.0.1:8443` behind `posthold serve`, restarts Stalwart, and deletes SRV
+   `127.0.0.1:8443` behind nginx, restarts Stalwart, and deletes SRV
    records from Knot that Stalwart no longer generates.
 10. Writes `/etc/posthold/posthold.toml`, creates each website's directory,
-    orders the websites' certificates, and starts `posthold serve` and the
-    hourly renewal timer (see Websites).
+    orders the websites' certificates, installs nginx, writes
+    `/etc/nginx/nginx.conf`, and starts nginx, the panel and the hourly
+    renewal timer (see Websites).
 11. Repeats the delegation steps, prints the DS record with when to add it
     (24 to 48 hours after the nameserver change), waits up to a minute for a
     DKIM key to become active, and runs `check`.
@@ -125,9 +126,10 @@ password; the panel never sees it.
 
 ![The status page in dark mode, with every check passing](screenshots/status-clear-dark.png)
 
-A sign-in lasts 12 hours. The panel runs as an unprivileged part of
-`posthold serve`: it asks root to run checks and changes through a queue,
-and changes nothing itself.
+A sign-in lasts 12 hours. The panel is `posthold panel`
+(`posthold-panel.service`): it runs as the unprivileged `posthold-web` user,
+answers nginx on `/run/posthold/panel.sock` and binds no port. It asks root to
+run checks and changes through a queue, and changes nothing itself.
 
 In Stalwart's administration, items with a lock icon are Enterprise
 features: tenants, tracing, the metrics dashboard, alerts, AI, archived
@@ -137,31 +139,37 @@ has no setting to hide them.
 
 ## Websites
 
-`posthold serve` owns ports 443 and 80. It reads the server name a client
-asks for before decrypting anything:
+nginx, Debian's package, owns ports 443 and 80. Posthold writes all of
+`/etc/nginx/nginx.conf` from `posthold.toml`, plus a small drop-in for
+nginx's unit (it restarts nginx after a crash); don't edit them, since `apply`
+overwrites them and `check` reports the difference. nginx reads no other site
+files (`sites-enabled`, `conf.d`). On port 443 it reads the server name a
+client asks for before decrypting anything:
 
 ```
 port 443 ──name──┬─ the hostname, autoconfig.*, autodiscover.*,  ─▶ Stalwart, 127.0.0.1:8443
-                 │  mta-sts.*, ua-auto-config.*, unknown or none     still encrypted, PROXY v2 header
+                 │  mta-sts.*, ua-auto-config.*, unknown or none     still encrypted, PROXY header
                  ├─ <domain>                                     ─▶ /var/lib/posthold/www/<domain>
                  ├─ www.<domain>                                 ─▶ 308 to https://<domain>
                  └─ admin.<primary domain>                       ─▶ the panel
-port 80  ────────── any name above                               ─▶ 308 to https
+port 80  ────────── any name above                               ─▶ 308 to https; 404 for others
 ```
 
 Mail, webmail and Stalwart's admin are untouched: their connections pass
 through and Stalwart terminates TLS with its own certificate. The PROXY header
-gives Stalwart the client's real address.
+gives Stalwart the client's real address. With `ipv6` set, nginx listens on
+IPv6 too.
 
 Each domain gets a website. To publish one, upload its files to
 `/var/lib/posthold/www/<domain>/` over SFTP or rsync as root; `index.html` is
 the home page. Files must be readable by everyone (mode 0644, folders 0755):
-`posthold serve` runs as its own user and cannot read private files, even
-root's. The panel's Websites page shows an rsync command that sets this.
-Until there is one, `/` shows a placeholder page. Files are served as they
-are: no scripts run, only GET and HEAD are answered, and dotfiles (`.git`,
-`.env`) are never served. A domain that is also the mail hostname gets no
-website.
+nginx's workers run as `www-data` and cannot read private files, even
+root's. Symlinks are not followed (they answer 403), so upload what a link
+points to instead. The panel's Websites page shows an rsync command that does
+both. Until there is an `index.html`, `/` shows a placeholder page. Files are
+served as they are: no scripts run, only GET and HEAD are answered, and
+dotfiles (`.git`, `.env`) are never served. A domain that is also the mail
+hostname gets no website.
 
 Certificates come from Let's Encrypt, one per domain covering `<domain>` and
 `www.<domain>`, proved with a DNS record that Posthold writes into Knot (no
@@ -169,17 +177,41 @@ port 80 challenge). They are ordered once the domain's nameservers point to
 this server. Until then, and if ordering fails, the site uses a self-signed
 certificate: browsers warn, then show it. `posthold-renew.timer` runs
 `posthold renew` hourly; it renews with a third of the lifetime left and
-reloads `posthold serve`. `check` fails when a certificate has a sixth of its
+reloads nginx. `check` fails when a certificate has a sixth of its
 lifetime left, when one is missing although the domain is delegated, and when
 a site does not answer with its stored certificate.
 
-`posthold serve` runs as the `posthold-web` user, with only the capability to
-bind ports below 1024, and sees read-only copies of `posthold.toml`, the
-websites and the certificates; Stalwart's and Knot's data are hidden from it.
-`apply` creates the user and lets its group read the certificates and the
-panel's files; `check` fails if that drifts. `systemctl reload
-posthold-serve` rereads the certificates. After a change to `posthold.toml`,
-run `posthold apply`: it restarts `posthold serve` so it reads the new file.
+The certificates' keys are root's alone: nginx's master process reads them.
+The panel sees read-only copies of `posthold.toml`, the websites and the
+certificates (not the keys); Stalwart's and Knot's data are hidden from it.
+`apply` creates its user and lets its group read the certificates and the
+panel's files; `check` fails if that drifts. After a change to
+`posthold.toml`, run `posthold apply`: it rewrites `nginx.conf`, reloads
+nginx, and restarts the panel so it reads the new file.
+
+Limits, each explained in `nginx.conf`: 10 seconds to start TLS, 20 seconds
+to send a request's headers or each part of its body, 30 to take each part of
+an answer, kept-alive connections closed after 60 idle seconds, and at most
+64 requests at once from one address (256 connections on port 443, Stalwart's
+included). Connections passed to Stalwart may stay silent for an hour, for
+webmail's push and IMAP IDLE.
+
+### Logs
+
+nginx logs to `/var/log/nginx`, rotated daily and kept for 14 days by Debian's
+`/etc/logrotate.d/nginx`:
+
+- `access.log`: every request nginx answers itself (websites, redirects, the
+  panel, port 80), in nginx's "combined" format with the name asked for in
+  front. The panel's lines leave out the query string: the sign-in's return
+  carries a one-time code in it.
+- `stream.log`: one line per connection on port 443, Stalwart's included:
+  the client's address, the name it asked for, where it went, and the bytes
+  each way. Requests to Stalwart are encrypted, so they aren't in
+  `access.log`; Stalwart logs them itself.
+- `error.log`: nginx's own errors.
+
+Both access logs keep client addresses for 14 days.
 
 ## Adding a domain
 
@@ -363,13 +395,14 @@ secrets (users enroll again in Stalwart), custom DNS records (they belong in
 | `/etc/posthold/posthold.toml` | the admin |
 | `/etc/posthold/stalwart.tsig`, `stalwart-admin.toml`, `backup.toml`, `acme-account.json` | posthold (root only) |
 | `/var/lib/posthold/www/<domain>/` | the admin: each website's files |
-| `/var/lib/posthold/certs/` | the websites' certificates (root's, readable by the `posthold-web` group) |
+| `/var/lib/posthold/certs/` | the websites' certificates (root's, readable by the `posthold-web` group) and their keys (root only) |
 | `/var/lib/posthold/custom-records.json`, `last-report` | which custom record values Posthold added, and the problems in the last report mailed |
 | `/var/lib/posthold/panel/` | the panel's cookie key, its latest check, the latest backup runs, its requests' results (root's, readable by the `posthold-web` group) and its request queue (owned by `posthold-web`) |
-| `/etc/systemd/system/posthold-backup.{service,timer}`, `posthold-serve.service`, `posthold-renew.{service,timer}`, `posthold-report.{service,timer}`, `posthold-queue.{path,service}` | generated by posthold |
+| `/etc/systemd/system/posthold-backup.{service,timer}`, `posthold-panel.service`, `posthold-renew.{service,timer}`, `posthold-report.{service,timer}`, `posthold-queue.{path,service}` | generated by posthold |
 | `/var/backups/posthold` | the local backup repository (root only) |
 | `/var/cache/posthold/rustic` | the backup repositories' index cache |
-| `/etc/knot/knot.conf`, `/etc/nftables.conf`, `/etc/systemd/system/stalwart.service` | generated by posthold |
+| `/etc/knot/knot.conf`, `/etc/nginx/nginx.conf`, `/etc/systemd/system/nginx.service.d/posthold.conf`, `/etc/nftables.conf`, `/etc/systemd/system/stalwart.service` | generated by posthold |
+| `/var/log/nginx/` | nginx's logs |
 | `/usr/local/bin/stalwart`, `/etc/stalwart/`, `/var/lib/stalwart/` | Stalwart |
 
 ## Known limitations

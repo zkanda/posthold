@@ -207,8 +207,8 @@ pub(super) async fn page(State(p): State<Arc<Panel>>, headers: HeaderMap) -> Res
 
 fn load(p: &Panel, user: String, csrf: String) -> Result<BackupsPage, Response> {
     let cfg = Config::load().map_err(|e| {
-        eprintln!("posthold serve: panel: {e}");
-        message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-serve`.")
+        eprintln!("posthold panel: {e}");
+        message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-panel`.")
     })?;
     let saved = panel::load_status();
     Ok(BackupsPage::new(
@@ -265,14 +265,14 @@ fn ask(p: &Panel, headers: &HeaderMap, csrf: &str, request: Request) -> Response
     }
     let doing = request.doing();
     if let Err(e) = panel::enqueue(&p.queue, &session.user, request) {
-        eprintln!("posthold serve: panel: cannot queue a backup request: {e}");
+        eprintln!("posthold panel: cannot queue a backup request: {e}");
         return message(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Not done",
-            "The request could not be queued; see `journalctl -u posthold-serve`.",
+            "The request could not be queued; see `journalctl -u posthold-panel`.",
         );
     }
-    eprintln!("posthold serve: panel: {} asked: {doing}", session.user);
+    eprintln!("posthold panel: {} asked: {doing}", session.user);
     Redirect::to("/backups").into_response()
 }
 

@@ -35,8 +35,8 @@ Non-goals:
                │ 25 465 993           │ 443 80             │ 53
                ▼                      ▼                    ▼
         ┌─────────────┐  pass-  ┌───────────────┐    ┌───────────┐
-        │  Stalwart   │◀─through│ posthold serve│    │   Knot    │
-        │ 25 465 993, │ +PROXY  │ panel, sites  │    │  DNSSEC   │
+        │  Stalwart   │◀─through│     nginx     │    │   Knot    │
+        │ 25 465 993, │ +PROXY  │ sites, panel  │    │  DNSSEC   │
         │ local https │         └───────────────┘    └───────────┘
         └─────────────┘                                  ▲    ▲
           ▲     │       RFC 2136 updates, TSIG           │    │
@@ -53,7 +53,7 @@ Non-goals:
 
 The admin edits only `posthold.toml`. The `posthold` CLI turns it into registry calls to Stalwart and control-socket transactions to Knot. Stalwart publishes its own records to Knot as TSIG-signed updates. Posthold backs up all three programs to this server and to one S3 bucket.
 
-The `posthold serve` daemon owns ports 443 and 80. It passes mail hostnames through to Stalwart and serves the panel and websites itself (Panel and websites, below).
+Debian's nginx owns ports 443 and 80, with a configuration Posthold renders. It passes mail hostnames through to Stalwart, serves the websites, and sends the panel's hostname to `posthold panel` (Panel and websites, and nginx on ports 443 and 80, below).
 
 ## Typing model
 
@@ -123,7 +123,7 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 | `posthold backup` / `posthold restore` | Back up to this server and the bucket, or rebuild a fresh server from either |
 | `posthold upgrade` | Installs the newest Posthold release, backing up first, then runs its `apply` |
 | `posthold backup setup` | Adds the S3 bucket with object lock, then backs up |
-| `posthold serve` | The daemon on ports 443 and 80, run by systemd |
+| `posthold panel` | The panel, behind nginx on a Unix socket, run by systemd |
 | `posthold renew` | Orders due website certificates and refreshes CAA; an hourly timer runs it |
 | `posthold report` | Mails `check`'s problems to `admin_email` when they changed; a nightly timer runs it |
 | `posthold migrate <dir>` | Imports a Mail-in-a-Box data directory |
@@ -139,7 +139,7 @@ Upgrades move the whole server from one release to the next. A Posthold release 
 4. It takes a backup. If the backup fails, it stops.
 5. It renames the staged binary over the old one and runs the new binary's `apply`.
 
-Releases are static files on posthold.org's website, served by `posthold serve`: `releases/latest` holds the version, and `releases/<version>/` the binary and its `.sha256`, as the release workflow writes them. The GitHub repository is private, so servers cannot download from it. The address lives in one place, `release.rs`. Integrity is the SHA-256 over HTTPS. Signing releases with a key compiled into the binary is the planned step before other people's servers upgrade from it.
+Releases are static files on posthold.org's website, served by nginx: `releases/latest` holds the version, and `releases/<version>/` the binary and its `.sha256`, as the release workflow writes them. The GitHub repository is private, so servers cannot download from it. The address lives in one place, `release.rs`. Integrity is the SHA-256 over HTTPS. Signing releases with a key compiled into the binary is the planned step before other people's servers upgrade from it.
 
 `posthold install` ran end to end in a Debian 13 container under systemd in 53 seconds, and `posthold check` passed. A second `apply` changed nothing, and adding a domain to `posthold.toml` took one `apply`. Debian 13 ships Knot 3.4.6, which accepts every option Posthold renders, so CZ.NIC's own repository is not needed. A field test on a real server followed.
 
@@ -256,7 +256,7 @@ Stalwart does all mail, calendar, contacts and spam work, configured by Posthold
 | Area | The one way | Why |
 | --- | --- | --- |
 | Storage | RocksDB on local disk | Stalwart's built-in backup covers it |
-| TLS certificates | Stalwart ACME, DNS-01 through Knot | Port 443 stays with the website daemon; no port 80 challenge |
+| TLS certificates | Stalwart ACME, DNS-01 through Knot | Port 443 stays with nginx; no port 80 challenge |
 | Mail submission | Port 465, implicit TLS | One port; RFC 8314 prefers implicit TLS |
 | Mail access | IMAP on 993; JMAP, CalDAV, CardDAV, ActiveSync on 443 | POP3 and ManageSieve are off; JMAP covers Sieve |
 | DKIM | Automatic keys, rotated by Stalwart through Knot | No manual key handling |
@@ -294,7 +294,7 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | DKIM keys | A domain has no active or pending key; a pending key prints a wait line, not a failure | Built |
 | Hostname | The system hostname or `/etc/hosts` differs from `hostname` in `posthold.toml` | Built |
 | Stalwart's certificate | The certificate Stalwart presents for the hostname on IMAP is not trusted by the system's roots, or has less than a sixth of its lifetime left; it waits while the domain is not yet delegated, and names a missing ACME provider, which `apply` registers | Built |
-| Websites | `posthold serve` or the renewal timer is not running, the hostname does not reach Stalwart through port 443, a site does not answer, or port 80 does not redirect | Built |
+| Websites | nginx, the panel or the renewal timer is not running, `nginx.conf` differs from what `apply` writes, the panel's unit, user or file modes drift, the hostname does not reach Stalwart through port 443, a site does not answer, or port 80 does not redirect | Built |
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
 | Firewall | The nftables ruleset is not loaded | Built |
@@ -339,8 +339,8 @@ The nftables ruleset is generated from a typed `Ruleset` and allows inbound traf
 | 22/tcp | SSH |
 | 25/tcp | SMTP |
 | 53/tcp, 53/udp | Knot |
-| 80/tcp | `posthold serve`: redirect to https |
-| 443/tcp | `posthold serve`: websites; Stalwart’s names passed through (HTTPS, JMAP, DAV, ActiveSync, WebUI, webmail) |
+| 80/tcp | nginx: redirect to https |
+| 443/tcp | nginx: websites and the panel; Stalwart’s names passed through (HTTPS, JMAP, DAV, ActiveSync, WebUI, webmail) |
 | 465/tcp | Mail submission |
 | 993/tcp | IMAP |
 
@@ -348,27 +348,27 @@ Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans 
 
 ## Panel and websites
 
-A `posthold serve` daemon owns ports 443 and 80. It reads the hostname a client asks for (TLS SNI) without decrypting. Mail hostnames pass through to Stalwart still encrypted; the daemon serves the panel and websites itself. A connection is routed once, by its SNI, but browsers reuse an HTTP/2 connection for every name its certificate covers; so each request's host (`:authority` or `Host`) must be the connection's name, or the answer is 421 Misdirected Request and the browser opens a connection for that name. Routing, websites and their certificates shipped in v0.0.5; the panel is not built yet.
+nginx owns ports 443 and 80. It reads the hostname a client asks for (TLS SNI) without decrypting. Mail hostnames pass through to Stalwart still encrypted; nginx serves the websites itself and passes the panel's hostname to `posthold panel`. Routing, websites and their certificates shipped in v0.0.5 in a daemon of Posthold's own, `posthold serve`, which nginx replaced; see "nginx on ports 443 and 80" for the details and why.
 
-*Port 443 routing: 1 daemon, 3 destinations*
+*Port 443 routing: nginx, 3 destinations*
 
 ```
                       ┌─ mail hostname, autoconfig, autodiscover, ─▶ Stalwart 127.0.0.1:8443
- port 443 ──SNI──▶    │  mta-sts, no SNI                              (still encrypted, PROXY v2)
- posthold serve ──────┼─ admin.<primary domain> ─────────────────▶ Posthold panel
+ port 443 ──SNI──▶    │  mta-sts, unknown names, no SNI               (still encrypted, PROXY v1)
+ nginx ───────────────┼─ admin.<primary domain> ─────────────────▶ posthold panel
                       └─ <domain>, www.<domain> ─────────────────▶ static site (www redirects)
  port 80 ────────────────────────────────────────────────────────▶ redirect to https
 ```
 
-Only the daemon is new. Stalwart keeps its listeners and certificates; its https listener moves to loopback.
+Stalwart keeps its listeners and certificates; its https listener moves to loopback.
 
 | Hostname | Served by | Certificate |
 | --- | --- | --- |
 | The server hostname (`mail.example.org`) | Stalwart, passed through: webmail, JMAP, `/admin`, `/account` | Stalwart’s, DNS-01 through Knot |
 | Every other name Stalwart publishes (autoconfig, autodiscover, mta-sts) | Stalwart, passed through | Stalwart’s |
 | No SNI | Stalwart, passed through, so mail clients behave as today | Stalwart’s |
-| `admin.<primary domain>` | The daemon: Posthold panel, and redirects to Stalwart’s web apps | The daemon’s, DNS-01 through Knot |
-| `<domain>` and `www.<domain>` for each mail domain | The daemon: static site; www redirects to the bare domain | The daemon’s: Let’s Encrypt, one per domain for it and www, DNS-01 through Knot; self-signed until issued |
+| `admin.<primary domain>` | nginx, then `posthold panel`: the panel, and redirects to Stalwart’s web apps | Posthold’s, the primary domain’s, DNS-01 through Knot |
+| `<domain>` and `www.<domain>` for each mail domain | nginx: static site; www redirects to the bare domain | Posthold’s: Let’s Encrypt, one per domain for it and www, DNS-01 through Knot; self-signed until issued |
 
 `apply` generates this table from `posthold.toml`. Port 80 only redirects to https; the firewall opens it.
 
@@ -376,20 +376,20 @@ Only the daemon is new. Stalwart keeps its listeners and certificates; its https
 
 - **Stalwart can share 443.** With a `DnsServer` configured, Stalwart’s bootstrap picks DNS-01 for ACME instead of TLS-ALPN-01 (`crates/jmap/src/registry/mapping/bootstrap.rs`). Posthold configures Knot as that server, so Stalwart’s certificates never need port 443. Bootstrap creates the provider only when its account registration succeeds; when it fails, `apply` creates one (DNS-01, the same directory as Posthold’s), writes the CAA pin for it, and then points the hostname’s domain at it, which makes Stalwart order at once.
 - **Passthrough, not a terminating proxy.** Stalwart keeps its certificates, listeners and HTTP stack. A terminating proxy makes Stalwart log the proxy’s IP and can trigger `http.x-forwarded-invalid`.
-- **Client IPs survive.** Stalwart’s https listener moves to `127.0.0.1:8443` and trusts PROXY protocol v2 from `127.0.0.1`. The daemon sends that header before the passed-through bytes.
-- **Our daemon, not HAProxy or nginx.** Debian 13’s HAProxy 3.0.11 and nginx 1.26.3 can route by SNI. But the panel needs a daemon anyway: one new service instead of two. Reconsidered on 18 December 2026: see "nginx on ports 443 and 80 (proposed)".
+- **Client IPs survive.** Stalwart’s https listener moves to `127.0.0.1:8443` and trusts PROXY headers from `127.0.0.1`. nginx sends one (v1) before the passed-through bytes.
+- **nginx, not our daemon.** Debian 13’s HAProxy 3.0.11 and nginx 1.26.3 can route by SNI. First Posthold used a daemon of its own, since the panel needs one anyway; on 18 December 2026 nginx replaced it: see "nginx on ports 443 and 80".
 - **Not Stalwart alone.** Stalwart serves bundled apps by a single path segment (`/admin`, `/webmail`) only. It has no per-hostname sites and no reverse proxy (`crates/common/src/manager/application.rs`).
 - **The panel gets its own hostname, for now.** Putting it under a path on the mail hostname, as Mail-in-a-Box does with `/admin`, means decrypting and proxying all of Stalwart’s web traffic. See "Where the panel lives" below for the options and the plan.
 
 ### Where the panel lives
 
-Decided on 17 December 2026. TLS hides the path, so without decrypting, `serve` can route by hostname (SNI) only.
+Decided on 17 December 2026. TLS hides the path, so without decrypting, port 443 can be routed by hostname (SNI) only.
 
 | Option | Admin's URLs | Verdict |
 | --- | --- | --- |
-| A. Its own hostname, routed by SNI | `admin.example.org`, `mail.example.org/webmail` | Chosen first. Simple; `serve` sees no mail traffic |
-| A, plus redirects | `admin.example.org/webmail`, `/users`, `/account` redirect to Stalwart’s apps | Part of A: one name to remember, at no cost, since `serve` already decrypts the panel’s hostname. The address bar ends on `mail.example.org` |
-| B. One hostname: `serve` decrypts the mail hostname and proxies to Stalwart | `mail.example.org/posthold`, `/webmail`, `/admin`, as in Mail-in-a-Box | Planned as a separate step after the panel ships, built on a proven proxy, not on our own |
+| A. Its own hostname, routed by SNI | `admin.example.org`, `mail.example.org/webmail` | Chosen first. Simple; the panel sees no mail traffic |
+| A, plus redirects | `admin.example.org/webmail`, `/users`, `/account` redirect to Stalwart’s apps | Part of A: one name to remember, at no cost, since the panel's hostname is already decrypts the panel’s hostname. The address bar ends on `mail.example.org` |
+| B. One hostname: the front decrypts the mail hostname and proxies to Stalwart | `mail.example.org/posthold`, `/webmail`, `/admin`, as in Mail-in-a-Box | Planned as a separate step after the panel ships, built on a proven proxy, not on our own |
 | C. The panel as a Stalwart app, like webmail | `mail.example.org/posthold` | Not viable: Stalwart serves only static files for apps, so it needs a JavaScript build and a backend on another hostname anyway |
 | D. A path on the mail hostname without decrypting | n/a | Impossible: the path is encrypted |
 
@@ -405,21 +405,21 @@ Decided on 17 December 2026. TLS hides the path, so without decrypting, `serve` 
 
 | Proxy | Fit |
 | --- | --- |
-| hyper, already in the tree (1.13) | Best fit: the HTTP library under axum handles HTTP/2, streaming and upgrades; Posthold writes only the forwarding. No new dependency, same runtime as `serve` |
+| hyper, already in the tree (1.13) | Best fit: the HTTP library under axum handles HTTP/2, streaming and upgrades; Posthold writes only the forwarding. No new dependency, same runtime as the daemon |
 | Pingora (Cloudflare) | Built for this and proven at scale, but it brings its own server model beside axum and is heavy; its rustls support is newer than its OpenSSL backend |
 | nginx or Caddy as a second service | Mail-in-a-Box’s approach and robust, but a second daemon whose configuration Posthold generates |
 
-With hyper: `serve` decrypts only the mail hostname on 443, with its own Let’s Encrypt certificate by DNS-01 (Stalwart keeps its own for IMAP and SMTP); it forwards to Stalwart’s loopback listener with the PROXY header, so Stalwart still logs real client addresses without `X-Forwarded-For`; `/posthold` is the panel. The bed tests webmail, JMAP push, CalDAV and uploads through it before it ships.
+Since nginx took port 443 (18 December 2026), B is a `server` block in the nginx configuration Posthold already renders, so the hyper option is moot. As first planned, with hyper: the daemon would decrypt only the mail hostname on 443, with its own Let’s Encrypt certificate by DNS-01 (Stalwart keeps its own for IMAP and SMTP); it forwards to Stalwart’s loopback listener with the PROXY header, so Stalwart still logs real client addresses without `X-Forwarded-For`; `/posthold` is the panel. The bed tests webmail, JMAP push, CalDAV and uploads through it before it ships.
 
 **Stalwart as a library, in one binary: not now.** It is within reach: Stalwart’s `main.rs` is 175 lines, Posthold already pins its crates, and Posthold’s AGPL-3.0-only license allows linking, built without Stalwart’s `enterprise` feature (licensed differently). The costs:
 
 - The binary grows from 26 MB to about 170 MB (Stalwart’s own size), and release builds include RocksDB’s C++ build.
 - Posthold would depend on Stalwart’s internal crate APIs, which change between releases; the JMAP registry is meant for outside clients.
-- One process: a panel bug can stop mail, and `serve`’s sandbox goes away.
+- One process: a panel bug can stop mail, and the panel's sandbox goes away.
 - Every Stalwart security fix needs a Posthold release, and operators cannot follow Stalwart’s upgrade notes.
 - It does not solve routing: Stalwart’s HTTP server has no hook for outside routes, so serving the panel inside it means maintaining a fork.
 
-**Plan.** 1. The panel, at `admin.<primary domain>` with the redirects; its code does not depend on where it is served. 2. B with hyper, as its own change, tested in the bed and dropped if it proves fragile.
+**Plan.** 1. The panel, at `admin.<primary domain>` with the redirects; its code does not depend on where it is served. 2. B, as its own change, now in nginx, tested in the bed and dropped if it proves fragile.
 
 ### Panel
 
@@ -434,7 +434,7 @@ The panel edits `posthold.toml` and runs `apply`, with the same parsing and chec
 - **Sign-in.** `apply` registers the panel in Stalwart's registry as OAuth client `posthold-panel`: a public client (PKCE, no secret), redirect `https://admin.<primary domain>/signin/done`, scopes `full`, grant type authorization code. Stalwart's own login page asks for the password, the second factor and, the first time, consent. The panel redeems the code at Stalwart's loopback listener, then asks for `x:SystemSettings/get` with the user's token. Only administrators may read it, and only with the `full` scope, which Stalwart grants only to registered clients. Then the panel drops the token without revoking it. The token never leaves the server and expires within the hour (Stalwart's default), and revoking it would delete Stalwart's record of the user's consent, so Stalwart would ask for it at every sign-in. Consent is remembered for 30 days after the last sign-in, as for Stalwart's own web interface. Refused sign-ins are logged with the reason. Stalwart's userinfo carries no role, so this call is the admin check.
 - **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
 - **Sessions.** A cookie signed with HMAC-SHA256, holding the username and an expiry 12 hours on: `HttpOnly`, `Secure`, `SameSite=Lax` (Lax, so it survives the return from Stalwart when the mail hostname is on another site). The key is `/var/lib/posthold/panel/session.key`, made by `apply`, not backed up; a new key signs everyone out. Form posts carry a CSRF token (an HMAC of the session cookie), and a browser `Origin` must be the panel's or `null`. Pages forbid framing, caching and any outside resource. The referrer policy is `same-origin`: with `no-referrer`, browsers send `Origin: null` on every form post. Sign-out ends the cookie in that browser only; a copied cookie stays valid until it expires (server-side sessions are a later step).
-- **Queue.** `serve` runs as the unprivileged `posthold-web` user, so it writes requests (`{"action":"check"}`) into `/var/lib/posthold/panel/queue`, its only writable path and the only one it owns. `posthold-queue.path` starts `posthold queue` as root whenever a request waits. It takes only plain files, never a link or a pipe that `serve` could have put there. It first takes every request (renamed `.taken`, which the path unit ignores), then loads `posthold.toml`, runs them, saves the result and removes them. Nothing that can fail comes before the taking, so a broken `posthold.toml` shows as the check's error on the status page instead of a request that restarts the service until systemd stops it. Several clicks are one check. `check` fails when the path unit is not active, and `apply` resets and starts it.
+- **Queue.** `posthold panel` runs as the unprivileged `posthold-web` user, so it writes requests (`{"action":"check"}`) into `/var/lib/posthold/panel/queue`, its only writable path and the only one it owns. `posthold-queue.path` starts `posthold queue` as root whenever a request waits. It takes only plain files, never a link or a pipe that `serve` could have put there. It first takes every request (renamed `.taken`, which the path unit ignores), then loads `posthold.toml`, runs them, saves the result and removes them. Nothing that can fail comes before the taking, so a broken `posthold.toml` shows as the check's error on the status page instead of a request that restarts the service until systemd stops it. Several clicks are one check. `check` fails when the path unit is not active, and `apply` resets and starts it.
 - **Status.** `check` builds a typed `findings::Report`. The CLI prints it, the nightly report mails its problems, and both the nightly report and the queue save it to `/var/lib/posthold/panel/check.json`. The status page shows problems first, then waiting items, then every check, with "Run check now"; see Status page below.
 - **Redirects.** `/webmail`, `/users` and `/account` go to Stalwart's webmail, `/admin` and `/account` on the mail hostname.
 - **Checks.** `check` reports the client registration, the cookie key, the queue's path unit, and that `https://admin.<primary domain>/` answers 303 (to the sign-in).
@@ -504,7 +504,7 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 
 **1. Groundwork.**
 
-- **Typed requests.** `panel::Request` grows from `Check` to `AddRecord(DnsRecord)`, `RemoveRecord(DnsRecord)`, `Renew`, `Backup`, `SetLocalBackup(bool)` and, later, `AddDomain(Fqdn)`. `serve` parses form input into these types and refuses what does not parse. Root parses the file again and trusts nothing in it. Adding a record refuses the panel's own name: `apply` would succeed and withdraw the panel mid-session, and only SSH could undo it. A record there stays possible by editing `posthold.toml`.
+- **Typed requests.** `panel::Request` grows from `Check` to `AddRecord(DnsRecord)`, `RemoveRecord(DnsRecord)`, `Renew`, `Backup`, `SetLocalBackup(bool)` and, later, `AddDomain(Fqdn)`. The panel parses form input into these types and refuses what does not parse. Root parses the file again and trusts nothing in it. Adding a record refuses the panel's own name: `apply` would succeed and withdraw the panel mid-session, and only SSH could undo it. A record there stays possible by editing `posthold.toml`.
 - **Changes apply at once.** Each change edits `posthold.toml` and runs `apply`, as Mail-in-a-Box does. The mockup's "1 change is not applied yet" and Discard need a draft kept beside `posthold.toml`, a second copy of the desired state, so they are dropped.
 - **One writer for `posthold.toml`, keeping comments.** `Config::save` stays the only writer. It validates, then edits the file on disk with `toml_edit`, changing only the keys, array values (such as a domain added to `domains`) and `[[record]]` tables that differ, so the admin's comments survive. If the edited text does not read back as the same `Config`, or the file is missing or broken, it writes the whole struct fresh. Install, `backup setup`, restore and the panel all use it.
 - **Results.** `posthold queue` saves each request's outcome to `/var/lib/posthold/panel/results.json`, newest first, the last 20: the request, who asked, when, and the error if any. A failed `apply` saves the previous `Config` and applies it again, so the server and `posthold.toml` stay as they were. Each page shows the latest result for its own requests.
@@ -516,11 +516,11 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 - **Tabs.** Status, DNS records, Websites and Backups under the header, each added with its page, so no tab links to a page that does not exist.
 - **Your records:** one zone at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form builds the record through the same serde types as a `[[record]]` table, then asks `Request::refused`: the same edit and `Config::validate` that root runs, on a copy. So the panel and `apply` refuse the same things, in the form, with the admin's input kept. Priority, weight and port show only for MX and SRV, by CSS `:has()`. Stalwart's own conflicts are only known to root: those come back as the change's result. No Edit: delete, then add.
 - **Latest change:** the newest add or delete in the zone, from `results.json`, done or with its error. While a request runs, the forms are disabled and the page refreshes; a form posted meanwhile, from a page opened earlier, is refused with the reason, not dropped.
-- **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each, as Knot serves them, less any value a `[[record]]` asks for (a custom TXT can share Stalwart's RRset at the apex). `serve` can't ask Stalwart or Knot, so `check` saves them per zone in `check.json` (`Report.managed`) beside the findings; the page says when they were read. An RRset Knot does not serve yet shows as such.
+- **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each, as Knot serves them, less any value a `[[record]]` asks for (a custom TXT can share Stalwart's RRset at the apex). The panel can't ask Stalwart or Knot, so `check` saves them per zone in `check.json` (`Report.managed`) beside the findings; the page says when they were read. An RRset Knot does not serve yet shows as such.
 
 **3. Websites page.**
 
-- Per domain: whether an `index.html` was uploaded or the placeholder shows, the certificate (issuer and days left, or self-signed and why), the other names it answers (`www` redirecting, the panel), the folder, and the upload command to copy. `serve` reads all of this itself: the routes, the certificates and the site folders are already in its read-only view. Why a certificate is missing (not delegated yet, or ordering failed) is the latest check's finding for the domain, since only root can tell.
+- Per domain: whether an `index.html` was uploaded or the placeholder shows, the certificate (issuer and days left, or self-signed and why), the other names it answers (`www` redirecting, the panel), the folder, and the upload command to copy. The panel reads all of this itself: the routes, the certificates and the site folders are in its read-only view. Why a certificate is missing (not delegated yet, or ordering failed) is the latest check's finding for the domain, since only root can tell.
 - **Retry certificate now:** shown when the certificate is missing, misses a name, or is not renewing; queues `Renew`. Refused with the reason while another request runs, as on the DNS page.
 - **Who answers on port 443:** the routing table from `web::routes`.
 - **Add a domain:** a form under the sites, since every hosted domain has a card there. It queues `AddDomain(Fqdn)`, which appends the domain to `domains` in `posthold.toml` and runs `apply`; a failed `apply` puts both back, as for records. The form parses the name as `domains` does and asks `Request::refused` first. Refused: a name already listed; the names Posthold answers for this server (the hostname, `ns1` and `ns2` under it, the panel, a domain's `www`, Stalwart's `autoconfig`-style names); a parent of a hosted zone, which would take that zone over; and whatever `Config::validate` refuses, such as an `admin_email` at the new domain's `postmaster@`. A domain inside a listed one joins its zone (`Config::zones`), and the notice says there is nothing to change at a registrar. For a zone of its own, the card shows the nameservers (and glue, only for the hostname's own zone) from `Config::delegation`, which install prints too, while the latest check says its certificate waits for them; the DS record stays in the Status page's registrar box. Removing a domain stays in `posthold.toml`: it would delete a zone, mail routing and a site.
@@ -538,27 +538,27 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 
 ### Websites
 
-As in Mail-in-a-Box, every mail domain gets a site with no extra config. `apply` creates `/var/lib/posthold/www/<domain>/`, and the daemon serves it; `/` shows a placeholder page until an `index.html` is uploaded. Sites are static files only.
+As in Mail-in-a-Box, every mail domain gets a site with no extra config. `apply` creates `/var/lib/posthold/www/<domain>/`, and nginx serves it; `/` shows a placeholder page until an `index.html` is uploaded. Sites are static files only.
 
 Files are uploaded over SFTP with the server’s SSH login; the panel has no file manager. Backups include `/var/lib/posthold/www`.
 
-`apply` publishes A records for each bare domain and www. A custom A, AAAA or CNAME record on a name replaces Posthold’s record, and the daemon stops serving that name (Mail-in-a-Box’s rule in `management/web_update.py`).
+`apply` publishes A records for each bare domain and www. A custom A, AAAA or CNAME record on a name replaces Posthold’s record, and nginx stops serving that name (Mail-in-a-Box’s rule in `management/web_update.py`).
 
-The daemon answers GET and HEAD only, and never serves dotfiles such as `.git` or `.env`. Text files are sent as UTF-8: the file server names a type from the extension but no charset, and browsers would otherwise guess one. `www.<domain>` and port 80 answer with a 308 redirect; port 80 answers 404 for names the server does not host.
+nginx answers GET and HEAD only, never serves dotfiles such as `.git` or `.env`, and follows no symlinks. Text files are sent as UTF-8: the type comes from the extension, and browsers would otherwise guess a charset. `www.<domain>` and port 80 answer with a 308 redirect; port 80 answers 404 for names the server does not host.
 
-Website certificates come from Let’s Encrypt through DNS-01: Posthold writes the `_acme-challenge` TXT record into Knot itself, so no port 80 challenge is needed. It orders one once the domain’s nameservers include `ns1` under the hostname. `posthold-renew.timer` runs `posthold renew` hourly, which renews with a third of the lifetime left; `check` fails with a sixth left. Until a certificate exists, the daemon presents a self-signed one, so browsers warn and then show the site. Certificates live in `/var/lib/posthold/certs`, owned by root and readable by the `posthold-web` group, and are not backed up.
+Website certificates come from Let’s Encrypt through DNS-01: Posthold writes the `_acme-challenge` TXT record into Knot itself, so no port 80 challenge is needed. It orders one once the domain’s nameservers include `ns1` under the hostname. `posthold-renew.timer` runs `posthold renew` hourly, which renews with a third of the lifetime left; `check` fails with a sixth left. Until a certificate exists, `apply` writes a self-signed one in its place, so browsers warn and then show the site. Certificates live in `/var/lib/posthold/certs`, owned by root, the chains readable by the `posthold-web` group and the keys by root alone, and are not backed up.
 
-The daemon runs as `posthold-web`, a system user with no login and no home, with only the capability to bind ports below 1024. A fixed system user rather than systemd's `DynamicUser`: its files keep one owner that `check` can verify, and its uid does not change between runs. It sees read-only copies of `posthold.toml`, the websites and the certificates; Stalwart’s and Knot’s data are hidden from it. It may open only IPv4 and IPv6 sockets, not Unix ones, and D-Bus's and systemd's sockets (`/run/dbus`, and `private`, `userdb`, `journal` and `notify` in `/run/systemd`) are hidden as well. Not all of `/run/systemd`: systemd stages the sandbox's mounts there, and hiding it fails the start with status 226/NAMESPACE. `ProtectProc=invisible` hides other users' processes from it. It reads the certificates and the panel's files (`session.key`, `check.json`, `results.json`, `backups.json`) as a member of the `posthold-web` group: they are root's, mode 0640, in directories of mode 0750. It owns only the queue (0700). Websites must be readable by everyone, as the panel's upload command sets. `apply` creates the user and sets these modes and owners, so a server upgraded from a release that ran the daemon as root moves over on its first `apply`; install and restore run the same step. `check` fails when the unit, the user the daemon runs as, or any of those modes and owners differ. `systemctl reload posthold-serve` rereads the configuration and certificates, and keeps the old state if that fails. Its unit names the Posthold version, so an upgrade restarts it.
+The panel, `posthold panel`, runs as `posthold-web`, a system user with no login and no home, with no capabilities. A fixed system user rather than systemd's `DynamicUser`: its files keep one owner that `check` can verify, and its uid does not change between runs. It sees read-only copies of `posthold.toml`, the websites and the certificates; Stalwart’s and Knot’s data are hidden from it. It may open IPv4 and IPv6 sockets, for Stalwart's loopback listener, and Unix sockets, for the one nginx reaches it on; Knot's control socket (`/run/knot`), which edits zones without the queue, and D-Bus's and systemd's sockets (`/run/dbus`, and `private`, `userdb`, `journal` and `notify` in `/run/systemd`) are hidden. Not all of `/run/systemd`: systemd stages the sandbox's mounts there, and hiding it fails the start with status 226/NAMESPACE. `ProtectProc=invisible` hides other users' processes from it. It reads the certificates' chains and the panel's files (`session.key`, `check.json`, `results.json`, `backups.json`) as a member of the `posthold-web` group: they are root's, mode 0640, in directories of mode 0750. The certificates' keys are root's, 0600: only nginx's master process reads them. It owns only the queue (0700). Websites must be readable by everyone, as the panel's upload command sets: nginx's workers run as `www-data`. `apply` creates the user and sets these modes and owners; install, restore and an upgrade run the same step. `check` fails when the unit, the user the panel runs as, or any of those modes and owners differ. Its unit names the Posthold version, so an upgrade restarts it.
 
-The unit mounts `posthold.toml` alone into a hidden `/etc/posthold`, because the folder also holds secrets. A mount keeps the file it was given: a save by Posthold or an editor writes a new file and renames it, and a reload would still read the old one. So `apply` compares the file with the one the daemon sees (through `/proc/<pid>/root`) and restarts it when they differ, and reloads it otherwise. `check` reports the same comparison.
+The unit mounts `posthold.toml` alone into a hidden `/etc/posthold`, because the folder also holds secrets. A mount keeps the file it was given: a save by Posthold or an editor writes a new file and renames it, and the panel would still read the old one. So `apply` compares the file with the one the panel sees (through `/proc/<pid>/root`) and restarts it when they differ. `check` reports the same comparison.
 
-## nginx on ports 443 and 80 (proposed)
+## nginx on ports 443 and 80
 
-Proposed on 18 December 2026; not built. It replaces the web side of `posthold serve` with Debian's nginx, and keeps the panel in Rust behind it.
+Proposed and built on 18 December 2026. Debian's nginx replaced the web side of `posthold serve`; the panel stays in Rust behind it, as `posthold panel`.
 
 ### Why
 
-The daemon was chosen over nginx because "the panel needs a daemon anyway: one new service instead of two" (see "Why this shape"). Since then, most of the work on the daemon has been rebuilding what nginx already does, on the code that faces the internet:
+The daemon was chosen over nginx because "the panel needs a daemon anyway: one new service instead of two" (see "Why this shape"). Since then, most of the work on the daemon had been rebuilding what nginx already does, on the code that faces the internet:
 
 | Work on `posthold serve` | In nginx |
 | --- | --- |
@@ -569,7 +569,7 @@ The daemon was chosen over nginx because "the panel needs a daemon anyway: one n
 | The daemon runs as root | Workers run as `www-data`; the master only binds ports and reads keys |
 | Later: HTTP/3, compression, range requests, caching headers | Built in |
 
-Each new web feature, and each security bug in one, would stay Posthold's to build and fix. Debian's nginx gets security updates through `unattended-upgrades`, independent of Posthold releases.
+Each new web feature, and each security bug in one, would have stayed Posthold's to build and fix. Debian's nginx gets security updates through `unattended-upgrades`, independent of Posthold releases.
 
 ### Options considered
 
@@ -589,57 +589,64 @@ Each new web feature, and each security bug in one, would stay Posthold's to bui
                       ┌─ mail hostname, autoconfig, autodiscover, ─▶ Stalwart 127.0.0.1:8443
  port 443 ──SNI──▶    │  mta-sts, unknown names, no SNI               (still encrypted, PROXY v1)
  nginx stream ────────┤
-                      └─ admin.<primary>, <domain>, www.<domain> ─▶ nginx http, on a local socket
+                      └─ admin.<primary>, <domain>, www.<domain> ─▶ nginx http, a local socket          
                                                                      (still encrypted, PROXY v1)
  nginx http ──────────┬─ <domain> ──────────────────────────────▶ static site
  (TLS ends here)      ├─ www.<domain> ──────────────────────────▶ 308 to <domain>
-                      └─ admin.<primary> ───────────────────────▶ Posthold panel, on a local socket
+                      ├─ admin.<primary> ───────────────────────▶ posthold panel, /run/posthold/panel.sock
+                      └─ any other name on the connection ──────▶ 421
  port 80, nginx http ──────────────────────────────────────────────▶ 308 to https; 404 for unknown names
 ```
 
-- **One port, two stages.** A port that `stream` listens on can't also serve HTTP, so `stream` on 443 passes Posthold's names, still encrypted, to an `http` server on a Unix socket (`listen unix:/run/nginx-posthold/https.sock ssl proxy_protocol`), the setup Stalwart's own nginx guide describes. That server ends TLS and takes the client address from the PROXY header (`set_real_ip_from unix:; real_ip_header proxy_protocol`).
+- **One renderer.** `NginxConf::render` (`src/nginx.rs`) writes the whole `/etc/nginx/nginx.conf`, as `KnotConf::render` writes `knot.conf`. `NginxConf::new` builds it from `web::routes(&Config)` alone: the `map $ssl_preread_server_name` in `stream`, one `server` block per decrypted name in `http`, and port 80's list of known names. `apply` writes it beside the live file, runs `nginx -t -c` on it, then renames it into place and reloads nginx. It loads the stream module itself and includes only `mime.types`: Debian's `sites-enabled`, `conf.d`, `modules-enabled` and default site are not read. `check` fails when the file differs from what `apply` would write. Hand edits are not supported, as with `knot.conf`. The first line names the Posthold version, so an upgrade rewrites it once.
+- **One port, two stages.** A port that `stream` listens on can't also serve HTTP, so `stream` on 443 passes Posthold's names, still encrypted, to `http` servers on a Unix socket (`listen unix:/run/nginx-posthold/https.sock ssl proxy_protocol`), the setup Stalwart's own nginx guide describes. A socket file left behind by a crash makes nginx's next start fail ("still could not bind()", seen in the bed), so the socket lives in a runtime directory: Posthold's drop-in for Debian's unit, `/etc/systemd/system/nginx.service.d/posthold.conf`, sets `RuntimeDirectory=nginx-posthold`, which systemd removes whenever nginx stops and makes anew at each start. `nginx -t` binds Unix sockets, so `apply` creates the directory before its test. The drop-in also sets `Restart=on-failure`, as the daemon restarted itself: in the bed, nginx killed with SIGKILL was back within seconds. A changed drop-in restarts nginx; `check` compares it too. Those servers end TLS and take the client address from the PROXY header (`set_real_ip_from unix:; real_ip_header proxy_protocol`). The map has `hostnames`, so a name with a trailing dot matches too; names match in any case.
 - **Stalwart's side does not change.** Its https listener stays on `127.0.0.1:8443` and trusts PROXY from `127.0.0.1`. Debian's nginx sends PROXY v1 from `stream` (v2 needs nginx 1.31.4, per Stalwart's nginx guide). Stalwart 1.3.1 parses both: it reads the header with the `proxy-header` crate's default `ParseConfig` (`crates/common/src/network/listen.rs`), which allows v1 and v2.
-- **The routing table stays the single source.** `web::routes(&Config)` becomes the `map $ssl_preread_server_name` in `stream` and the `server` blocks in `http`. Unknown names and no SNI go to Stalwart, as `Routes::route` does today.
-- **One renderer.** `NginxConf::render` writes the whole `/etc/nginx/nginx.conf`, as `KnotConf::render` writes `knot.conf`. `apply` writes it to a temporary file, runs `nginx -t -c` on it, then moves it into place and reloads nginx. Debian's `sites-enabled`, `conf.d` and default site are not included. `check` reports when the file differs from what `apply` would write. Hand edits are not supported, as with `knot.conf`.
-- **Certificates.** `acme.rs` keeps ordering them and writing `/var/lib/posthold/certs/<domain>.crt` and `.key`. nginx's master process reads them as root. After a renewal, `posthold renew` reloads nginx. Until a domain has a certificate, `apply` writes a self-signed one to the same paths, so nginx always starts.
-- **Websites.** `root /var/lib/posthold/www/<domain>`, `index index.html`, `disable_symlinks on`, GET and HEAD only, dotfiles answer 404, `charset utf-8` for text types, the placeholder page until an `index.html` exists, and the security headers the daemon sends today.
-- **The panel.** The Rust panel stays, as a small HTTP app on `/run/posthold/panel.sock`, run as its own user (`posthold-web`) with no capabilities and no ports. nginx proxies `admin.<primary>` to it. The queue to root is unchanged. `posthold serve` becomes `posthold panel`, and the panel's unit replaces `posthold-serve.service`.
-- **Logs.** One format with the host in front of nginx's "combined", in `/var/log/nginx/access.log`, rotated and compressed by the logrotate file Debian ships with nginx. The panel's `/signin/done` carries an OAuth code in its query, so the panel's lines log the path without the query. Stalwart's passed-through traffic has no requests to log; `stream` can log one line per connection (address, name, bytes).
-- **Limits.** Header and body timeouts, keep-alive timeouts and a per-address connection limit, set in `nginx.conf` with a comment for each value. Passed-through connections keep long timeouts, for IMAP IDLE over webmail and JMAP push.
+- **Unknown names and no SNI go to Stalwart**, as `Routes::route` decides, so mail clients behave as before.
+- **One connection, several names.** A browser reuses an HTTP/2 connection for every name its certificate covers. nginx picks the `server` block by each request's host, so a request for `admin.` on the connection opened for `example.org` reaches the panel. A host with no block on the socket (a Stalwart name) gets the default server's 421, and the browser opens a connection for it; that server rejects TLS handshakes for names it has no certificate for (`ssl_reject_handshake on`). This replaces the daemon's 421 check.
+- **Certificates.** `acme.rs` keeps ordering them and writing `/var/lib/posthold/certs/<domain>.crt` and `.key`. nginx's master process reads them as root, so the keys are root's alone (0600); the chains are 0640, group `posthold-web`, for the panel's Websites page. After an order, `posthold renew` and `apply` reload nginx. Until a domain has a certificate, `apply` writes a self-signed one to the same paths (`acme::placeholder`), so nginx always has the files it names; `acme::read` treats a certificate that is its own issuer as none, so ordering, `check` and the panel still see it as missing. A placeholder that no longer covers every name is made again.
+- **Websites.** `root /var/lib/posthold/www/<domain>`, `index index.html`, `disable_symlinks on` (every symlink answers 403, also links that stay inside the site), GET and HEAD only (405 otherwise), dotfiles answer 404, `charset utf-8` for text types, the placeholder page at `/` until an `index.html` exists (`try_files /index.html @placeholder`), and `X-Content-Type-Options: nosniff`. The panel's upload command uses `rsync -L`, which copies what a link points to. Location headers stay relative (`absolute_redirect off`): nginx would otherwise name the socket's port.
+- **The panel.** `posthold panel` is the same axum app as before, on `/run/posthold/panel.sock`, run as `posthold-web` with no capabilities and no ports, by `posthold-panel.service`. nginx proxies `admin.<primary>` to it over HTTP/1.1 with the client's `Host`. The socket is 0660, group `www-data`, so only nginx's workers reach it: the unit adds `www-data` as a supplementary group so the panel may give the socket that group, and `RuntimeDirectory=posthold` makes the directory. It reads the certificates' chains but not their keys. It needs `AF_UNIX` again, for its socket; D-Bus's and systemd's sockets stay hidden. Systemd socket activation would have needed an `unsafe` call to take over the descriptor, which the crate forbids. The queue to root is unchanged. `posthold.toml` is read when it starts, and `apply` restarts it when the file it sees differs from root's, as for the daemon.
+- **Logs.** `/var/log/nginx/access.log`: nginx's "combined" with the host in front, for every request nginx answers (websites, redirects, the panel, port 80). The panel's lines log the path without the query (`$request_method $uri $server_protocol`): `/signin/done` carries an OAuth code in its query. `/var/log/nginx/error.log` still has the whole request line when nginx can't reach the panel, such as while it restarts during a sign-in; the code is single-use and expires within minutes, and hiding those lines would hide why the panel is unreachable, so it is left there. `/var/log/nginx/stream.log`: one line per connection on port 443, Stalwart's included (address, name, upstream, status, bytes each way, duration). Debian's `/etc/logrotate.d/nginx` rotates both daily and keeps 14, compressed; `apply` installs `logrotate` with nginx, since Debian's cloud images have it but not every install does.
+- **Limits.** Each has a comment in `nginx.conf`. `stream`: 10 seconds to send a ClientHello, 5 to reach the upstream, an hour of silence allowed on a passed-through connection (JMAP push and IMAP IDLE in webmail), TCP keepalive (60 s, then every 15 s) to find dead peers, 256 connections per address. `http`: 20 seconds for the headers and for each part of a body, 30 for each part of an answer, kept-alive connections closed after 60 idle seconds, 64 requests in flight per address, bodies up to 64 KiB. The values follow the daemon's draft limits (#71), which nginx makes unnecessary.
+- **IPv6.** With `ipv6` set, every `listen` has a `[::]` twin, as the daemon bound both families. Without it nginx listens on IPv4 only: no AAAA record points here then.
 - **Firewall and DNS.** Unchanged: ports 443 and 80, the same names and records.
+- **Debian's conffile.** `/etc/nginx/nginx.conf` is a dpkg conffile, as is `knot.conf`. unattended-upgrades skips a package whose update changes a conffile that was also changed locally (`dpkg_conffile_prompt` in `/usr/bin/unattended-upgrade`) unless dpkg runs with `--force-confold`. So the APT file Posthold writes, `20auto-upgrades`, sets `Dpkg::Options { "--force-confold"; }`: security updates install and Posthold's files stay.
+- **HTTP/3:** not in this version. It needs nginx's QUIC support and UDP 443 open in the firewall.
 
-### What goes
+### What went
 
-- `src/serve/hello.rs` (ClientHello parsing), `proxy.rs` (passthrough), `site.rs` (websites, redirects, port 80) and the TLS, certificate and connection code in `src/serve/mod.rs`: about 800 lines, the riskiest in the project.
-- Open work that nginx makes unnecessary: website symlinks (#68), timeouts (#71), the request log (#74, a draft), and most of running the daemon as its own user (#72, whose user and permissions the panel keeps). The 421 fix (#73) is merged and goes with the daemon.
-- `src/serve/probe.rs` stays: `check` still probes the public names from outside.
+- `src/serve/hello.rs` (ClientHello parsing), `proxy.rs` (passthrough), `site.rs` (websites, redirects, port 80) and the TLS, certificate and connection code in `src/serve/mod.rs`, with the dependencies only they used (hyper, hyper-util, tower, tower-http).
+- The drafts nginx makes unnecessary: website symlinks (#68), timeouts (#71) and the request log (#74). From running the daemon as its own user (#72), the panel keeps the user, its files and its sandbox, without the capability to bind ports.
+- The panel's HTTP side moved to `src/panel/http.rs`, and `check`'s probes to `src/probe.rs`: `check` still probes the public names from outside.
 
 ### Install and upgrade
 
-- Install adds `nginx` and `libnginx-mod-stream` to its packages.
-- Debian's `nginx` package starts nginx as soon as it is installed, with its default site on port 80. On a server that runs the daemon, that start fails, because the daemon holds ports 443 and 80. So `apply` masks `nginx.service` before installing the packages, writes `nginx.conf` and checks it, then stops the daemon, unmasks and starts nginx, and starts the panel's unit. Websites and webmail are down for a second or two, once.
-- `apply` removes `posthold-serve.service` after nginx answers, and a second `apply` prints only `apply: done`.
-- `restore` and `install` take the same path.
+- `apply::web` installs `nginx`, `libnginx-mod-stream` and `logrotate` when any is missing, so install, restore and an upgrade take one path; they are not in install's package list.
+- Debian's `nginx` package starts nginx as soon as it is installed, with its default site on port 80. On a server that runs the daemon, that start fails, because the daemon holds ports 443 and 80. So `apply` masks `nginx.service` before installing the packages, writes the placeholder certificates and `nginx.conf` and checks it, then stops and disables the daemon, unmasks, enables and starts nginx, waits for port 443, and starts the panel's unit. A failing `nginx -t` stops `apply` before the daemon stops, so the server keeps serving. nginx is masked only while `nginx.conf` is still Debian's: once it is Posthold's, a missing package is installed with nginx left running, so a failed install can't leave it masked for the next boot.
+- `apply` removes `posthold-serve.service` as soon as nginx answers, and a second `apply` prints only `apply: done`. `check` fails while that unit is still there.
+- While that unit is there, `apply` runs the web step first, before Stalwart's and Knot's. The unit restarts the daemon whenever it stops, and the new binary has no `serve`: if a later step failed with the unit still installed, the next restart or reboot would leave ports 443 and 80 to a unit that only fails. Stalwart's loopback listener already takes PROXY headers, so nginx can take over before Stalwart's step.
+- nginx reloads as soon as `apply` has written `nginx.conf`, a certificate or its drop-in, not at the end of the step, so a later failure can't leave the files right and nginx on the old ones, with nothing left for the next run to write.
+- Files that hold keys are created with their final mode (`system::write_file`), so a key is never readable by others while it is written, and only `.crt` files in the certificates folder are readable by the panel's group.
 
-### Testing
+### Test bed results
 
-The test bed covers:
-- a fresh install;
-- an upgrade from a release with the daemon;
-- a client's address reaching Stalwart through PROXY v1 (Stalwart's log), and reaching the access log through the socket;
-- webmail and JMAP through the passthrough, and IMAP IDLE held open past the timeouts;
-- websites, `www.` redirects, port 80, unknown names, no SNI;
-- the panel's sign-in and a queued request;
-- one HTTP/2 connection reused across `example.org`, `www.` and `admin.`;
-- a symlink out of a site refused;
-- a renewal reloading nginx;
-- `apply` twice, `check` clean, backup and restore.
+Run on 18 December 2026 in the test bed. The shared bed's network was IPv4-only (brought up before it became dual-stack), so servers ran without an IPv6 address; IPv6 was checked with `nginx -t` on the rendered listeners and unit tests only.
 
-### Open questions
-
-- Whether Posthold writes the whole `nginx.conf` (proposed) or a file in `conf.d`, which leaves room for the operator's own sites but means nginx also reads files Posthold doesn't write.
-- Whether to log `stream` connections (one line each, for Stalwart's traffic).
-- HTTP/3: needs nginx's QUIC support and UDP 443 open in the firewall; not in the first version.
+- An upgrade from the daemon with Stalwart stopped, so `apply` failed at Stalwart's step: nginx had already taken ports 443 and 80, the old unit was gone, the site missed two fetches at 0.2 s, and nginx restarted fine. With Stalwart started, the next `apply` printed only `apply: done`.
+- With nginx running Posthold's configuration, logrotate missing and apt-get failing, `apply` stopped with the error and nginx stayed enabled, not masked.
+- A key's leftover `.posthold-new` file at 0644 failed `check`; `apply` made it 0600 root's. The panel sees `/run/knot` as an empty, closed directory.
+- nginx killed with SIGKILL came back by itself with a fresh socket; before the runtime directory, a left-over socket file kept it from starting.
+- A fresh install served everything at the first try; `check` passed with only the expected "no off-site copy"; `apply` twice printed only `apply: done`.
+- An upgrade from a build of the daemon release (origin/main, with an uploaded `index.html`) to nginx: one `apply` installed nginx, stopped the daemon, started nginx and the panel and removed the old unit. A client fetching the site every 0.2 s missed two fetches, about 0.4 s. The second and third `apply` printed only `apply: done`, and `check` passed.
+- A client at another address: Stalwart logged `listenerId = "https", remoteIp = <client>` for a JMAP sign-in through port 443 (PROXY v1), and nginx's `access.log` and `stream.log` had the client's address through the socket.
+- Webmail answered 200 and JMAP's session 200 through the passthrough; a silent JMAP push connection stayed open for 100 seconds, past every `http` timeout.
+- Website 200, `www.` 308 with the path and query, port 80 308 for known names (Stalwart's too) and 404 for others, POST 405, dotfiles 404, unknown names and no SNI to Stalwart.
+- One HTTP/2 connection (a python-h2 client, since curl doesn't reuse connections across names), opened for `example.test`, `www.` or `admin.`, answered each of the three by its own server and 421 for the mail hostname.
+- The panel: `/signin` redirected to Stalwart's login; a session signed with the panel's key got the status page, and "Run check now" went through the queue and came back. The panel's `access.log` lines had no query.
+- Symlinks: absolute and relative links out of the site, a link to the panel's `check.json` and a linked directory were refused, and an `index.html` linking out left the placeholder. Links inside the site are refused too.
+- A renewal (certificate deleted, `posthold renew`): issued, nginx reloaded, and the new certificate was served within seconds. A new domain without delegation got the placeholder covering its two names; removing it again rewrote `nginx.conf` and restarted the panel.
+- `check` failed on a hand edit to `nginx.conf` and on a key made world-readable; `apply` fixed both.
+- Backup to the bucket, then restore onto a fresh server: the restore installed nginx through the same step, `check` passed, `apply` was quiet.
 
 ## Migration from Mail-in-a-Box
 
@@ -690,7 +697,7 @@ Still open:
 - [ ] Is Stalwart’s 60 second `dns.record-propagation-timeout` enough for ACME validations right after delegation?
 - [ ] Does Stalwart’s OAuth sign-in tell the panel that a user is an admin?
 - [x] Does `mail.posthold.org` get its certificates by DNS-01? Yes: Stalwart holds a Let’s Encrypt certificate for `*.posthold.org`, and wildcards are only issued by DNS-01.
-- [x] Does Stalwart take the client IP from a PROXY v2 header on a loopback https listener? Yes: a webmail login through the daemon logged the browser’s public address (17 December 2026).
+- [x] Does Stalwart take the client IP from a PROXY v2 header on a loopback https listener? Yes: a webmail login through the daemon logged the browser’s public address (17 December 2026). From nginx's PROXY v1 too: a JMAP sign-in through nginx logged the client's address in the test bed (18 December 2026).
 
 Risks:
 
@@ -700,7 +707,7 @@ Risks:
 - **Runtime downloads.** Stalwart downloads its WebUI and the Bulwark bundle from GitHub when it starts or updates applications. The server needs outbound HTTPS, and Posthold pins both URLs.
 - **Submission on port 465 only.** Older mail clients that try only port 587 need manual setup.
 - **Registrars without DNSSEC or glue support.** Such domains cannot use the server as their nameserver.
-- **The daemon sits in front of webmail.** If `posthold serve` stops, webmail, JMAP and autoconfig stop with it; SMTP and IMAP do not. It runs under systemd with automatic restarts, and its routing code stays small.
+- **nginx sits in front of webmail.** If nginx stops, webmail, JMAP and autoconfig stop with it; SMTP and IMAP do not. It runs under systemd, `check` reports it, and its configuration is rendered and tested by `nginx -t` before it is used.
 
 ## Sources
 
