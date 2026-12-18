@@ -141,6 +141,8 @@ not in this repository.
   `serve` is not root: open with `O_NOFOLLOW | O_NONBLOCK`, require a
   regular file owned by the serve user, cap the size (about 64 KB).
   Done: `panel::read_queued` checks the opened file, owned by the queue's owner.
+  The test bed then showed that a link left in the queue stopped it
+  (`start-limit-hit`); root now removes every entry it takes.
 - [ ] **`system::write_file`** (`src/system.rs:36-50`) creates the temp file
   with umask permissions before `chmod`, with a predictable name and no
   fsync. `OpenOptions::mode(mode).create_new(true)` with `O_NOFOLLOW`,

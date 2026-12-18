@@ -274,19 +274,44 @@ fn read_queued(path: &Path) -> Result<Queued> {
 /// not start it again for this one.
 const TAKEN: &str = "taken";
 
-/// The files in `dir` with this extension, in name order: the order queued.
-/// Plain files only: `posthold panel` owns the queue, and root must not
-/// follow a link or block on a pipe it put there.
+/// The entries in `dir` with this extension, in name order: the order queued.
+/// Every kind, links and pipes included: root reads only what
+/// [`read_queued`] accepts, and removes the rest, so nothing the panel puts
+/// there keeps the path unit starting `posthold queue`.
 fn with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == ext))
-        .collect();
+    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
     paths.sort();
     paths
+}
+
+/// Takes every waiting entry (renamed `.taken`, which the path unit ignores)
+/// and reads the requests among them. Returns what to remove when done.
+fn take(queue: &Path) -> (Vec<PathBuf>, Vec<Queued>) {
+    let mut taken = Vec::new();
+    let mut requests = Vec::new();
+    for path in with_extension(queue, "json") {
+        let queued = read_queued(&path);
+        let to = path.with_extension(TAKEN);
+        match std::fs::rename(&path, &to) {
+            Ok(()) => taken.push(to),
+            Err(_) => remove_entry(&path),
+        }
+        match queued {
+            Ok(q) => requests.push(q),
+            Err(e) => println!("queue: {e}; skipped"),
+        }
+    }
+    (taken, requests)
+}
+
+/// Removes a queue entry of any kind. A directory goes with what it holds;
+/// `remove_dir_all` does not follow links inside it.
+fn remove_entry(path: &Path) {
+    let _ = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        _ => std::fs::remove_file(path),
+    };
 }
 
 /// `posthold queue`: takes every waiting request, runs the changes in the
@@ -299,24 +324,9 @@ pub fn run_queue() -> Result<()> {
     let queue = Path::new(paths::PANEL_QUEUE);
     // One run at a time (a oneshot service): anything taken before is left from a crash.
     for stale in with_extension(queue, TAKEN) {
-        let _ = std::fs::remove_file(stale);
+        remove_entry(&stale);
     }
-    let mut taken = Vec::new();
-    let mut requests = Vec::new();
-    for path in with_extension(queue, "json") {
-        let queued = read_queued(&path);
-        let to = path.with_extension(TAKEN);
-        match std::fs::rename(&path, &to) {
-            Ok(()) => taken.push(to),
-            Err(_) => {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-        match queued {
-            Ok(q) => requests.push(q),
-            Err(e) => println!("queue: {e}; skipped"),
-        }
-    }
+    let (taken, requests) = take(queue);
     let mut outcomes = Vec::new();
     for q in requests.iter().filter(|q| q.request != Request::Check) {
         let error = q.request.run().err();
@@ -346,7 +356,7 @@ pub fn run_queue() -> Result<()> {
         Ok(())
     };
     for p in taken {
-        let _ = std::fs::remove_file(p);
+        remove_entry(&p);
     }
     saved.and(checked)
 }
@@ -443,14 +453,29 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_ignores_links_and_directories() {
+    fn root_takes_and_clears_what_it_cannot_read() {
         let dir = std::env::temp_dir().join(format!("posthold-links-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("dir.json")).unwrap();
         let target = dir.join("target");
         std::fs::write(&target, r#"{"action":"check"}"#).unwrap();
+        std::fs::write(dir.join("dir.json").join("inner"), "").unwrap();
         std::os::unix::fs::symlink(&target, dir.join("link.json")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("dir.json").join("link")).unwrap();
+        rustix::fs::mknodat(rustix::fs::CWD, dir.join("fifo.json"), rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0)
+            .unwrap();
+        enqueue(&dir, "a", Request::Renew).unwrap();
+        // Only the real request is read, and every entry is taken.
+        let (taken, requests) = take(&dir);
+        assert_eq!(requests.iter().map(|q| q.request.clone()).collect::<Vec<_>>(), [Request::Renew]);
+        assert_eq!(taken.len(), 4);
         assert!(with_extension(&dir, "json").is_empty());
+        for p in taken {
+            remove_entry(&p);
+        }
+        // Nothing is left to start the path unit again; the link's target stays.
         assert!(!busy(&dir));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(target.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
