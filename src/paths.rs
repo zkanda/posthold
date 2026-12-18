@@ -106,6 +106,9 @@ pub const PANEL_QUEUE: &str = "/var/lib/posthold/panel/queue";
 /// The panel's own record of sign-outs: who signed out, and when. The
 /// panel's second writable directory; only the panel reads it.
 pub const PANEL_SESSIONS: &str = "/var/lib/posthold/panel/sessions";
+/// In it: how many times each user signed out. `apply` creates it with the
+/// key; missing later, the panel refuses every session.
+pub const PANEL_SIGN_OUTS: &str = "/var/lib/posthold/panel/sessions/sign-outs.json";
 /// How the panel's latest changes ended, newest first.
 pub const PANEL_RESULTS: &str = "/var/lib/posthold/panel/results.json";
 /// The latest backup runs, newest first, for the panel.

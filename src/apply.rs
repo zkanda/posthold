@@ -1253,9 +1253,24 @@ fn web_dirs(cfg: &Config) -> Result<()> {
     for dir in [paths::WWW_DIR, paths::CERTS_DIR, paths::PANEL_DIR, paths::PANEL_QUEUE, paths::PANEL_SESSIONS] {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     }
-    if !std::path::Path::new(paths::PANEL_KEY).exists() {
+    let key_existed = std::path::Path::new(paths::PANEL_KEY).exists();
+    let record_lost = key_existed && !std::path::Path::new(paths::PANEL_SIGN_OUTS).exists();
+    // Without the record of sign-outs, cookies of users who signed out would
+    // pass again: a new key ends every session instead.
+    if !key_existed || record_lost {
         system::write_file(paths::PANEL_KEY, &panel::new_key()?, 0o640, system::PANEL_READS)?;
-        println!("web: panel sign-in key created");
+        match key_existed {
+            true => println!("web: panel sign-in key replaced, since its record of sign-outs was missing; everyone signs in again"),
+            false => println!("web: panel sign-in key created"),
+        }
+    }
+    if !std::path::Path::new(paths::PANEL_SIGN_OUTS).exists() {
+        let panel = system::Owner(paths::PANEL_USER, paths::PANEL_USER);
+        system::write_file(paths::PANEL_SIGN_OUTS, "{}", 0o600, panel)?;
+    }
+    // The panel reads its key when it starts.
+    if record_lost && system::run("systemctl", &["is-active", "--quiet", "posthold-panel"]).is_ok() {
+        system::systemctl(&["restart", "posthold-panel"])?;
     }
     // A directory per site, so uploading means filling it in. Existing ones are left as they are.
     for (_, route) in web::routes(cfg).iter() {
