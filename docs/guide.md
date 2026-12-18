@@ -48,6 +48,18 @@ address, that it reaches other mail servers on port 25, each domain's
 nameservers, glue and DS record as the parent zone (`.org`, say) holds them,
 and that the disks holding mail and backups are less than 85% full.
 
+### One change at a time
+
+Commands that change the server (`install`, `apply`, `backup`,
+`backup setup`, `restore`, `renew`, `migrate`, `upgrade`, and the panel's
+changes) run one at a time. A second one prints `posthold: waiting for
+another posthold command to finish` and starts when the first is done.
+
+Editing `posthold.toml` by hand is not part of this. If you save it while
+a change from the panel runs, and that change fails, Posthold puts back the
+file as it was before the panel's change, and your edit is lost. Edit the
+file when nothing else runs, then run `posthold apply`.
+
 Every night at 04:30, after the backup, `posthold report` runs the checks
 and mails the admin email when the problems differ from the last mail: new
 ones, or an all-clear once they are gone. A night with no change sends
@@ -68,7 +80,13 @@ nothing.
    knot, nftables, unattended-upgrades.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.1 and verifies its pinned SHA-256.
-6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports),
+6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports)
+   as its own table, `inet posthold`. Other tables already loaded, such as
+   Docker's or fail2ban's, stay; but `/etc/nftables.conf` is Posthold's, so
+   rules of your own that only that file loaded at boot are gone after a
+   reboot. Load those from a file of your own instead. The ports are for
+   traffic to this server: Posthold does not filter forwarded traffic, so
+   if you turn on IP forwarding, add forward rules of your own. Also writes
    daily security upgrades, and `stalwart.service`; sets the system hostname and its `127.0.1.1` line in `/etc/hosts`, and tells cloud-init to keep both.
 7. Renders `knot.conf`, restarting Knot when its listen settings change, and
    creates each zone with SOA, NS, A and, with IPv6, AAAA records through
