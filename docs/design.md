@@ -272,6 +272,8 @@ A fresh Stalwart opens seven listeners: 25, 465, 993, 443, plus POP3 on 995, Man
 
 Stalwart builds SRV records and autoconfig from the `services` list in `x:SystemSettings`, not from its listeners, and that list includes POP3 and ManageSieve by default. `apply` removes both and restarts Stalwart, which reads the list at start. Stalwart rewrites the RRsets it generates but never deletes one it stopped generating, so `apply` then deletes SRV records in Knot that Stalwart no longer intends. `check` reports both.
 
+`check` also compares the rest of what `apply` sets in Stalwart's registry: the listeners (`listener_drift`), the MX routes' address families (`outbound`, compared by `routes_off` in `check_outbound`), the webmail `Application` (`is_webmail`, `webmail_current`) and `DataRetention.backupTarget` (`own_backup`). Each comparison is the function `apply` decides with, so the two cannot disagree. `apply` does not create listeners, so a deleted one is reported without the `apply` fix. While `posthold-backup.service` runs, the backup target pointing at Posthold's staging is a `wait`, not a failure.
+
 ## Checks, backups and security
 
 ### Status checks

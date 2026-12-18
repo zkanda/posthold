@@ -34,7 +34,12 @@ posthold --version            print the version and the pinned Stalwart version
 ```
 
 `posthold.toml` is the desired state. Change it, then run `posthold apply`;
-`posthold check` reports anything that drifted.
+`posthold check` reports anything that drifted. That includes what Posthold
+sets in Stalwart and Stalwart's web UI can change: the listeners and their
+addresses, how mail goes out (IPv4 only, or IPv4 then IPv6 with `ipv6`),
+the webmail at `/webmail`, and Stalwart's own
+scheduled backup, which stays off. `apply` puts each back, except a listener
+someone deleted: add that one again in Stalwart's web UI, with the same name.
 
 Every night at 04:30, after the backup, `posthold report` runs the checks
 and mails the admin email when the problems differ from the last mail: new
