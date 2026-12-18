@@ -189,10 +189,13 @@ not in this repository.
 
 ## Gradually, for contributors
 
-- [ ] **Split `apply.rs`** (1,944 lines; `run_checks` 260 lines,
+- [x] **Split `apply.rs`** (1,944 lines; `run_checks` 260 lines,
   `stalwart()` 153). One file per owned resource with `apply` and `check`
   side by side, so a missing check shows in review. `apply` and `check`
   become loops over that list.
+  Done: `src/apply/` holds `host`, `zone`, `mail`, `dns_records`, `sites`
+  and `backups`, each with its apply and its check and their tests;
+  `apply.rs` runs them from one list, `PARTS`.
 - [x] **One renderer for systemd units** built from `paths::*`: today unit
   texts hard-code `/usr/local/bin/posthold` and the queue path
   (`apply.rs:60-116`, `839-913`). Unit names as constants with

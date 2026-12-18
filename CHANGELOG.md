@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Changed
+- `check` prints its lines grouped by what they are about: the server, Knot, Stalwart, DNS records, the websites, then the backups.
+
 ## [0.0.17] - 2026-12-18
 
 ### Added
