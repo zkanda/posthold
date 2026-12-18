@@ -75,7 +75,8 @@
   .note { font-size: 1.0625rem; color: var(--muted); }
 
   .wordmark { font-family: var(--font-mark); font-size: 2.125rem; font-weight: 700; line-height: 1; }
-  .wordmark-small { font-size: 1.75rem; }
+  /* The script p swashes left of its box: shift it onto the content edge. */
+  .wordmark-small { font-size: 1.75rem; padding-inline-start: .375rem; }
 
   .button {
     display: inline-flex; align-items: center; padding: .8125rem 1.375rem;
@@ -221,7 +222,7 @@
 
   /* Footer */
   .site-footer { background: var(--card); border-block-start: 1px solid var(--line); }
-  .footer-bar { padding-block: 1.75rem; display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 2rem; font-size: 1rem; color: var(--muted); }
+  .footer-bar { padding-block: 3rem 3.5rem; display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 2.5rem; font-size: 1rem; color: var(--muted); }
   .footer-note { flex: 1 1 22.5rem; }
 }
 
