@@ -109,8 +109,9 @@ not in this repository.
 - [x] Description, homepage and topics.
 - [ ] Put the repository, issues and release-notes links back on the home
   page and in `CHANGELOG.md`'s intro; redeploy the site.
-- [ ] Optional: `CONTRIBUTING.md` (build and test commands, `AGENTS.md`'s
-  rules) and issue templates.
+- [x] Optional: `CONTRIBUTING.md` (build and test commands, `AGENTS.md`'s
+  rules). It points to `AGENTS.md` rather than copying it.
+- [ ] Optional: issue templates.
 
 ## Soon after
 
