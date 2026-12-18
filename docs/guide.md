@@ -427,3 +427,12 @@ secrets (users enroll again in Stalwart), custom DNS records (they belong in
   repaired, avoid restarting Knot or the server. Removals made now are kept.
 - **Restore needs a fresh server.** It does not merge into a running
   install.
+
+## Found a problem?
+
+[Open an issue](https://github.com/zkanda/posthold/issues/new) with
+`posthold --version`, the command you ran and what it printed. `posthold
+check`'s output helps too; it names your domains and addresses, so edit out
+what you'd rather not publish. A security problem goes
+privately instead: see
+[SECURITY.md](https://github.com/zkanda/posthold/blob/main/SECURITY.md).
