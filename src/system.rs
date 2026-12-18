@@ -11,6 +11,65 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Held while a command changes the server; released when dropped, or when
+/// the process exits or `exec`s (the file is opened close-on-exec).
+pub struct Lock(#[allow(dead_code)] std::fs::File);
+
+/// Takes `paths::LOCK`, waiting for the command that holds it. Then, if
+/// this process runs the installed binary, it checks that the binary was not
+/// replaced since it started: an upgrade meanwhile would leave it running the
+/// old release's code, which could undo part of the new one, such as the
+/// Stalwart version. It stops instead, and asks to be run again. `install`
+/// from a downloaded binary is not the installed one, and goes on.
+pub fn lock() -> Result<Lock> {
+    let lock = lock_at(crate::paths::LOCK, || eprintln!("posthold: waiting for another posthold command to finish"))?;
+    if running_an_old_release() {
+        return Err("posthold was upgraded since this command started; run it again, so the new release does it".into());
+    }
+    Ok(lock)
+}
+
+/// Whether this process runs `/usr/local/bin/posthold` as it was before
+/// another file took that name.
+fn running_an_old_release() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let running = std::fs::read_link("/proc/self/exe").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // The kernel adds " (deleted)" once the file it ran is replaced.
+    if running.trim_end_matches(" (deleted)") != crate::paths::POSTHOLD_BIN {
+        return false;
+    }
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    match (std::fs::metadata("/proc/self/exe"), std::fs::metadata(crate::paths::POSTHOLD_BIN)) {
+        (Ok(running), Ok(installed)) => id(running) != id(installed),
+        _ => false,
+    }
+}
+
+fn lock_at(path: &str, waiting: impl FnOnce()) -> Result<Lock> {
+    use rustix::fs::{FlockOperation, flock};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            // The commands that lock all change the server: say what fixes it.
+            std::io::ErrorKind::PermissionDenied => "run posthold as root".to_string(),
+            _ => format!("{path}: {e}"),
+        })?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            waiting();
+            flock(&file, FlockOperation::LockExclusive).map_err(|e| format!("{path}: {e}"))?;
+        }
+        Err(e) => return Err(format!("{path}: {e}")),
+    }
+    Ok(Lock(file))
+}
+
 /// Runs a command and returns its stdout; fails with its stderr.
 pub fn run(cmd: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
@@ -217,7 +276,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    use super::{group_id, wait_for};
+    use super::{group_id, lock_at, wait_for};
+
+    #[test]
+    fn a_second_command_waits_for_the_lock() {
+        let dir = std::env::temp_dir().join(format!("posthold-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("posthold.lock").to_string_lossy().into_owned();
+        let first = lock_at(&path, || panic!("nothing holds it yet")).unwrap();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (through_tx, through_rx) = std::sync::mpsc::channel();
+        let second = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let lock = lock_at(&path, || waiting_tx.send(()).unwrap()).unwrap();
+                through_tx.send(()).unwrap();
+                drop(lock);
+            })
+        };
+        // The second one reports that it waits, and stays waiting while the first holds the lock.
+        waiting_rx.recv_timeout(Duration::from_secs(5)).expect("the second command said it was waiting");
+        assert!(through_rx.recv_timeout(Duration::from_millis(200)).is_err(), "it got through while the lock was held");
+        drop(first);
+        through_rx.recv_timeout(Duration::from_secs(5)).expect("it got through once the lock was free");
+        second.join().unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("link")).unwrap();
+        assert!(lock_at(&dir.join("link").to_string_lossy(), || ()).is_err(), "a link is refused");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn group_id_reads_getent_lines() {
