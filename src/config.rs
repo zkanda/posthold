@@ -4,7 +4,7 @@ use crate::{paths, system};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 /// A lowercase, absolute-free DNS name, validated at parse time.
@@ -475,6 +475,28 @@ impl Config {
     pub fn zone_of(&self, name: &Fqdn) -> Option<&Fqdn> {
         self.zones().find(|z| name.is_in(z))
     }
+
+    /// What `zone`'s registrar needs so resolvers ask this server: install
+    /// prints it, and the panel shows it for a domain not delegated yet.
+    pub fn delegation(&self, zone: &Fqdn) -> Delegation {
+        let nameservers = [self.hostname.child("ns1"), self.hostname.child("ns2")];
+        let glue = if nameservers[0].is_in(zone) {
+            [Some(IpAddr::V4(self.ipv4.addr())), self.ipv6.map(|ip| IpAddr::V6(ip.addr()))].into_iter().flatten().collect()
+        } else {
+            Vec::new()
+        };
+        Delegation { nameservers, glue }
+    }
+}
+
+/// A zone's delegation at its registrar: the nameservers, and glue records
+/// when they live inside the zone itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delegation {
+    pub nameservers: [Fqdn; 2],
+    /// The addresses for both nameservers' glue records, when the zone needs
+    /// them: IPv4, and IPv6 when `ipv6` is set. Empty otherwise.
+    pub glue: Vec<IpAddr>,
 }
 
 const HEADER: &str = "# Posthold desired state. Edit, then run `posthold apply`.\n";
@@ -520,6 +542,39 @@ fn merge(doc: &mut toml_edit::Table, old: &toml::Table, new_doc: &toml_edit::Tab
                     }
                 }
             }
+            // An array such as `domains`: keep each value that stays, with its comments; drop the removed, append the new.
+            (
+                Some(toml::Value::Array(o)),
+                toml::Value::Array(n),
+                Some(toml_edit::Item::Value(toml_edit::Value::Array(d))),
+                toml_edit::Item::Value(toml_edit::Value::Array(nd)),
+            ) => {
+                let mut keep: Vec<&toml::Value> = n.iter().collect();
+                let mut i = 0;
+                for old_entry in o {
+                    match keep.iter().position(|k| *k == old_entry) {
+                        Some(at) => {
+                            keep.remove(at);
+                            i += 1;
+                        }
+                        None => {
+                            d.remove(i);
+                        }
+                    }
+                }
+                for (entry, value) in n.iter().zip(nd.iter()) {
+                    if let Some(at) = keep.iter().position(|k| *k == entry) {
+                        keep.remove(at);
+                        d.push(value.clone());
+                    }
+                }
+            }
+            // Any other value: the new one, with the comments around the old.
+            (_, _, Some(toml_edit::Item::Value(d)), toml_edit::Item::Value(nv)) => {
+                let decor = d.decor().clone();
+                *d = nv.clone();
+                *d.decor_mut() = decor;
+            }
             _ => {
                 doc.insert(key, new_item.clone());
             }
@@ -530,6 +585,19 @@ fn merge(doc: &mut toml_edit::Table, old: &toml::Table, new_doc: &toml_edit::Tab
 #[cfg(test)]
 mod tests {
     use super::{Backup, Bucket, Config, PublicIpv4, PublicIpv6, S3Endpoint};
+
+    #[test]
+    fn glue_only_for_the_hostnames_zone_with_both_addresses() {
+        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let (com, org) = (cfg.domains[0].clone(), cfg.domains[1].clone());
+        let glue = |cfg: &Config, zone| cfg.delegation(zone).glue.iter().map(|ip| ip.to_string()).collect::<Vec<_>>();
+        assert_eq!(glue(&cfg, &com), ["1.2.3.4"]);
+        assert!(glue(&cfg, &org).is_empty());
+        cfg.ipv6 = Some(PublicIpv6::try_from("2a01:4f8:c17::1".to_string()).unwrap());
+        assert_eq!(glue(&cfg, &com), ["1.2.3.4", "2a01:4f8:c17::1"]);
+        assert!(glue(&cfg, &org).is_empty());
+        assert_eq!(cfg.delegation(&org).nameservers.map(|n| n.to_string()), ["ns1.mail.example.com", "ns2.mail.example.com"]);
+    }
 
     #[test]
     fn admin_email_cannot_be_a_hosted_postmaster() {
@@ -568,6 +636,16 @@ mod tests {
         assert!(!text.contains("blog.example.com") && text.contains("home.example.com") && text.contains("local = false"), "{text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!((back.records, back.backup), (cfg.records.clone(), cfg.backup.clone()));
+        // A domain added, and the IPv4 changed: the comments around them stay.
+        let commented = old.replace("domains = [\"example.com\"]", "# Mine.\ndomains = [\"example.com\"] # primary first");
+        let mut more: Config = toml::from_str(&commented).unwrap();
+        more.domains.push("example.dev".to_string().try_into().unwrap());
+        more.ipv4 = PublicIpv4::try_from("5.6.7.8".to_string()).unwrap();
+        let text = more.merged_into(&commented).unwrap();
+        for kept in ["# Mine.\ndomains = [\"example.com\", \"example.dev\"] # primary first\n", "ipv4 = \"5.6.7.8\" # the old box"] {
+            assert!(text.contains(kept), "{kept} lost:\n{text}");
+        }
+        assert_eq!(toml::from_str::<Config>(&text).unwrap().domains, more.domains);
         // A new file, or one that doesn't parse: written whole, with the header.
         for broken in ["", "not toml ["] {
             assert!(cfg.merged_into(broken).unwrap().starts_with(super::HEADER));

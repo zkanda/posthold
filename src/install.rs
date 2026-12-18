@@ -6,7 +6,7 @@
 
 use crate::{
     apply, backup,
-    config::{Config, Email, Fqdn, PublicIpv4, PublicIpv6},
+    config::{Config, Delegation, Email, Fqdn, PublicIpv4, PublicIpv6},
     dns,
     knot::Knot,
     paths, release,
@@ -516,15 +516,12 @@ fn handoff(cfg: &Config) -> Result<()> {
 
 /// Nameservers, and glue when they live inside the domain itself.
 pub(crate) fn print_delegation(cfg: &Config) {
-    let ns1 = cfg.hostname.child("ns1");
-    let ns2 = cfg.hostname.child("ns2");
     for zone in cfg.zones() {
+        let Delegation { nameservers: [ns1, ns2], glue } = cfg.delegation(zone);
         println!("  {zone}");
-        if ns1.is_in(zone) {
-            println!("    glue records: {ns1} -> {ip}, {ns2} -> {ip}", ip = cfg.ipv4);
-            if let Some(ip) = cfg.ipv6 {
-                println!("    IPv6 glue:    {ns1} -> {ip}, {ns2} -> {ip}");
-            }
+        for ip in &glue {
+            let label = if ip.is_ipv4() { "glue records:" } else { "IPv6 glue:   " };
+            println!("    {label} {ns1} -> {ip}, {ns2} -> {ip}");
         }
         println!("    nameservers:  {ns1}, {ns2}");
     }
