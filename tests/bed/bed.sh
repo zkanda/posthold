@@ -165,6 +165,9 @@ out() { run "$@" </dev/null 2>&1; }
 test_all() {
   [ -x "$repo/target/release/posthold" ] || fail "build first: cargo build --release"
   up
+  # No server from an earlier run: fakenet sends example.test to both
+  # addresses, and Pebble could ask the old one for a challenge.
+  podman rm -f ph1 ph2 >/dev/null 2>&1 || true
   server ph1 10 >/dev/null
 
   say "ph1: install"
