@@ -15,6 +15,9 @@ pub const BULWARK_URL: &str = "https://github.com/bulwarkmail/webmail/releases/d
 pub const BULWARK_SHA256: &str = "6523b654fcfc563a81993205a059d44a8d84a7197f58f1792ce9168562bdc477";
 /// The checked copy; the version is in the name, so a new pin is a new file.
 pub const BULWARK_FILE: &str = "/usr/local/share/posthold/bulwark-lite-stalwart-1.23.0.zip";
+/// Present from the moment a new copy is saved until Stalwart has loaded
+/// it, so an `apply` that stopped in between tells Stalwart on its next run.
+pub const BULWARK_RELOAD: &str = "/usr/local/share/posthold/reload-webmail";
 
 /// What Stalwart's webmail application loads: the checked copy.
 pub fn bulwark_resource() -> String {

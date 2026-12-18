@@ -375,11 +375,22 @@ pub(crate) fn stalwart_binary() -> Result<bool> {
 
 /// Puts the pinned webmail bundle at [`release::BULWARK_FILE`] unless it is
 /// already there, checked; says nothing then. Other bundles in its folder,
-/// left by earlier pins, are removed. Returns whether it downloaded.
+/// left by earlier pins, are removed. Returns whether Stalwart must load it
+/// again: a new copy was saved, now or by an earlier run that stopped before
+/// [`webmail_loaded`].
 pub(crate) fn webmail_bundle() -> Result<bool> {
     let path = release::BULWARK_FILE;
+    let dir = std::path::Path::new(path).parent().ok_or("webmail bundle has no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Stalwart runs as its own user: it must get into the folder, whatever root's umask.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?.permissions().mode() & 0o7777;
+    if mode != 0o755 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        println!("webmail: {} made readable by Stalwart (was {mode:o})", dir.display());
+    }
     if std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == release::BULWARK_SHA256) {
-        return Ok(false);
+        return Ok(std::path::Path::new(release::BULWARK_RELOAD).exists());
     }
     println!("downloading {}", release::BULWARK_URL);
     let bytes = download(release::BULWARK_URL)?;
@@ -387,8 +398,7 @@ pub(crate) fn webmail_bundle() -> Result<bool> {
     if digest != release::BULWARK_SHA256 {
         return Err(format!("webmail bundle checksum mismatch: got {digest}, pinned {}", release::BULWARK_SHA256));
     }
-    let dir = std::path::Path::new(path).parent().ok_or("webmail bundle has no folder")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(release::BULWARK_RELOAD, "").map_err(|e| format!("{}: {e}", release::BULWARK_RELOAD))?;
     let staged = format!("{path}.posthold-new");
     std::fs::write(&staged, &bytes).map_err(|e| format!("{staged}: {e}"))?;
     system::run("chmod", &["0644", &staged])?;
@@ -401,6 +411,14 @@ pub(crate) fn webmail_bundle() -> Result<bool> {
     }
     println!("webmail: {} saved (sha256 verified)", path);
     Ok(true)
+}
+
+/// Stalwart has loaded the copy: no reload is owed any more.
+pub(crate) fn webmail_loaded() -> Result<()> {
+    match std::fs::remove_file(release::BULWARK_RELOAD) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", release::BULWARK_RELOAD)),
+        _ => Ok(()),
+    }
 }
 
 /// For `install` and `restore`, which announce each step.

@@ -943,7 +943,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
 
     // Webmail: Bulwark Lite at the pinned version, from the checked copy.
     // Here rather than in `apply`, so `install` and `restore` get it too.
-    let fresh = install::webmail_bundle()?;
+    let reload = install::webmail_bundle()?;
     let apps = s.get::<Application>("Application")?;
     let webmail = apps.iter().find(|a| is_webmail(&a.value));
     match webmail {
@@ -956,16 +956,19 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
             };
             s.create("Application", &app)?;
             s.action("UpdateApps")?;
+            install::webmail_loaded()?;
             println!("stalwart: webmail installed at {WEBMAIL_PREFIX}");
         }
         Some(a) if !webmail_current(&a.value) => {
             s.update("Application", &a.id, json!({ "resourceUrl": release::bulwark_resource(), "enable": true }))?;
             s.action("UpdateApps")?;
+            install::webmail_loaded()?;
             println!("stalwart: webmail updated");
         }
         // A new copy of the same file: Stalwart loads it again only when told.
-        Some(_) if fresh => {
+        Some(_) if reload => {
             s.action("UpdateApps")?;
+            install::webmail_loaded()?;
             println!("stalwart: webmail reloaded");
         }
         Some(_) => {}
