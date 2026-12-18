@@ -159,6 +159,36 @@ where
     auto::Builder::new(TokioExecutor::new()).serve_connection(io, TowerToHyperService::new(app)).await.map_err(io::Error::other)
 }
 
+/// `app`, answering only requests for `name`. A connection is routed once,
+/// by the name in its ClientHello, but browsers reuse an HTTP/2 connection
+/// for every name its certificate covers: a page of `example.org` sent over
+/// the connection opened for `www.example.org` would get the `www` redirect,
+/// back to the same connection, without end. 421 tells the browser to open a
+/// connection for that name instead (RFC 9110, 15.5.20).
+fn only_for(name: Fqdn, app: Router) -> Router {
+    app.layer(axum::middleware::from_fn_with_state(name, misdirected))
+}
+
+async fn misdirected(
+    axum::extract::State(name): axum::extract::State<Fqdn>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // HTTP/2 names the host in `:authority`, which hyper puts in the URI;
+    // HTTP/1.1 in the Host header. Neither means an old client: let it in.
+    let host = req.uri().host().map(str::to_string).or_else(|| {
+        let h = req.headers().get(axum::http::header::HOST)?.to_str().ok()?;
+        h.parse::<axum::http::uri::Authority>().ok().map(|a| a.host().to_string())
+    });
+    match host {
+        Some(h) if !h.trim_end_matches('.').eq_ignore_ascii_case(name.as_str()) => {
+            use axum::response::IntoResponse;
+            (axum::http::StatusCode::MISDIRECTED_REQUEST, "This connection is for another name.\n").into_response()
+        }
+        _ => next.run(req).await,
+    }
+}
+
 /// The client's stream with the bytes already read put back in front.
 struct Replay {
     read: Vec<u8>,
@@ -230,7 +260,7 @@ fn load(provider: &Arc<CryptoProvider>) -> Result<Loaded> {
                 Route::Panel(_) => panel::router(&cfg.hostname, n),
                 r => site::https(r, paths::WWW_DIR),
             };
-            (n.clone(), app)
+            (n.clone(), only_for(n.clone(), app))
         })
         .collect();
     Ok(Loaded { routes: Arc::new(routes), tls: Arc::new(tls), apps })
@@ -279,6 +309,30 @@ mod tests {
         let key = self_signed(&plan, &rustls::crypto::aws_lc_rs::default_provider()).unwrap();
         let info = crate::acme::parse(pem(key.end_entity_cert().unwrap()).as_bytes()).unwrap();
         assert!(info.covers(&plan));
+    }
+
+    #[tokio::test]
+    async fn a_connection_answers_only_for_its_own_name() {
+        use axum::{body::Body, http::Request, routing::get};
+        use tower::ServiceExt;
+        let app =
+            super::only_for(Fqdn::try_from("www.example.org".to_string()).unwrap(), axum::Router::new().route("/", get(|| async { "ok" })));
+        let status = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap().status().as_u16() }
+        };
+        let host = |h: &str| Request::get("/").header("host", h).body(Body::empty()).unwrap();
+        // HTTP/1.1: the Host header, with or without a port, in any case.
+        assert_eq!(status(host("www.example.org")).await, 200);
+        assert_eq!(status(host("WWW.Example.org:443")).await, 200);
+        assert_eq!(status(host("www.example.org.")).await, 200);
+        assert_eq!(status(host("example.org")).await, 421);
+        assert_eq!(status(host("admin.example.org")).await, 421);
+        // HTTP/2: `:authority`, in the URI.
+        assert_eq!(status(Request::get("https://www.example.org/").body(Body::empty()).unwrap()).await, 200);
+        assert_eq!(status(Request::get("https://example.org/").body(Body::empty()).unwrap()).await, 421);
+        // No name at all (HTTP/1.0): served.
+        assert_eq!(status(Request::get("/").body(Body::empty()).unwrap()).await, 200);
     }
 
     fn pem(der: &[u8]) -> String {

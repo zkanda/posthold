@@ -346,7 +346,7 @@ Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans 
 
 ## Panel and websites
 
-A `posthold serve` daemon owns ports 443 and 80. It reads the hostname a client asks for (TLS SNI) without decrypting. Mail hostnames pass through to Stalwart still encrypted; the daemon serves the panel and websites itself. Routing, websites and their certificates shipped in v0.0.5; the panel is not built yet.
+A `posthold serve` daemon owns ports 443 and 80. It reads the hostname a client asks for (TLS SNI) without decrypting. Mail hostnames pass through to Stalwart still encrypted; the daemon serves the panel and websites itself. A connection is routed once, by its SNI, but browsers reuse an HTTP/2 connection for every name its certificate covers; so each request's host (`:authority` or `Host`) must be the connection's name, or the answer is 421 Misdirected Request and the browser opens a connection for that name. Routing, websites and their certificates shipped in v0.0.5; the panel is not built yet.
 
 *Port 443 routing: 1 daemon, 3 destinations*
 

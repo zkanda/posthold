@@ -11,6 +11,7 @@ request renames that section to the new version.
 - IPv6, optional: set `ipv6` in `posthold.toml` (install and restore ask for it) to publish AAAA records beside the A records and let Stalwart send over IPv6 from that address, after IPv4. `check` reports that the address is on the server and that its reverse DNS is the hostname; ask your hosting provider to set that first. Install prints the IPv6 glue records.
 
 ### Fixed
+- Browsers no longer get "too many redirects" on a website or the panel. A browser reuses one connection for every name the certificate covers (such as `example.org`, `www.example.org` and `admin.example.org`), and `posthold serve` answered a request for one name as if it were for another. It now tells the browser to open a connection for that name.
 - DNS records you removed no longer come back after Knot restarts. Debian's Knot 3.4 could lose a removal once more than 20 changes had piled up. `posthold check` warns when Knot still holds removals from older releases that a restart could undo; don't restart Knot while it does.
 
 ## [0.0.14] - 2026-12-18
