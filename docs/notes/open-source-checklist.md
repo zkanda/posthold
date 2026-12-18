@@ -58,12 +58,13 @@ sake and has no deadline.
   `favicon.ico -> /var/lib/posthold/panel/session.key` hands out the key,
   and with it a forged panel session for 12 hours. Refuse any path that
   resolves outside `site.dir`; add a test with an escaping symlink.
-- [ ] **Sign releases** (`src/upgrade.rs:62-75`, `README.md` and
+- [x] **Sign releases** (`src/upgrade.rs:62-75`, `README.md` and
   `site/index.html` install commands). The binary and its `.sha256` come
   from the same server, so one compromise of posthold.org reaches every
   server that runs `posthold upgrade`, as root, followed by `apply`. Sign
   with minisign or ed25519, compile the public key into the binary, verify
   before running `--version`. Install commands check the signature too.
+  Done: SSH signatures (`src/sshsig.rs`), signed on the maintainer's machine.
 - [x] **HTTP timeouts and a connection limit on 443 and 80**
   (then `src/serve/mod.rs:159`). Done: nginx's timeouts and per-address
   limits, explained in `nginx.conf` (#76). hyper's `auto::Builder` has no timer, so its

@@ -248,8 +248,10 @@
 v=$(curl -fsSL https://posthold.org/releases/latest)
 curl -fsSL --remote-name-all \
   https://posthold.org/releases/$v/posthold-x86_64-linux \
-  https://posthold.org/releases/$v/posthold-x86_64-linux.sha256
-sha256sum -c posthold-x86_64-linux.sha256
+  https://posthold.org/releases/$v/posthold-x86_64-linux.sig
+echo 'posthold ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPMSGkTNRsBF9QmyOiOWeJw8Y3/bHKL8URQgEY70GaNJ' &gt; posthold.signers
+ssh-keygen -Y verify -f posthold.signers -I posthold -n posthold-release \
+  -s posthold-x86_64-linux.sig &lt; posthold-x86_64-linux &amp;&amp;
 chmod +x posthold-x86_64-linux
 ./posthold-x86_64-linux install</code></pre>
       <button class="copy" type="button" data-copy="install-command">Copy</button>

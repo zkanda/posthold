@@ -134,12 +134,14 @@ Upgrades move the whole server from one release to the next. A Posthold release 
 
 `posthold upgrade` changes nothing until each step passes:
 1. It reads the newest version from `releases/latest`. If this binary is that version, it stops.
-2. It downloads the binary and its `.sha256`, and checks the digest.
+2. It downloads the binary and its signature (`.sig`), and checks the signature against the release key compiled into it (`release::SIGNING_KEY`).
 3. It stages the binary beside `/usr/local/bin/posthold` and runs its `--version`, which must name the expected version.
 4. It takes a backup. If the backup fails, it stops.
 5. It renames the staged binary over the old one and runs the new binary's `apply`.
 
-Releases are static files on posthold.org's website, served by nginx: `releases/latest` holds the version, and `releases/<version>/` the binary and its `.sha256`, as the release workflow writes them. The GitHub repository is private, so servers cannot download from it. The address lives in one place, `release.rs`. Integrity is the SHA-256 over HTTPS. Signing releases with a key compiled into the binary is the planned step before other people's servers upgrade from it.
+Releases are static files on posthold.org's website, served by nginx: `releases/latest` holds the version, and `releases/<version>/` the binary and its signature. The address lives in one place, `release.rs`.
+
+Releases are signed with an SSH key (`ssh-keygen -Y sign -n posthold-release`), not a SHA-256 beside the binary: a digest from the same server proves nothing once that server is taken. The key stays on the maintainer's machine, off GitHub and off posthold.org, so taking either one does not reach the servers that run `upgrade`. An SSH signature, not minisign or GPG: `ssh-keygen` is on every Debian server, so the install commands need no extra package, and `src/sshsig.rs` checks the format in about a hundred lines on aws-lc-rs and sha2, already in the tree. Only ed25519 and SHA-512 are accepted. A new key reaches servers inside a release signed by the old one.
 
 `posthold install` ran end to end in a Debian 13 container under systemd in 53 seconds, and `posthold check` passed. A second `apply` changed nothing, and adding a domain to `posthold.toml` took one `apply`. Debian 13 ships Knot 3.4.6, which accepts every option Posthold renders, so CZ.NIC's own repository is not needed. A field test on a real server followed.
 

@@ -44,11 +44,17 @@ cd /tmp
 v=$(curl -fsSL https://posthold.org/releases/latest)
 curl -fsSL --remote-name-all \
   https://posthold.org/releases/$v/posthold-x86_64-linux \
-  https://posthold.org/releases/$v/posthold-x86_64-linux.sha256
-sha256sum -c posthold-x86_64-linux.sha256
+  https://posthold.org/releases/$v/posthold-x86_64-linux.sig
+echo 'posthold ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPMSGkTNRsBF9QmyOiOWeJw8Y3/bHKL8URQgEY70GaNJ' > posthold.signers
+ssh-keygen -Y verify -f posthold.signers -I posthold -n posthold-release \
+  -s posthold-x86_64-linux.sig < posthold-x86_64-linux &&
 chmod +x posthold-x86_64-linux
 ./posthold-x86_64-linux install    # copies itself to /usr/local/bin/posthold
 ```
+
+`ssh-keygen -Y verify` checks the release against Posthold's signing key,
+which is in these commands and in the binary; `posthold upgrade` checks each
+new release the same way.
 
 Install asks five questions (hostname, primary domain, admin email, IPv4,
 optional IPv6), then prints the glue records and nameservers to set at your

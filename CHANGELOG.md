@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Security
+- `posthold upgrade` installs only a release signed with Posthold's release key, which is built into Posthold. It used to check a SHA-256 that came from the same place as the binary. The install commands check the signature too, with `ssh-keygen`.
+
 ### Fixed
 - When adding a domain fails, the panel points to `journalctl -u posthold-panel`, not the `posthold-serve` unit 0.0.15 removed.
 

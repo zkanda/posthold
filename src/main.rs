@@ -35,6 +35,7 @@ mod release;
 mod report;
 mod rustic_s3;
 mod s3;
+mod sshsig;
 mod stalwart;
 mod system;
 mod upgrade;
