@@ -35,6 +35,28 @@ pub struct Obj<T> {
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Why a JMAP call failed, for the callers that decide something on it.
+/// Everything else reads it as text, through [`Stalwart::call`].
+#[derive(Debug)]
+enum CallError {
+    /// Stalwart refused the request: HTTP 401 or 403.
+    Denied(u16),
+    /// A method-level JMAP error, such as `forbidden` or `unknownMethod`.
+    Method(Value),
+    /// Anything else: no answer, another status, a body that is not JMAP.
+    Other(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Denied(code) => write!(f, "JMAP request failed: status code {code}"),
+            CallError::Method(e) => write!(f, "JMAP error: {e}"),
+            CallError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
 impl Stalwart {
     pub fn new(url: &str, user: &str, password: &str) -> Self {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
@@ -82,11 +104,12 @@ impl Stalwart {
 
     /// Whether this account administers the server: only an administrator
     /// may read the system settings.
+    /// A refusal means no; any other failure is an error, never a yes.
     pub fn is_admin(&self) -> Result<bool> {
-        match self.singleton("SystemSettings", &["id"]) {
-            Ok(_) => Ok(true),
-            Err(e) if e.starts_with("JMAP error") || e.contains("status code 401") || e.contains("status code 403") => Ok(false),
-            Err(e) => Err(e),
+        match self.try_call(Self::singleton_call("SystemSettings", &["id"])) {
+            Ok(resp) => Self::singleton_of("SystemSettings", &resp).map(|_| true),
+            Err(CallError::Denied(_) | CallError::Method(_)) => Ok(false),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -101,10 +124,11 @@ impl Stalwart {
     /// Waits until Stalwart answers JMAP with these credentials.
     pub fn wait_ready(&self, secs: u64) -> Result<()> {
         system::wait_for("Stalwart", secs, || {
-            self.call(json!([["x:Bootstrap/get", {}, "0"]])).or_else(|e| {
+            match self.try_call(json!([["x:Bootstrap/get", {}, "0"]])) {
                 // Outside bootstrap mode the method does not exist; any JMAP answer means ready.
-                if e.starts_with("JMAP error") { Ok(vec![]) } else { Err(e) }
-            })
+                Ok(_) | Err(CallError::Method(_)) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            }
         })
         .map(|_| ())
     }
@@ -162,6 +186,10 @@ impl Stalwart {
 
     /// Sends method calls and returns each response's arguments, in order.
     pub fn call(&self, calls: Value) -> Result<Vec<Value>> {
+        self.try_call(calls).map_err(|e| e.to_string())
+    }
+
+    fn try_call(&self, calls: Value) -> std::result::Result<Vec<Value>, CallError> {
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap",
                       "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
@@ -172,13 +200,16 @@ impl Stalwart {
             .post(&self.api)
             .set("Authorization", &self.auth)
             .send_json(body)
-            .map_err(|e| format!("JMAP request failed: {e}"))?
+            .map_err(|e| match e {
+                ureq::Error::Status(code @ (401 | 403), _) => CallError::Denied(code),
+                e => CallError::Other(format!("JMAP request failed: {e}")),
+            })?
             .into_json()
-            .map_err(|e| format!("JMAP response is not JSON: {e}"))?;
+            .map_err(|e| CallError::Other(format!("JMAP response is not JSON: {e}")))?;
         let mut out = Vec::new();
-        for r in resp["methodResponses"].as_array().ok_or("no methodResponses")? {
+        for r in resp["methodResponses"].as_array().ok_or_else(|| CallError::Other("no methodResponses".into()))? {
             if r[0] == "error" {
-                return Err(format!("JMAP error: {}", r[1]));
+                return Err(CallError::Method(r[1].clone()));
             }
             out.push(r[1].clone());
         }
@@ -204,8 +235,18 @@ impl Stalwart {
 
     /// `properties` of a singleton object, such as `SystemSettings`, as JSON.
     pub fn singleton(&self, object: &str, properties: &[&str]) -> Result<Value> {
-        let resp = self.call(json!([[format!("x:{object}/get"), {"ids": ["singleton"], "properties": properties}, "0"]]))?;
-        resp[0]["list"][0].as_object().map(|o| Value::Object(o.clone())).ok_or_else(|| format!("x:{object}/get: no singleton"))
+        Self::singleton_of(object, &self.call(Self::singleton_call(object, properties))?)
+    }
+
+    fn singleton_call(object: &str, properties: &[&str]) -> Value {
+        json!([[format!("x:{object}/get"), {"ids": ["singleton"], "properties": properties}, "0"]])
+    }
+
+    fn singleton_of(object: &str, resp: &[Value]) -> Result<Value> {
+        resp.first()
+            .and_then(|r| r["list"][0].as_object())
+            .map(|o| Value::Object(o.clone()))
+            .ok_or_else(|| format!("x:{object}/get: no singleton"))
     }
 
     pub fn create<T: Serialize>(&self, object: &str, value: &T) -> Result<String> {
@@ -292,6 +333,56 @@ fn unknown_keys(wire: &Value, typed: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Answers one HTTP request on a local port with `status` and `body`.
+    fn answer_once(status: &str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 65536];
+            let mut got = Vec::new();
+            // Headers, then as much body as Content-Length says.
+            loop {
+                let n = conn.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + len || n == 0 {
+                        break;
+                    }
+                }
+            }
+            write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn is_admin_reads_the_answer_not_its_wording() {
+        let is_admin = |status, body| super::Stalwart::new(&answer_once(status, body), "u", "p").is_admin();
+        let settings = r#"{"methodResponses":[["x:SystemSettings/get",{"list":[{"id":"singleton"}]},"0"]]}"#;
+        assert_eq!(is_admin("200 OK", settings), Ok(true));
+        assert_eq!(is_admin("403 Forbidden", "{}"), Ok(false));
+        assert_eq!(is_admin("401 Unauthorized", "{}"), Ok(false));
+        let forbidden = r#"{"methodResponses":[["error",{"type":"forbidden"},"0"]]}"#;
+        assert_eq!(is_admin("200 OK", forbidden), Ok(false));
+        // Anything else is an error, never a yes.
+        assert!(is_admin("500 Internal Server Error", "{}").is_err());
+        assert!(is_admin("200 OK", r#"{"methodResponses":[]}"#).is_err());
+        assert!(is_admin("200 OK", "not json").is_err());
+    }
+
     use super::*;
 
     #[test]

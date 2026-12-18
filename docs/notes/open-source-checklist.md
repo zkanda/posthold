@@ -109,8 +109,9 @@ not in this repository.
 - [x] Description, homepage and topics.
 - [ ] Put the repository, issues and release-notes links back on the home
   page and in `CHANGELOG.md`'s intro; redeploy the site.
-- [ ] Optional: `CONTRIBUTING.md` (build and test commands, `AGENTS.md`'s
-  rules) and issue templates.
+- [x] Optional: `CONTRIBUTING.md` (build and test commands, `AGENTS.md`'s
+  rules). It points to `AGENTS.md` rather than copying it.
+- [ ] Optional: issue templates.
 
 ## Soon after
 
@@ -141,6 +142,8 @@ not in this repository.
   `serve` is not root: open with `O_NOFOLLOW | O_NONBLOCK`, require a
   regular file owned by the serve user, cap the size (about 64 KB).
   Done: `panel::read_queued` checks the opened file, owned by the queue's owner.
+  The test bed then showed that a link left in the queue stopped it
+  (`start-limit-hit`); root now removes every entry it takes.
 - [x] **`system::write_file`** (`src/system.rs:36-50`) creates the temp file
   with umask permissions before `chmod`, with a predictable name and no
   fsync. `OpenOptions::mode(mode).create_new(true)` with `O_NOFOLLOW`,
@@ -148,9 +151,12 @@ not in this repository.
   Done: the mode was already set at creation (`create_new`, which also
   refuses a link); now `fchown` on the open file, `sync_all`, rename, then
   the directory is synced.
-- [ ] **Authorization by error text** (`src/stalwart.rs:83-90`):
+- [x] **Authorization by error text** (`src/stalwart.rs:83-90`):
   `is_admin` matches `"JMAP error"` / `"status code 403"`. A typed
   `StalwartError` so a reworded message can't change who signs in.
+  Done: a typed `CallError` (Denied, Method, Other) from one `try_call`;
+  `is_admin` and `wait_ready` match on it. It already failed closed: only a
+  successful read counted as admin.
 - [ ] Nits:
   - [ ] Strip control characters from Stalwart's `error` parameter before
     it reaches the page and the journal (`src/panel/http.rs:403`).
