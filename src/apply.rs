@@ -1032,8 +1032,8 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
 /// capabilities and no ports, and a read-only view of the system that hides
 /// the secrets and the backup staging. It sees only `posthold.toml`, the
 /// sites and their certificates (not the keys), plus the panel's key and
-/// saved results; it writes only the panel's queue and its socket in
-/// `/run/posthold`. It is in the `www-data` group only to hand its socket to
+/// saved results; it writes only the panel's queue, its record of
+/// sign-outs and its socket in `/run/posthold`. It is in the `www-data` group only to hand its socket to
 /// nginx's workers. D-Bus's and systemd's sockets are hidden. The version
 /// line restarts it after an upgrade.
 fn panel_unit() -> String {
@@ -1076,7 +1076,7 @@ fn panel_unit() -> String {
          SystemCallFilter=@system-service\n\
          TemporaryFileSystem={secrets}:ro {state}:ro\n\
          BindReadOnlyPaths={config} {www} {certs} {panel}\n\
-         BindPaths={queue}\n\
+         BindPaths={queue} {sessions}\n\
          InaccessiblePaths=-/var/lib/stalwart -/var/lib/knot -/etc/stalwart -{local_repo} -/run/dbus -/run/knot {systemd_sockets}\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n",
@@ -1092,6 +1092,7 @@ fn panel_unit() -> String {
         certs = paths::CERTS_DIR,
         panel = paths::PANEL_DIR,
         queue = paths::PANEL_QUEUE,
+        sessions = paths::PANEL_SESSIONS,
         local_repo = paths::LOCAL_REPO,
         systemd_sockets = SYSTEMD_SOCKETS.map(|p| format!("-{p}")).join(" "),
     )
@@ -1133,6 +1134,7 @@ fn panel_files() -> Vec<(String, u32, system::Owner)> {
         (paths::CERTS_DIR.to_string(), 0o750, system::PANEL_READS),
         (paths::PANEL_DIR.to_string(), 0o750, system::PANEL_READS),
         (paths::PANEL_QUEUE.to_string(), 0o700, system::Owner(paths::PANEL_USER, paths::PANEL_USER)),
+        (paths::PANEL_SESSIONS.to_string(), 0o700, system::Owner(paths::PANEL_USER, paths::PANEL_USER)),
     ];
     let mut certs: Vec<String> = std::fs::read_dir(paths::CERTS_DIR)
         .into_iter()
@@ -1258,12 +1260,34 @@ fn web_dirs(cfg: &Config) -> Result<()> {
     if system::system_user(paths::PANEL_USER, "/nonexistent")? {
         println!("web: created the {} user for the panel", paths::PANEL_USER);
     }
-    for dir in [paths::WWW_DIR, paths::CERTS_DIR, paths::PANEL_DIR, paths::PANEL_QUEUE] {
+    for dir in [paths::WWW_DIR, paths::CERTS_DIR, paths::PANEL_DIR, paths::PANEL_QUEUE, paths::PANEL_SESSIONS] {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     }
-    if !std::path::Path::new(paths::PANEL_KEY).exists() {
+    let key_existed = std::path::Path::new(paths::PANEL_KEY).exists();
+    let record_lost = sign_outs_record().is_err();
+    // Without a readable record of sign-outs, cookies of users who signed out
+    // would pass again once it is made anew: a new key ends every session
+    // instead. The panel is stopped first, since it keeps the old key in
+    // memory; `serve_web` starts it again.
+    if !key_existed || record_lost {
+        if key_existed && system::run("systemctl", &["is-active", "--quiet", "posthold-panel"]).is_ok() {
+            system::systemctl(&["stop", "posthold-panel"])?;
+        }
         system::write_file(paths::PANEL_KEY, &panel::new_key()?, 0o640, system::PANEL_READS)?;
-        println!("web: panel sign-in key created");
+        match key_existed {
+            true => println!(
+                "web: panel sign-in key replaced, since its record of sign-outs was missing or unreadable; everyone signs in again"
+            ),
+            false => println!("web: panel sign-in key created"),
+        }
+    }
+    if record_lost {
+        // Removing a name does not follow it, whatever the panel put there.
+        match std::fs::remove_file(paths::PANEL_SIGN_OUTS) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", paths::PANEL_SIGN_OUTS)),
+            _ => {}
+        }
+        new_sign_outs_record()?;
     }
     // A directory per site, so uploading means filling it in. Existing ones are left as they are.
     for (_, route) in web::routes(cfg).iter() {
@@ -1277,6 +1301,33 @@ fn web_dirs(cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The panel's record of sign-outs, read without following a link.
+fn sign_outs_record() -> Result<std::collections::HashMap<String, u64>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = paths::PANEL_SIGN_OUTS;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("not a file".into());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 1 << 20), &mut bytes).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// An empty record of sign-outs, the panel's. Its folder is the panel's to
+/// write, so root creates the file new, never through a name already there,
+/// and hands it over by the open file.
+fn new_sign_outs_record() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = paths::PANEL_SIGN_OUTS;
+    let failed = |e: std::io::Error| format!("{path}: {e}");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(failed)?;
+    std::io::Write::write_all(&mut file, b"{}").map_err(failed)?;
+    let (uid, gid) = (system::uid(paths::PANEL_USER)?, system::gid(paths::PANEL_USER)?);
+    std::os::unix::fs::fchown(&file, Some(uid), Some(gid)).map_err(failed)
 }
 
 /// What a server still running `posthold serve` needs for nginx to take its
@@ -2094,6 +2145,16 @@ fn check_panel(cfg: &Config, s: &Stalwart, r: &mut Report) {
         }
     }
     r.check(std::path::Path::new(paths::PANEL_KEY).exists(), "panel", "cookie key present");
+    match sign_outs_record() {
+        Ok(_) => r.check(true, "panel", "record of sign-outs readable"),
+        Err(e) => r
+            .check(false, "panel", format!("record of sign-outs {}: {e}", paths::PANEL_SIGN_OUTS))
+            .help(
+                "Nobody can sign in to the panel",
+                "The panel refuses every session while it cannot read who signed out. `posthold apply` makes a new record and a new key, which signs everyone out.",
+            )
+            .fix(Fix::run("posthold apply")),
+    };
     let enabled = system::run("systemctl", &["is-enabled", "--quiet", "posthold-queue.path"]).is_ok();
     let active = system::run("systemctl", &["is-active", "--quiet", "posthold-queue.path"]).is_ok();
     r.check(
@@ -2584,7 +2645,7 @@ mod tests {
             "SupplementaryGroups=www-data",
             "RuntimeDirectory=posthold",
             "CapabilityBoundingSet=",
-            "BindPaths=/var/lib/posthold/panel/queue",
+            "BindPaths=/var/lib/posthold/panel/queue /var/lib/posthold/panel/sessions",
         ] {
             assert!(lines.contains(&want), "{want} missing from:\n{unit}");
         }
@@ -2601,10 +2662,10 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_owns_only_the_queue_and_reads_no_key() {
+    fn the_panel_owns_only_the_queue_and_its_sign_outs_and_reads_no_key() {
         let files = panel_files();
         let owned: Vec<&str> = files.iter().filter(|(_, _, o)| o.0 != "root").map(|(f, _, _)| f.as_str()).collect();
-        assert_eq!(owned, [paths::PANEL_QUEUE]);
+        assert_eq!(owned, [paths::PANEL_QUEUE, paths::PANEL_SESSIONS]);
         // Nothing it reads is writable by its group or by anyone.
         assert!(files.iter().all(|(_, mode, _)| mode & 0o022 == 0));
         // Certificates' keys, wherever they are, are root's alone.
