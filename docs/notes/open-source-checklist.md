@@ -145,9 +145,12 @@ not in this repository.
   with umask permissions before `chmod`, with a predictable name and no
   fsync. `OpenOptions::mode(mode).create_new(true)` with `O_NOFOLLOW`,
   `std::os::unix::fs::chown`, `sync_all`, then rename.
-- [ ] **Authorization by error text** (`src/stalwart.rs:83-90`):
+- [x] **Authorization by error text** (`src/stalwart.rs:83-90`):
   `is_admin` matches `"JMAP error"` / `"status code 403"`. A typed
   `StalwartError` so a reworded message can't change who signs in.
+  Done: a typed `CallError` (Denied, Method, Other) from one `try_call`;
+  `is_admin` and `wait_ready` match on it. It already failed closed: only a
+  successful read counted as admin.
 - [ ] Nits:
   - [ ] Strip control characters from Stalwart's `error` parameter before
     it reaches the page and the journal (`src/panel/http.rs:403`).
