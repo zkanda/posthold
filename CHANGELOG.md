@@ -16,6 +16,7 @@ request renames that section to the new version.
 - DNS records you removed no longer come back after Knot restarts. Debian's Knot 3.4 could lose a removal once more than 20 changes had piled up. `posthold check` warns when Knot still holds removals from older releases that a restart could undo; don't restart Knot while it does.
 - When Knot can't be read, `apply` stops with the error instead of forgetting custom records it should remove, and `check` says the records could not be checked instead of listing them as missing.
 - A damaged custom-records.json stops `apply` with an error instead of being taken as empty.
+- `posthold apply` sets a Stalwart listener's protocol back when it was changed, instead of restarting Stalwart on every run without fixing it.
 
 ### Changed
 - `posthold serve` now runs as its own unprivileged user, `posthold-web`, instead of root. The first `posthold apply` after upgrading creates the user and restarts the web server. Website files must be readable by everyone (mode 0644); files only root can read are no longer served.

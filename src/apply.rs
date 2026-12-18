@@ -56,19 +56,18 @@ const LISTENERS: [Listener; 5] = [
 /// leaves them at their defaults and never writes them.
 const ENTERPRISE_FIELDS: [&str; 3] = ["memberTenantId", "directoryId", "allowScimProvisioning"];
 
-/// The bind and PROXY networks `apply` writes to a listener Posthold keeps.
+/// What `apply` writes to a listener Posthold keeps: its protocol, bind and
+/// the networks it takes PROXY headers from.
 fn listener_patch(want: &Listener) -> serde_json::Value {
     let addr: SocketAddr = want.bind.parse().expect("valid address");
     let proxy = want.proxy_from.map_or(json!({}), |ip| json!({ ip: true }));
-    json!({ "bind": { addr.to_string(): true }, "overrideProxyTrustedNetworks": proxy })
+    json!({ "protocol": want.protocol, "bind": { addr.to_string(): true }, "overrideProxyTrustedNetworks": proxy })
 }
 
-/// Whether a listener is as Posthold keeps it: protocol, bind and PROXY networks.
+/// Whether a listener is as Posthold keeps it: [`listener_patch`] would change nothing.
 fn listener_matches(want: &Listener, have: &NetworkListener) -> bool {
-    let patch = listener_patch(want);
-    have.protocol == want.protocol
-        && serde_json::to_value(&have.bind).ok().as_ref() == Some(&patch["bind"])
-        && serde_json::to_value(&have.override_proxy_trusted_networks).ok().as_ref() == Some(&patch["overrideProxyTrustedNetworks"])
+    let (Ok(have), serde_json::Value::Object(patch)) = (serde_json::to_value(have), listener_patch(want)) else { return false };
+    patch.iter().all(|(k, v)| have.get(k) == Some(v))
 }
 
 /// How Stalwart's listeners differ from [`LISTENERS`], by name.
@@ -224,6 +223,11 @@ const POSTMASTER: &str = "postmaster";
 /// Services Stalwart advertises (SRV records, autoconfig) that Posthold does not
 /// serve: their listeners are removed and the firewall drops their ports.
 const UNSERVED: [ServiceProtocol; 2] = [ServiceProtocol::Pop3, ServiceProtocol::Managesieve];
+
+/// A listener protocol as Stalwart names it, such as `smtp`.
+fn listener_protocol(p: NetworkListenerProtocol) -> String {
+    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
 
 fn service_name(p: ServiceProtocol) -> String {
     serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
@@ -965,6 +969,9 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
                 if !listener_matches(want, &l.value) {
                     let addr: SocketAddr = want.bind.parse().expect("valid address");
                     s.update("NetworkListener", &l.id, listener_patch(want))?;
+                    if l.value.protocol != want.protocol {
+                        println!("stalwart: listener {} speaks {} again", l.value.name, listener_protocol(want.protocol));
+                    }
                     match want.proxy_from {
                         Some(ip) => {
                             println!("stalwart: listener {} bound to {addr}, behind posthold serve (PROXY headers from {ip})", l.value.name)
@@ -2491,6 +2498,17 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
                 missing: vec!["imaps"]
             }
         );
+    }
+
+    #[test]
+    fn listener_patch_writes_the_protocol_it_compares() {
+        let want = LISTENERS.iter().find(|l| l.name == "http").unwrap();
+        assert_eq!(listener_patch(want)["protocol"], json!(listener_protocol(NetworkListenerProtocol::Http)));
+        assert_eq!(listener_protocol(NetworkListenerProtocol::Smtp), "smtp");
+        let mut have = listener(want.name, NetworkListenerProtocol::Smtp, want.bind, want.proxy_from);
+        assert!(!listener_matches(want, &have));
+        have.protocol = want.protocol;
+        assert!(listener_matches(want, &have));
     }
 
     #[test]
