@@ -86,7 +86,7 @@ sets up are tested end to end in a Debian 13 test bed. Expect changes between re
 and read the release notes before upgrading. See the
 [known limitations](docs/guide.md#known-limitations).
 
-Missing something you rely on? [Open an issue](https://github.com/zkanda/posthold/issues).
+Missing something you rely on, or found a bug? [Open an issue](https://github.com/zkanda/posthold/issues).
 
 ## Documentation
 
