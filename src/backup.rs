@@ -411,6 +411,13 @@ fn stage(cfg: &Config) -> Result<()> {
         let name = Path::new(file).file_name().unwrap_or_default();
         std::fs::copy(file, Path::new(paths::STAGED_POSTHOLD).join(name)).map_err(|e| format!("{file}: {e}"))?;
     }
+    // Challenge values that could not be removed above are in the zones just
+    // taken: their record goes with them, so the restored server removes them.
+    if Path::new(paths::ACME_CHALLENGES).exists() {
+        let name = Path::new(paths::ACME_CHALLENGES).file_name().unwrap_or_default();
+        std::fs::copy(paths::ACME_CHALLENGES, Path::new(paths::STAGED_POSTHOLD).join(name))
+            .map_err(|e| format!("{}: {e}", paths::ACME_CHALLENGES))?;
+    }
     // The websites, as uploaded. Certificates are not kept: a restored server orders its own.
     if Path::new(paths::WWW_DIR).is_dir() {
         system::run("cp", &["-a", paths::WWW_DIR, paths::STAGED_WWW])?;
@@ -653,6 +660,10 @@ pub fn restore() -> Result<()> {
         let name = Path::new(file).file_name().unwrap_or_default().to_string_lossy().to_string();
         let text = std::fs::read_to_string(from(&name)).map_err(|e| format!("{name} in the backup: {e}"))?;
         system::write_file(file, &text, mode, ROOT)?;
+    }
+    let challenges = Path::new(paths::ACME_CHALLENGES).file_name().unwrap_or_default().to_string_lossy().to_string();
+    if let Ok(text) = std::fs::read_to_string(from(&challenges)) {
+        system::write_file(paths::ACME_CHALLENGES, &text, 0o600, ROOT)?;
     }
     let text = std::fs::read_to_string(from("posthold.toml")).map_err(|e| format!("posthold.toml in the backup: {e}"))?;
     let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("posthold.toml in the backup: {e}"))?;

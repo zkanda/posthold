@@ -172,7 +172,7 @@ Knot is authoritative for every hosted domain, and no one edits zone files. Post
 
 | Writer | Channel | Record types | Records |
 | --- | --- | --- | --- |
-| Posthold | Control socket | SOA, NS, A, AAAA, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname, the panel (A, and AAAA with `ipv6`); CAA; its own `_acme-challenge` TXT values while a website certificate is ordered, one value at a time, so Stalwart's at the same name stay. Each value is recorded in `/var/lib/posthold/acme-challenges.json` before it is added, and an interrupted order's values are removed by the next `renew`, and by `backup` before it takes the zones. Only entries naming an `_acme-challenge` name in their zone are acted on |
+| Posthold | Control socket | SOA, NS, A, AAAA, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname, the panel (A, and AAAA with `ipv6`); CAA; its own `_acme-challenge` TXT values while a website certificate is ordered, one value at a time, so Stalwart's at the same name stay. Each value is recorded in `/var/lib/posthold/acme-challenges.json` before it is added, and an interrupted order's values are removed by the next `renew`, and by `backup` before it takes the zones; any it cannot remove are backed up with their record, which `restore` puts back. Only entries naming an `_acme-challenge` name in their zone are acted on |
 | Posthold, from `[[record]]` | Control socket, one value at a time | A, AAAA, CNAME, TXT, MX, SRV | The operator's custom records; see below |
 | Stalwart | RFC 2136, TSIG key `stalwart` | MX, TXT, CNAME, SRV, TLSA | MX, SPF, DKIM (RSA and Ed25519), DMARC, TLS-RPT, MTA-STS, `autoconfig`, `autodiscover`, client-setup TXT, SRV, TLSA |
 | Knot | Itself | DNSKEY, RRSIG, NSEC3, CDS, CDNSKEY | DNSSEC |
