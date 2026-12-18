@@ -15,23 +15,34 @@ pub type Result<T> = std::result::Result<T, String>;
 /// the process exits or `exec`s (the file is opened close-on-exec).
 pub struct Lock(#[allow(dead_code)] std::fs::File);
 
-/// Takes `paths::LOCK`, waiting for the command that holds it. A command
-/// that waited through an upgrade would go on with the old release's code
-/// and could undo part of it, such as putting the old Stalwart back: it stops
-/// instead, and asks to be run again.
+/// Takes `paths::LOCK`, waiting for the command that holds it. Then, if
+/// this process runs the installed binary, it checks that the binary was not
+/// replaced since it started: an upgrade meanwhile would leave it running the
+/// old release's code, which could undo part of the new one, such as the
+/// Stalwart version. It stops instead, and asks to be run again. `install`
+/// from a downloaded binary is not the installed one, and goes on.
 pub fn lock() -> Result<Lock> {
-    use std::os::unix::fs::MetadataExt;
-    let installed = || std::fs::metadata(crate::paths::POSTHOLD_BIN).ok().map(|m| (m.dev(), m.ino()));
-    let before = installed();
-    let mut waited = false;
-    let lock = lock_at(crate::paths::LOCK, || {
-        waited = true;
-        eprintln!("posthold: waiting for another posthold command to finish");
-    })?;
-    if waited && installed() != before {
-        return Err("posthold was upgraded while this command waited; run it again, so the new release does it".into());
+    let lock = lock_at(crate::paths::LOCK, || eprintln!("posthold: waiting for another posthold command to finish"))?;
+    if running_an_old_release() {
+        return Err("posthold was upgraded since this command started; run it again, so the new release does it".into());
     }
     Ok(lock)
+}
+
+/// Whether this process runs `/usr/local/bin/posthold` as it was before
+/// another file took that name.
+fn running_an_old_release() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let running = std::fs::read_link("/proc/self/exe").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // The kernel adds " (deleted)" once the file it ran is replaced.
+    if running.trim_end_matches(" (deleted)") != crate::paths::POSTHOLD_BIN {
+        return false;
+    }
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    match (std::fs::metadata("/proc/self/exe"), std::fs::metadata(crate::paths::POSTHOLD_BIN)) {
+        (Ok(running), Ok(installed)) => id(running) != id(installed),
+        _ => false,
+    }
 }
 
 fn lock_at(path: &str, waiting: impl FnOnce()) -> Result<Lock> {
