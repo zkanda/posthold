@@ -193,10 +193,12 @@ not in this repository.
   `stalwart()` 153). One file per owned resource with `apply` and `check`
   side by side, so a missing check shows in review. `apply` and `check`
   become loops over that list.
-- [ ] **One renderer for systemd units** built from `paths::*`: today unit
+- [x] **One renderer for systemd units** built from `paths::*`: today unit
   texts hard-code `/usr/local/bin/posthold` and the queue path
   (`apply.rs:60-116`, `839-913`). Unit names as constants with
   `unit_active` / `unit_enabled` helpers (17 repeated literals).
+  Done: `src/units.rs` renders every unit from `paths::*`, byte for byte
+  as before, and holds their names with `is_active` / `is_enabled`.
 - [ ] **Break module cycles**: `apply ↔ install`, `apply ↔ backup`,
   `apply ↔ records`, `config → records → apply → config`, `panel → apply`,
   `apply → panel`. Move `own_records`, `caa_records` and `Rrset` out of
