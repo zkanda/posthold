@@ -283,7 +283,7 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
             let value = challenge.key_authorization().dns_value();
             let left = Challenge { zone: zone.clone(), owner: owner.clone(), value: value.clone() };
             // Recorded before it is added, so an interruption leaves it findable.
-            let mut pending = pending();
+            let mut pending = pending()?;
             pending.push(left);
             save_pending(&pending)?;
             Knot.add_txt(zone, &owner, 60, &value)?;
@@ -305,9 +305,11 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
     for (owner, value) in records {
         match Knot.remove_txt(zone, &owner, &value) {
             Ok(_) => {
-                let mut pending = pending();
-                pending.retain(|c| !(c.zone == *zone && c.owner == owner && c.value == value));
-                if let Err(e) = save_pending(&pending) {
+                let saved = pending().and_then(|mut pending| {
+                    pending.retain(|c| !(c.zone == *zone && c.owner == owner && c.value == value));
+                    save_pending(&pending)
+                });
+                if let Err(e) = saved {
                     println!("acme: {e}");
                 }
             }
@@ -361,15 +363,15 @@ struct Challenge {
     value: String,
 }
 
-/// The values not removed yet. A missing file means none; an unreadable one
-/// is reported and read as none, since the values are only ever Posthold's.
-fn pending() -> Vec<Challenge> {
-    match std::fs::read(paths::ACME_CHALLENGES) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            println!("acme: {}: {e}; leftover challenge values are not removed", paths::ACME_CHALLENGES);
-            Vec::new()
-        }),
-        Err(_) => Vec::new(),
+/// The values not removed yet. A missing file means none. An unreadable
+/// one is an error, and is left as it is: it may be the only note of values
+/// to remove.
+fn pending() -> Result<Vec<Challenge>> {
+    let path = paths::ACME_CHALLENGES;
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{path}: {e}")),
     }
 }
 
@@ -381,7 +383,10 @@ fn save_pending(pending: &[Challenge]) -> Result<()> {
 /// Removes the values an interrupted run left, before new orders add theirs.
 /// Only values Posthold recorded go; another writer's at the same name stay.
 fn remove_leftovers() {
-    let pending = pending();
+    let pending = match pending() {
+        Ok(p) => p,
+        Err(e) => return println!("acme: {e}; leftover challenge values are not removed"),
+    };
     if pending.is_empty() {
         return;
     }
