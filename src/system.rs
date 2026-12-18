@@ -54,7 +54,11 @@ fn lock_at(path: &str, waiting: impl FnOnce()) -> Result<Lock> {
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
-        .map_err(|e| format!("{path}: {e}"))?;
+        .map_err(|e| match e.kind() {
+            // The commands that lock all change the server: say what fixes it.
+            std::io::ErrorKind::PermissionDenied => "run posthold as root".to_string(),
+            _ => format!("{path}: {e}"),
+        })?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {}
         Err(rustix::io::Errno::WOULDBLOCK) => {
