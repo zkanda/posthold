@@ -1,7 +1,8 @@
 //! A minimal DNS client. Install's network checks run before any package is
 //! installed: PTR and MX lookups over UDP through /etc/resolv.conf. `check`
-//! asks Knot directly over UDP and TCP, and blocklists at their own
-//! nameservers (`a_at`).
+//! asks Knot directly over UDP and TCP, blocklists at their own nameservers
+//! (`a_at`), and each zone's parent at its own servers (`referral`, `ds_at`),
+//! since a resolver would answer from the child.
 
 use std::{
     fmt,
@@ -17,6 +18,7 @@ pub const SOA: u16 = 6;
 const NS: u16 = 2;
 const PTR: u16 = 12;
 const MX: u16 = 15;
+const DS: u16 = 43;
 
 /// The names in the PTR records of `ip`; empty if it has none.
 pub fn ptr(ip: IpAddr) -> Result<Vec<String>> {
@@ -69,6 +71,143 @@ pub fn a_at(server: Ipv4Addr, name: &str) -> Result<Vec<Ipv4Addr>> {
 /// The nameservers `domain` is delegated to, lowercase, as resolvers see them.
 pub fn ns(domain: &str) -> Result<Vec<String>> {
     Ok(query(domain, NS)?.into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect())
+}
+
+/// What a parent zone's server says about a child zone: the nameservers it
+/// delegates to and the glue addresses it hands out with them.
+#[derive(Debug, Default, PartialEq)]
+pub struct Referral {
+    /// Lowercase, sorted.
+    pub ns: Vec<String>,
+    /// `(nameserver, address)`, sorted.
+    pub glue: Vec<(String, Ipv4Addr)>,
+}
+
+/// The servers of `zone`'s parent: the nearest ancestor with NS records, as
+/// resolvers see it, and its nameservers' IPv4 addresses.
+pub fn parent_servers(zone: &str) -> Result<(String, Vec<Ipv4Addr>)> {
+    let mut name = zone.trim_end_matches('.');
+    while let Some((_, parent)) = name.split_once('.') {
+        name = parent;
+        let ns = ns(name)?;
+        if ns.is_empty() {
+            continue;
+        }
+        let mut addrs: Vec<Ipv4Addr> = ns.iter().filter_map(|n| a(n).ok()).flatten().collect();
+        addrs.sort();
+        addrs.dedup();
+        if addrs.is_empty() {
+            return Err(format!("no address for {name}'s nameservers ({})", ns.join(", ")));
+        }
+        return Ok((name.to_string(), addrs));
+    }
+    Err(format!("no parent zone found for {zone}"))
+}
+
+/// The delegation of `zone` as the parent's server `server` holds it, asked
+/// without recursion.
+pub fn referral(server: Ipv4Addr, zone: &str) -> Result<Referral> {
+    let zone = zone.trim_end_matches('.').to_ascii_lowercase();
+    parse_referral(&ask_direct(server, &zone, NS)?, &zone)
+}
+
+fn parse_referral(reply: &[u8], zone: &str) -> Result<Referral> {
+    let [answer, authority, additional] = sections(reply)?;
+    let mut ns: Vec<String> = answer
+        .iter()
+        .chain(&authority)
+        .filter(|r| r.rtype == NS && r.owner == zone)
+        .map(|r| read_name(reply, r.rdata))
+        .collect::<Result<_>>()?;
+    ns.sort();
+    ns.dedup();
+    let mut glue: Vec<(String, Ipv4Addr)> = additional
+        .iter()
+        .filter(|r| r.rtype == A && r.len == 4 && ns.contains(&r.owner))
+        .filter_map(|r| reply.get(r.rdata..r.rdata + 4).map(|b| (r.owner.clone(), Ipv4Addr::new(b[0], b[1], b[2], b[3]))))
+        .collect();
+    glue.sort();
+    glue.dedup();
+    Ok(Referral { ns, glue })
+}
+
+/// The DS records the parent's server `server` holds for `zone`, each as
+/// `key-tag algorithm digest-type DIGEST`, the digest in uppercase hex.
+pub fn ds_at(server: Ipv4Addr, zone: &str) -> Result<Vec<String>> {
+    let zone = zone.trim_end_matches('.').to_ascii_lowercase();
+    parse_ds(&ask_direct(server, &zone, DS)?, &zone)
+}
+
+fn parse_ds(reply: &[u8], zone: &str) -> Result<Vec<String>> {
+    let [answer, _, _] = sections(reply)?;
+    let mut out: Vec<String> = answer
+        .iter()
+        .filter(|r| r.rtype == DS && r.owner == zone && r.len > 4)
+        .map(|r| {
+            let d = &reply[r.rdata..r.rdata + r.len];
+            let digest: String = d[4..].iter().map(|b| format!("{b:02X}")).collect();
+            format!("{} {} {} {digest}", u16::from_be_bytes([d[0], d[1]]), d[2], d[3])
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+/// Asks `server` directly, without recursion: over UDP, then over TCP when
+/// the reply is truncated.
+fn ask_direct(server: Ipv4Addr, name: &str, qtype: u16) -> Result<Vec<u8>> {
+    let id = random_id()?;
+    let mut packet = encode(id, name, qtype);
+    packet[2] = 0; // no recursion
+    let server = SocketAddr::new(server.into(), 53);
+    let mut reply = ask(&server, &packet).map_err(|e| format!("{server}: {}", describe(&e)))?;
+    if be16(&reply, 2)? & 0x0200 != 0 {
+        reply = ask_tcp(&server, &packet).map_err(|e| format!("{server}: {}", describe(&e)))?;
+    }
+    if reply.get(..2) != Some(&id.to_be_bytes()[..]) {
+        return Err(format!("{server}: mismatched reply"));
+    }
+    Ok(reply)
+}
+
+/// One record of a reply: its owner, type, and where its rdata is.
+struct Rr {
+    owner: String,
+    rtype: u16,
+    rdata: usize,
+    len: usize,
+}
+
+/// The answer, authority and additional records of `m`; all empty for NXDOMAIN.
+fn sections(m: &[u8]) -> Result<[Vec<Rr>; 3]> {
+    let flags = be16(m, 2)?;
+    match flags & 0x000f {
+        0 => {}
+        3 => return Ok(Default::default()),
+        rcode => return Err(format!("nameserver answered with rcode {rcode}")),
+    }
+    if flags & 0x0200 != 0 {
+        return Err("truncated reply".into());
+    }
+    let mut i = 12;
+    for _ in 0..be16(m, 4)? {
+        i = skip_name(m, i)? + 4;
+    }
+    let mut out: [Vec<Rr>; 3] = Default::default();
+    for (section, count) in out.iter_mut().zip([be16(m, 6)?, be16(m, 8)?, be16(m, 10)?]) {
+        for _ in 0..count {
+            let owner = read_name(m, i)?;
+            i = skip_name(m, i)?;
+            let (rtype, len) = (be16(m, i)?, be16(m, i + 8)? as usize);
+            let rdata = i + 10;
+            if m.len() < rdata + len {
+                return Err("short reply".into());
+            }
+            section.push(Rr { owner, rtype, rdata, len });
+            i = rdata + len;
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -309,6 +448,68 @@ mod tests {
         let q = encode(7, "2.0.0.127.zen.spamhaus.org", A);
         let m = reply(&q, 0, &[(A, vec![127, 0, 0, 2]), (A, vec![127, 0, 0, 10])]);
         assert_eq!(parse(&m, A).unwrap(), vec![(0, "127.0.0.2".to_string()), (0, "127.0.0.10".to_string())]);
+    }
+
+    /// A message with `answer`, `authority` and `additional` records, each
+    /// `(owner, type, rdata)`, owners written out in full.
+    fn message(q: &[u8], sections: [&[(&str, u16, Vec<u8>)]; 3]) -> Vec<u8> {
+        let mut m = q.to_vec();
+        m[2] = 0x84;
+        m[3] = 0x00;
+        for (k, s) in sections.iter().enumerate() {
+            m[6 + 2 * k..8 + 2 * k].copy_from_slice(&(s.len() as u16).to_be_bytes());
+        }
+        for s in sections {
+            for (owner, rtype, rdata) in s {
+                for label in owner.split('.') {
+                    m.push(label.len() as u8);
+                    m.extend(label.as_bytes());
+                }
+                m.push(0);
+                m.extend(rtype.to_be_bytes());
+                m.extend([0, 1, 0, 0, 0x0e, 0x10]);
+                m.extend((rdata.len() as u16).to_be_bytes());
+                m.extend(rdata);
+            }
+        }
+        m
+    }
+
+    fn wire(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn a_referral_with_glue() {
+        let q = encode(7, "example.org", NS);
+        let m = message(
+            &q,
+            [
+                &[],
+                &[("example.org", NS, wire("ns2.Mail.example.org")), ("example.org", NS, wire("ns1.mail.example.org"))],
+                &[("ns1.mail.example.org", A, vec![192, 0, 2, 1]), ("other.example", A, vec![192, 0, 2, 9])],
+            ],
+        );
+        let got = parse_referral(&m, "example.org").unwrap();
+        assert_eq!(got.ns, ["ns1.mail.example.org", "ns2.mail.example.org"]);
+        // Only the glue for the zone's own nameservers.
+        assert_eq!(got.glue, [("ns1.mail.example.org".to_string(), Ipv4Addr::new(192, 0, 2, 1))]);
+        assert_eq!(parse_referral(&m, "example.net").unwrap(), Referral::default());
+    }
+
+    #[test]
+    fn ds_digest_in_hex() {
+        let q = encode(7, "example.org", DS);
+        let m = message(&q, [&[("example.org", DS, vec![0x5a, 0x5b, 13, 2, 0xab, 0x01])], &[], &[]]);
+        assert_eq!(parse_ds(&m, "example.org").unwrap(), ["23131 13 2 AB01"]);
+        let none = message(&q, [&[], &[], &[]]);
+        assert!(parse_ds(&none, "example.org").unwrap().is_empty());
     }
 
     #[test]

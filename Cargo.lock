@@ -2816,6 +2816,7 @@ dependencies = [
  "rusqlite",
  "rustic_backend",
  "rustic_core",
+ "rustix",
  "rustls",
  "rustls-native-certs 0.8.5",
  "serde",

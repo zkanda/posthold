@@ -82,12 +82,30 @@ pub(crate) fn preflight() -> Result<()> {
         return Err(format!("Posthold is already installed: edit {} and run `posthold apply`", paths::CONFIG));
     }
     println!("Checking that this server can reach port 25 on other mail servers...");
-    outbound_smtp()
+    match outbound_smtp() {
+        Smtp::Reachable => Ok(()),
+        Smtp::Unchecked(errors) => Err(format!("cannot look up other mail servers; check this server's DNS:\n  {}", errors.join("\n  "))),
+        Smtp::Blocked(tried) => Err(format!(
+            "this server cannot reach port 25 on other mail servers, so it cannot send mail:\n  {}\n\
+             Many hosting providers block outbound port 25 by default. Ask yours to lift the block, then run `posthold install` again.",
+            tried.join("\n  ")
+        )),
+    }
+}
+
+/// Whether this server can open SMTP connections to the outside.
+pub(crate) enum Smtp {
+    Reachable,
+    /// No mail server answered: each `host: error`.
+    Blocked(Vec<String>),
+    /// No mail server could be looked up: each `domain: error`.
+    Unchecked(Vec<String>),
 }
 
 /// Sending mail needs outbound port 25, which many hosting providers block.
-/// Passes if one large provider's mail server greets us.
-fn outbound_smtp() -> Result<()> {
+/// Reachable if one large provider's mail server greets us. Install and
+/// `check` both ask this.
+pub(crate) fn outbound_smtp() -> Smtp {
     let (mut tried, mut lookup_errors) = (Vec::new(), Vec::new());
     for domain in ["gmail.com", "outlook.com"] {
         let hosts = match dns::mx(domain) {
@@ -99,19 +117,12 @@ fn outbound_smtp() -> Result<()> {
         };
         for host in hosts.into_iter().take(2) {
             match smtp_greeting(&host) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Smtp::Reachable,
                 Err(e) => tried.push(format!("{host}: {e}")),
             }
         }
     }
-    if tried.is_empty() {
-        return Err(format!("cannot look up other mail servers; check this server's DNS:\n  {}", lookup_errors.join("\n  ")));
-    }
-    Err(format!(
-        "this server cannot reach port 25 on other mail servers, so it cannot send mail:\n  {}\n\
-         Many hosting providers block outbound port 25 by default. Ask yours to lift the block, then run `posthold install` again.",
-        tried.join("\n  ")
-    ))
+    if tried.is_empty() { Smtp::Unchecked(lookup_errors) } else { Smtp::Blocked(tried) }
 }
 
 fn smtp_greeting(host: &str) -> Result<()> {
@@ -222,24 +233,44 @@ pub(crate) fn ask_ipv6(detected: Option<PublicIpv6>) -> Result<Option<PublicIpv6
     }
 }
 
+/// The reverse DNS (PTR) of the server's address, against its hostname.
+pub(crate) enum ReverseDns {
+    Matches,
+    Missing,
+    /// The names it has instead.
+    Other(Vec<String>),
+    /// The lookup failed.
+    Unchecked(String),
+}
+
 /// Many receivers reject mail from an address whose PTR record is missing or
-/// names another host; Gmail refuses all IPv6 mail without one. Only the
-/// hosting provider can set it, so this reports.
+/// names another host; Gmail refuses all IPv6 mail without one. Install and
+/// `check` both ask this.
+pub(crate) fn reverse_dns_of(cfg: &Config, ip: IpAddr) -> ReverseDns {
+    match dns::ptr(ip) {
+        Ok(names) if names.iter().any(|n| n == cfg.hostname.as_str()) => ReverseDns::Matches,
+        Ok(names) if names.is_empty() => ReverseDns::Missing,
+        Ok(names) => ReverseDns::Other(names),
+        Err(e) => ReverseDns::Unchecked(e),
+    }
+}
+
+/// Only the hosting provider can set the PTR record, so install reports it.
 fn reverse_dns(cfg: &Config) {
     let host = &cfg.hostname;
     let addrs: Vec<IpAddr> = [Some(IpAddr::V4(cfg.ipv4.addr())), cfg.ipv6.map(|ip| IpAddr::V6(ip.addr()))].into_iter().flatten().collect();
     for ip in addrs {
-        match dns::ptr(ip) {
-            Ok(names) if names.iter().any(|n| n == host.as_str()) => println!("\nReverse DNS: {ip} -> {host}"),
-            Ok(names) if names.is_empty() => {
+        match reverse_dns_of(cfg, ip) {
+            ReverseDns::Matches => println!("\nReverse DNS: {ip} -> {host}"),
+            ReverseDns::Missing => {
                 println!("\nwarning: {ip} has no reverse DNS (PTR) record; many mail servers will reject its mail.");
                 println!("  Ask your hosting provider to set it to {host}.");
             }
-            Ok(names) => {
+            ReverseDns::Other(names) => {
                 println!("\nwarning: reverse DNS of {ip} is {}, not {host}; many mail servers will reject its mail.", names.join(", "));
                 println!("  Ask your hosting provider to set it to {host}.");
             }
-            Err(e) => println!("\nwarning: could not look up reverse DNS of {ip}: {e}"),
+            ReverseDns::Unchecked(e) => println!("\nwarning: could not look up reverse DNS of {ip}: {e}"),
         }
     }
 }

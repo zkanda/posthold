@@ -20,7 +20,7 @@ posthold.org.
 ```
 posthold install              set up this server; asks five questions
 posthold apply                make the system match /etc/posthold/posthold.toml
-posthold check                report drift, DNS and firewall status
+posthold check                report drift, DNS, delegation, reachability and disk
 posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 posthold backup setup         add an off-site copy in an S3 bucket with object lock
 posthold backup               back up now (the nightly timer runs this)
@@ -40,6 +40,12 @@ addresses, how mail goes out (IPv4 only, or IPv4 then IPv6 with `ipv6`),
 the webmail at `/webmail`, and Stalwart's own
 scheduled backup, which stays off. `apply` puts each back, except a listener
 someone deleted: add that one again in Stalwart's web UI, with the same name.
+
+It also checks what only your
+hosting provider or registrar can fix: the reverse DNS of the server's
+address, that it reaches other mail servers on port 25, each domain's
+nameservers, glue and DS record as the parent zone (`.org`, say) holds them,
+and that the disks holding mail and backups are less than 85% full.
 
 Every night at 04:30, after the backup, `posthold report` runs the checks
 and mails the admin email when the problems differ from the last mail: new
