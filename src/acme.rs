@@ -257,8 +257,12 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
         Ok((chain, key))
     }
     .await;
+    // The order's own result is what counts; a challenge left behind is
+    // replaced by the next order's `set_txt`.
     for owner in records {
-        let _ = Knot.remove(zone, &owner, "TXT");
+        if let Err(e) = Knot.remove(zone, &owner, "TXT") {
+            println!("acme: {owner} TXT not removed: {e}");
+        }
     }
     result
 }

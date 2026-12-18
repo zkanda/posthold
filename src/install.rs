@@ -445,8 +445,9 @@ fn handoff(cfg: &Config) -> Result<()> {
     println!("  Keep {}: its keys must match the DS record.", paths::KNOT_STORAGE);
     for zone in cfg.zones() {
         match Knot.ds(zone) {
-            Some(ds) => println!("    {zone}: {ds}"),
-            None => println!("    {zone}: not ready yet; `posthold check` prints it"),
+            Ok(Some(ds)) => println!("    {zone}: {ds}"),
+            Ok(None) => println!("    {zone}: not ready yet; `posthold check` prints it"),
+            Err(e) => println!("    {zone}: could not read it ({e}); `posthold check` prints it"),
         }
     }
 
