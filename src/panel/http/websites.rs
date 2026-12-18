@@ -1,6 +1,6 @@
 //! The Websites page: per hosted domain, what its site serves, its
 //! certificate and the names it answers, and who answers each name on port
-//! 443. `serve` reads all of it itself: `posthold.toml`, the site folders and
+//! 443. The panel reads all of it itself: `posthold.toml`, the site folders and
 //! the certificates are in its read-only view. Why a certificate is missing
 //! comes from the latest check, which knows whether the domain is delegated.
 //! "Retry certificate now" queues [`Request::Renew`]; "Add domain" queues
@@ -78,7 +78,7 @@ struct RouteRow {
     cert_from: &'static str,
 }
 
-/// The certificate of `plan` as `serve` presents it: the stored one, or a
+/// The certificate of `plan` as nginx presents it: the stored one, or a
 /// self-signed one until there is one. `finding` is the latest check's line
 /// about it, which says why one is missing.
 fn cert_state(plan: &CertPlan, stored: Result<Option<CertInfo>, String>, finding: Option<&Finding>, now: i64) -> CertState {
@@ -194,9 +194,10 @@ impl WebsitesPage {
                     registrar: registrar(cfg, &plan.domain, &cert),
                     cert,
                     also,
-                    // Root-owned and readable by all: `serve` runs as root without the
-                    // capability to read other users' files, so `-a`'s owners and modes could hide them.
-                    upload: format!("rsync -rlv --chown=root:root --chmod=D755,F644 ./ root@{}:{}/", cfg.hostname, folder.display()),
+                    // Root-owned and readable by all: nginx's workers run as www-data,
+                    // so `-a`'s owners and modes could hide them. `-L` copies what a link
+                    // points to: nginx serves no symlinks.
+                    upload: format!("rsync -rLv --chown=root:root --chmod=D755,F644 ./ root@{}:{}/", cfg.hostname, folder.display()),
                     folder: format!("{}/", folder.display()),
                     domain: plan.domain,
                 }
@@ -239,8 +240,8 @@ pub(super) async fn page(State(p): State<Arc<Panel>>, headers: HeaderMap) -> Res
 
 fn load(p: &Panel, user: String, csrf: String) -> Result<WebsitesPage, Response> {
     let cfg = Config::load().map_err(|e| {
-        eprintln!("posthold serve: panel: {e}");
-        message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-serve`.")
+        eprintln!("posthold panel: {e}");
+        message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-panel`.")
     })?;
     let saved = panel::load_status();
     Ok(WebsitesPage::new(
@@ -274,14 +275,14 @@ pub(super) async fn renew(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(
         };
     }
     if let Err(e) = panel::enqueue(&p.queue, &session.user, Request::Renew) {
-        eprintln!("posthold serve: panel: cannot queue a renewal: {e}");
+        eprintln!("posthold panel: cannot queue a renewal: {e}");
         return message(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Not retried",
-            "The request could not be queued; see `journalctl -u posthold-serve`.",
+            "The request could not be queued; see `journalctl -u posthold-panel`.",
         );
     }
-    eprintln!("posthold serve: panel: {} asked to order certificates", session.user);
+    eprintln!("posthold panel: {} asked to order certificates", session.user);
     Redirect::to("/websites").into_response()
 }
 
@@ -310,7 +311,7 @@ pub(super) async fn add(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(fo
     let cfg = match Config::load() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("posthold serve: panel: {e}");
+            eprintln!("posthold panel: {e}");
             return message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-serve`.");
         }
     };
@@ -326,14 +327,14 @@ pub(super) async fn add(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(fo
                 _ => String::new(),
             };
             if let Err(e) = panel::enqueue(&p.queue, &session.user, request) {
-                eprintln!("posthold serve: panel: cannot queue a change: {e}");
+                eprintln!("posthold panel: cannot queue a change: {e}");
                 return message(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Not added",
                     "The request could not be queued; see `journalctl -u posthold-serve`.",
                 );
             }
-            eprintln!("posthold serve: panel: {} asked to add the domain {what}", session.user);
+            eprintln!("posthold panel: {} asked to add the domain {what}", session.user);
             Redirect::to("/websites").into_response()
         }
         (error, _) => {
@@ -371,6 +372,7 @@ mod tests {
             issuer: "Let's Encrypt".into(),
             not_before: now + days_left * DAY - 90 * DAY,
             not_after: now + days_left * DAY,
+            self_signed: false,
         }
     }
 
@@ -424,7 +426,7 @@ mod tests {
         let also: Vec<(&str, &str)> = page.sites[0].also.iter().map(|(n, w)| (n.as_str(), *w)).collect();
         assert_eq!(also, [("admin.example.com", "This panel"), ("www.example.com", "Redirects here")]);
         assert!(
-            page.sites[1].upload.starts_with("rsync -rlv --chown=root:root --chmod=D755,F644 ./ root@mail.example.com:")
+            page.sites[1].upload.starts_with("rsync -rLv --chown=root:root --chmod=D755,F644 ./ root@mail.example.com:")
                 && page.sites[1].upload.ends_with("/example.org/")
         );
         // The mail host, and the names serve answers; not Stalwart's other names.

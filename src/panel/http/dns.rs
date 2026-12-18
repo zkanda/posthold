@@ -291,8 +291,8 @@ impl DnsPage {
 }
 
 fn no_config(e: String) -> Response {
-    eprintln!("posthold serve: panel: {e}");
-    message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-serve`.")
+    eprintln!("posthold panel: {e}");
+    message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-panel`.")
 }
 
 pub(super) async fn page(State(p): State<Arc<Panel>>, headers: HeaderMap, Query(which): Query<Which>) -> Response {
@@ -375,14 +375,14 @@ fn queue(p: &Panel, user: &str, request: Request, zone: &Fqdn) -> Response {
         about(&request).map(|(_, r)| r.to_string()).unwrap_or_default()
     );
     if let Err(e) = panel::enqueue(&p.queue, user, request) {
-        eprintln!("posthold serve: panel: cannot queue a change: {e}");
+        eprintln!("posthold panel: cannot queue a change: {e}");
         return message(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Not changed",
-            "The request could not be queued; see `journalctl -u posthold-serve`.",
+            "The request could not be queued; see `journalctl -u posthold-panel`.",
         );
     }
-    eprintln!("posthold serve: panel: {user} asked for {what}");
+    eprintln!("posthold panel: {user} asked for {what}");
     Redirect::to(&format!("/dns?domain={zone}")).into_response()
 }
 

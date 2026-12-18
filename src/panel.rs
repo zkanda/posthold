@@ -1,10 +1,15 @@
-//! The panel's side that is not HTTP: how it signs in through Stalwart, the
-//! queue of requests it hands to root, and the latest check it shows.
+//! The panel: its HTTP side ([`http`], run by `posthold panel` behind nginx),
+//! how it signs in through Stalwart, the queue of requests it hands to root,
+//! and the latest check it shows.
 //!
-//! `posthold serve` holds no privileges, so the panel changes nothing itself.
-//! It writes a request into [`paths::PANEL_QUEUE`]; a path unit starts
-//! `posthold queue` as root, which runs it and writes the result where the
-//! panel reads it.
+//! `posthold panel` runs as the unprivileged `posthold-web` user, so the
+//! panel changes nothing itself. It writes a request into
+//! [`paths::PANEL_QUEUE`]; a path unit starts `posthold queue` as root,
+//! which runs it and writes the result where the panel reads it.
+
+pub(crate) mod http;
+
+pub use http::run;
 
 use crate::{
     apply,
@@ -187,13 +192,13 @@ pub enum By {
     Panel,
 }
 
-/// Saves a check for the status page. Root's file; `posthold serve` reads it
+/// Saves a check for the status page. Root's file; `posthold panel` reads it
 /// as a member of its group, through a read-only view.
 pub fn save_status(report: Report, by: By) -> Result<()> {
     let status = Status { at: now(), by: Some(by), report };
     let json = serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(paths::PANEL_DIR).map_err(|e| format!("{}: {e}", paths::PANEL_DIR))?;
-    system::write_file(paths::PANEL_STATUS, &json, 0o640, system::SERVE_READS).map(|_| ())
+    system::write_file(paths::PANEL_STATUS, &json, 0o640, system::PANEL_READS).map(|_| ())
 }
 
 /// The latest saved check, if there is one.
@@ -210,7 +215,7 @@ fn save_outcomes(new: Vec<Outcome>) -> Result<()> {
     let mut all: Vec<Outcome> = new.into_iter().rev().chain(load_outcomes()).collect();
     all.truncate(OUTCOMES_KEPT);
     let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    system::write_file(paths::PANEL_RESULTS, &json, 0o640, system::SERVE_READS).map(|_| ())
+    system::write_file(paths::PANEL_RESULTS, &json, 0o640, system::PANEL_READS).map(|_| ())
 }
 
 /// Adds a request to the queue, written whole before it gets its `.json`
@@ -243,7 +248,7 @@ fn read_queued(path: &Path) -> Option<Queued> {
 const TAKEN: &str = "taken";
 
 /// The files in `dir` with this extension, in name order: the order queued.
-/// Plain files only: `posthold serve` owns the queue, and root must not
+/// Plain files only: `posthold panel` owns the queue, and root must not
 /// follow a link or block on a pipe it put there.
 fn with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };

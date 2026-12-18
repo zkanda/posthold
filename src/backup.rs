@@ -196,7 +196,7 @@ pub fn setup(cfg: &Config) -> Result<()> {
     let cfg = Config { backup: Backup { s3: Some(target), ..cfg.backup.clone() }, ..cfg.clone() };
     cfg.save()?;
     apply::system_files(&cfg)?;
-    apply::restart_serve_if_stale()?;
+    apply::restart_panel_if_stale()?;
     println!("\nKeep the bucket's keys with the repository password, outside this server: a restore needs both.\n");
     run(&cfg)
 }
@@ -360,7 +360,7 @@ fn save_run(run: Run) -> Result<()> {
     runs.truncate(RUNS_KEPT);
     let json = serde_json::to_string_pretty(&runs).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(paths::PANEL_DIR).map_err(|e| format!("{}: {e}", paths::PANEL_DIR))?;
-    system::write_file(paths::PANEL_BACKUPS, &json, 0o640, system::SERVE_READS).map(|_| ())
+    system::write_file(paths::PANEL_BACKUPS, &json, 0o640, system::PANEL_READS).map(|_| ())
 }
 
 /// The latest runs, newest first.

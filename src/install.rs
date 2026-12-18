@@ -48,7 +48,7 @@ pub fn install() -> Result<()> {
     bootstrap(&cfg)?;
     step("Configuring Stalwart");
     apply::stalwart(&cfg)?;
-    // Written before the websites: `posthold serve` reads it. Its presence
+    // Written before the websites: nginx.conf and the panel come from it. Its presence
     // marks a finished install, so a failed one can be re-run.
     cfg.save()?;
     step("Websites, and port 443");

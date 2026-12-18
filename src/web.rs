@@ -1,8 +1,8 @@
 //! Port 443: which program answers each hostname.
 //!
 //! [`routes`] is one pure function of `posthold.toml`. `apply` publishes A
-//! records and orders certificates from it, `check` probes it, and
-//! `posthold serve` dispatches connections with it, so the three cannot drift.
+//! records, orders certificates and renders `nginx.conf` from it, and
+//! `check` probes it, so they cannot drift.
 
 use crate::config::{Config, Fqdn};
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ pub const STALWART_LABELS: [&str; 4] = ["autoconfig", "autodiscover", "mta-sts",
 /// What answers one hostname on port 443.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Passed through still encrypted to Stalwart, with a PROXY header.
+    /// Passed through by nginx's `stream`, still encrypted, to Stalwart, with a PROXY header.
     Stalwart,
     /// The website of this hosted domain, from `www/<domain>/`.
     Site(Fqdn),
@@ -35,7 +35,7 @@ impl Route {
     }
 }
 
-/// One certificate `posthold serve` presents: every name it answers under one hosted domain.
+/// One certificate nginx presents: every name it answers under one hosted domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertPlan {
     pub domain: Fqdn,
@@ -86,18 +86,13 @@ impl Routes {
         sni.and_then(|s| Fqdn::try_from(s.to_string()).ok()).and_then(|n| self.0.get(&n)).unwrap_or(&STALWART)
     }
 
-    /// Whether `name` is one this server answers, by any route.
-    pub fn knows(&self, name: &str) -> bool {
-        Fqdn::try_from(name.to_string()).is_ok_and(|n| self.0.contains_key(&n))
-    }
-
     /// Every name and its route, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&Fqdn, &Route)> {
         self.0.iter()
     }
 
-    /// The names `posthold serve` answers itself: each needs an A record and a certificate.
-    pub fn daemon_names(&self) -> impl Iterator<Item = &Fqdn> {
+    /// The names nginx decrypts and answers itself: each needs an A record and a certificate.
+    pub fn decrypted_names(&self) -> impl Iterator<Item = &Fqdn> {
         self.0.iter().filter(|(_, r)| **r != Route::Stalwart).map(|(n, _)| n)
     }
 
@@ -152,13 +147,12 @@ mod tests {
         assert_eq!(r.route(Some("admin.example.org")), &Route::Panel(name("example.org")));
         assert_eq!(r.route(Some("admin.example.net")), &Route::Stalwart);
         assert_eq!(r.panel(), Some(&name("admin.example.org")));
-        let names: Vec<String> = r.daemon_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = r.decrypted_names().map(|n| n.to_string()).collect();
         assert_eq!(names, ["admin.example.org", "example.net", "example.org", "www.example.net", "www.example.org"]);
         let certs = r.certs();
         assert_eq!(certs.len(), 2);
         assert_eq!(certs[1].domain, name("example.org"));
         assert_eq!(certs[1].names, [name("admin.example.org"), name("example.org"), name("www.example.org")]);
-        assert!(r.knows("mail.example.org") && r.knows("www.example.org") && !r.knows("other.example.org"));
     }
 
     #[test]

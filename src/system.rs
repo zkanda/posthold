@@ -31,8 +31,8 @@ pub fn run_visible(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner(pub &'static str, pub &'static str);
 pub const ROOT: Owner = Owner("root", "root");
-/// Root's files that `posthold serve` reads: its group may read them.
-pub const SERVE_READS: Owner = Owner("root", crate::paths::SERVE_USER);
+/// Root's files that `posthold panel` reads: its group may read them.
+pub const PANEL_READS: Owner = Owner("root", crate::paths::PANEL_USER);
 
 /// Writes `contents` atomically with `mode` and `owner`. Returns `true` if the
 /// file changed. A file with the same contents keeps its mode and owner fixed.

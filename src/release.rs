@@ -13,6 +13,12 @@ pub const BULWARK_URL: &str = "https://github.com/bulwarkmail/webmail/releases/d
 /// Debian packages. Their versions follow Debian 13 security updates.
 pub const PACKAGES: [&str; 4] = ["knot", "nftables", "unattended-upgrades", "ca-certificates"];
 
+/// nginx on ports 443 and 80, with `stream` for the passthrough to Stalwart,
+/// and logrotate for Debian's rotation of its logs. `apply` installs them
+/// itself, masking nginx first (see `apply::web`), so install, restore and
+/// an upgrade from `posthold serve` take one path.
+pub const NGINX_PACKAGES: [&str; 3] = ["nginx", "libnginx-mod-stream", "logrotate"];
+
 /// Where Posthold's own releases live: static files on the project's website.
 /// `<base>/latest` holds the newest version; `<base>/<version>/` holds
 /// the binary and its `.sha256`, as the release workflow writes them.

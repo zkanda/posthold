@@ -14,14 +14,18 @@ request renames that section to the new version.
 - Add a domain from the panel's Websites page. It is saved to `posthold.toml` and applied at once, and its card shows the nameservers to set at its registrar.
 
 ### Fixed
-- Browsers no longer get "too many redirects" on a website or the panel. A browser reuses one connection for every name the certificate covers (such as `example.org`, `www.example.org` and `admin.example.org`), and `posthold serve` answered a request for one name as if it were for another. It now tells the browser to open a connection for that name.
+- Browsers no longer get "too many redirects" on a website or the panel. A browser reuses one connection for every name the certificate covers (such as `example.org`, `www.example.org` and `admin.example.org`), and the web server answered a request for one name as if it were for another. nginx now answers each request by the name it asks for.
 - DNS records you removed no longer come back after Knot restarts. Debian's Knot 3.4 could lose a removal once more than 20 changes had piled up. `posthold check` warns when Knot still holds removals from older releases that a restart could undo; don't restart Knot while it does.
 - When Knot can't be read, `apply` stops with the error instead of forgetting custom records it should remove, and `check` says the records could not be checked instead of listing them as missing.
 - A damaged custom-records.json stops `apply` with an error instead of being taken as empty.
 - `posthold apply` sets a Stalwart listener's protocol back when it was changed, instead of restarting Stalwart on every run without fixing it.
 
 ### Changed
-- `posthold serve` now runs as its own unprivileged user, `posthold-web`, instead of root. The first `posthold apply` after upgrading creates the user and restarts the web server. Website files must be readable by everyone (mode 0644); files only root can read are no longer served.
+- nginx (Debian's package) now serves ports 443 and 80, in place of `posthold serve`: it passes mail names through to Stalwart still encrypted, serves the websites and redirects, and sends the panel's name to the panel. The first `posthold apply` after upgrading installs nginx, writes `/etc/nginx/nginx.conf`, stops `posthold serve` and removes its unit; websites and webmail are down for about a second. Don't edit `nginx.conf`: `apply` overwrites it and `check` reports changes. nginx gets Debian's security updates.
+- Logs for the websites, redirects and the panel are in `/var/log/nginx/access.log`, and one line per connection on port 443 (Stalwart's included) in `/var/log/nginx/stream.log`, rotated daily and kept for 14 days.
+- The panel is now its own service, `posthold-panel`, running as the unprivileged user `posthold-web` with no capabilities, behind nginx on a local socket. It can no longer read the websites' certificate keys, which are root's alone.
+- Website files must be readable by everyone (mode 0644, folders 0755): nginx's workers run as `www-data`. Symlinks in a site are no longer followed; they answer 403. The panel's upload command copies what a link points to.
+- Automatic security updates keep Posthold's `knot.conf` and `nginx.conf` when a package update ships a new default, instead of skipping that update.
 - Saving `posthold.toml` keeps comments beside a changed value, such as the `domains` line.
 
 ## [0.0.14] - 2026-12-18

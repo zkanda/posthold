@@ -7,7 +7,7 @@
 //!   posthold backup setup         choose the S3 bucket; turns on nightly backups
 //!   posthold backup               take a backup now
 //!   posthold restore              rebuild a fresh server from its backup
-//!   posthold serve                the daemon on ports 443 and 80 (run by systemd)
+//!   posthold panel                the panel, behind nginx on a local socket (run by systemd)
 //!   posthold renew                order website certificates that are missing or due
 //!   posthold report               mail check's problems to admin_email if they changed
 //!   posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
@@ -25,15 +25,16 @@ mod firewall;
 mod install;
 mod knot;
 mod miab;
+mod nginx;
 mod panel;
 mod paths;
+mod probe;
 mod reach;
 mod records;
 mod release;
 mod report;
 mod rustic_s3;
 mod s3;
-mod serve;
 mod stalwart;
 mod system;
 mod upgrade;
@@ -43,7 +44,7 @@ use config::Config;
 use stalwart::Stalwart;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | serve | renew | report | queue | migrate <mail-in-a-box user-data dir> | upgrade | --version";
+const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | panel | renew | report | queue | migrate <mail-in-a-box user-data dir> | upgrade | --version";
 
 fn main() -> ExitCode {
     // Other crates also compile in ring; every TLS client and server here uses aws-lc-rs.
@@ -57,7 +58,7 @@ fn main() -> ExitCode {
         ["backup"] => Config::load().and_then(|c| backup::run(&c)),
         ["backup", "setup"] => Config::load().and_then(|c| backup::setup(&c)),
         ["restore"] => backup::restore(),
-        ["serve"] => serve::run(),
+        ["panel"] => panel::run(),
         ["renew"] => Config::load().and_then(|c| apply::renew(&c)),
         ["report"] => Config::load().and_then(|c| report::run(&c)),
         // Loads posthold.toml itself, after taking the requests.

@@ -2,8 +2,10 @@
 //! that Posthold writes into Knot itself. One certificate per hosted domain
 //! covers its website and `www.` name (see [`web::Routes::certs`]).
 //!
-//! `apply` and the hourly `posthold renew` call [`ensure`]; `posthold serve`
-//! only reads the files.
+//! `apply` and the hourly `posthold renew` call [`ensure`]; nginx serves the
+//! files, and the panel reads the certificates (not the keys) for its
+//! Websites page. Until a domain has one, `apply` writes a self-signed
+//! [`placeholder`] in the same place, so nginx always has a file to load.
 
 use crate::{
     config::{Config, Fqdn},
@@ -33,6 +35,8 @@ pub struct CertInfo {
     pub issuer: String,
     pub not_before: i64,
     pub not_after: i64,
+    /// Its own issuer: the placeholder [`placeholder`] writes, not one from Let's Encrypt.
+    pub self_signed: bool,
 }
 
 impl CertInfo {
@@ -60,14 +64,44 @@ pub fn files(domain: &Fqdn) -> (String, String) {
     (format!("{}/{domain}.crt", paths::CERTS_DIR), format!("{}/{domain}.key", paths::CERTS_DIR))
 }
 
-/// The certificate stored for `domain`, if any.
+/// The certificate issued for `domain`, if any. The self-signed placeholder
+/// counts as none.
 pub fn read(domain: &Fqdn) -> Result<Option<CertInfo>> {
+    Ok(stored(domain)?.filter(|info| !info.self_signed))
+}
+
+/// Whatever certificate is stored for `domain`, the placeholder included.
+fn stored(domain: &Fqdn) -> Result<Option<CertInfo>> {
     let (crt, _) = files(domain);
     match std::fs::read(&crt) {
         Ok(pem) => parse(&pem).map(Some).map_err(|e| format!("{crt}: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{crt}: {e}")),
     }
+}
+
+/// Writes a self-signed certificate for `plan` unless one is stored: an
+/// issued one, or a placeholder that covers every name. nginx refuses to
+/// start without the files it names, and browsers then warn and show the
+/// site. `true` when it wrote one. An unreadable file is replaced.
+pub fn placeholder(plan: &CertPlan) -> Result<bool> {
+    match stored(&plan.domain) {
+        Ok(Some(info)) if !info.self_signed || info.covers(plan) => return Ok(false),
+        _ => {}
+    }
+    let (chain, key) = self_signed(plan)?;
+    store(&plan.domain, &chain, &key)?;
+    Ok(true)
+}
+
+/// A self-signed certificate for every name of `plan`, and its key, PEM.
+fn self_signed(plan: &CertPlan) -> Result<(String, String)> {
+    let mut params =
+        rcgen::CertificateParams::new(plan.names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    params.distinguished_name.push(rcgen::DnType::CommonName, plan.domain.as_str());
+    let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
+    Ok((cert.pem(), key.serialize_pem()))
 }
 
 /// The first certificate of a PEM chain.
@@ -90,7 +124,8 @@ pub(crate) fn parse_der(der: &[u8]) -> Result<CertInfo> {
     let issuer = cert.issuer();
     let issuer = issuer.iter_organization().chain(issuer.iter_common_name()).find_map(|a| a.as_str().ok()).unwrap_or_default().to_string();
     let v = cert.validity();
-    Ok(CertInfo { names, issuer, not_before: v.not_before.timestamp(), not_after: v.not_after.timestamp() })
+    let self_signed = cert.issuer().as_raw() == cert.subject().as_raw();
+    Ok(CertInfo { names, issuer, not_before: v.not_before.timestamp(), not_after: v.not_after.timestamp(), self_signed })
 }
 
 pub fn now() -> i64 {
@@ -297,8 +332,9 @@ fn problem_text(p: &Problem) -> String {
 fn store(domain: &Fqdn, chain: &str, key: &str) -> Result<CertInfo> {
     let info = parse(chain.as_bytes())?;
     let (crt, key_file) = files(domain);
-    system::write_file(&key_file, key, 0o640, system::SERVE_READS)?;
-    system::write_file(&crt, chain, 0o640, system::SERVE_READS)?;
+    // The key for nginx's master process, which runs as root; the chain for the panel too.
+    system::write_file(&key_file, key, 0o600, system::ROOT)?;
+    system::write_file(&crt, chain, 0o640, system::PANEL_READS)?;
     Ok(info)
 }
 
@@ -326,6 +362,17 @@ mod tests {
         };
         assert!(info.covers(&plan(&["example.org", "www.example.org"])));
         assert!(!info.covers(&plan(&["example.org", "shop.example.org"])));
+        assert!(info.self_signed);
         let _: CertInfo = info;
+    }
+
+    #[test]
+    fn the_placeholder_covers_the_plan_and_names_itself() {
+        let name = |s: &str| Fqdn::try_from(s.to_string()).unwrap();
+        let plan = CertPlan { domain: name("example.org"), names: vec![name("example.org"), name("www.example.org")] };
+        let (chain, key) = super::self_signed(&plan).unwrap();
+        let info = parse(chain.as_bytes()).unwrap();
+        assert!(info.covers(&plan) && info.self_signed);
+        assert!(key.contains("PRIVATE KEY"));
     }
 }
