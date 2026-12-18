@@ -133,6 +133,7 @@ impl Request {
 /// settings are saved and applied again, so the file never describes a
 /// server that `apply` could not make.
 fn change_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+    let _lock = system::lock()?;
     let before = Config::load()?;
     let mut cfg = before.clone();
     change(&mut cfg)?;

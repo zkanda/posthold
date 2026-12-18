@@ -11,6 +11,35 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Held while a command changes the server; released when dropped, or when
+/// the process exits or `exec`s (the file is opened close-on-exec).
+pub struct Lock(#[allow(dead_code)] std::fs::File);
+
+/// Takes `paths::LOCK`, waiting for the command that holds it.
+pub fn lock() -> Result<Lock> {
+    lock_at(crate::paths::LOCK, || eprintln!("posthold: waiting for another posthold command to finish"))
+}
+
+fn lock_at(path: &str, waiting: impl FnOnce()) -> Result<Lock> {
+    use rustix::fs::{FlockOperation, flock};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            waiting();
+            flock(&file, FlockOperation::LockExclusive).map_err(|e| format!("{path}: {e}"))?;
+        }
+        Err(e) => return Err(format!("{path}: {e}")),
+    }
+    Ok(Lock(file))
+}
+
 /// Runs a command and returns its stdout; fails with its stderr.
 pub fn run(cmd: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
@@ -217,7 +246,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    use super::{group_id, wait_for};
+    use super::{group_id, lock_at, wait_for};
+
+    #[test]
+    fn a_second_command_waits_for_the_lock() {
+        let dir = std::env::temp_dir().join(format!("posthold-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("posthold.lock").to_string_lossy().into_owned();
+        let first = lock_at(&path, || panic!("nothing holds it yet")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let waited = std::cell::Cell::new(false);
+                let lock = lock_at(&path, || waited.set(true)).unwrap();
+                tx.send(waited.get()).unwrap();
+                drop(lock);
+            })
+        };
+        // Still held: the second one is waiting, not through.
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(first);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "the second command said it was waiting");
+        second.join().unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("link")).unwrap();
+        assert!(lock_at(&dir.join("link").to_string_lossy(), || ()).is_err(), "a link is refused");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn group_id_reads_getent_lines() {

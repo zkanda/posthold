@@ -126,11 +126,14 @@ not in this repository.
   `Panel::session`). Sign-out only clears the cookie; demoting the user in
   Stalwart has no effect for 12 hours. A server-side "not before" epoch
   that sign-out bumps, or re-check admin rights; `__Host-` cookie prefix.
-- [ ] **No lock between mutating commands** (`main.rs`; `apply`, `queue`,
+- [x] **No lock between mutating commands** (`main.rs`; `apply`, `queue`,
   `renew`, `backup`, `backup setup`, `restore`). Concurrent
   read-modify-writes of `posthold.toml` lose a change; a failed `apply`'s
   undo can drop the admin's edit. One `flock` on `/run/posthold.lock`;
   `queue` waits, the rest fail fast with a clear message.
+  Done: every changing command waits, saying so; timers' runs must not
+  fail. `queue` locks per settings change, since it waits on the backup
+  and renew services, which lock themselves.
 - [ ] **The webmail bundle has no pinned hash** (`src/release.rs:11`,
   `apply.rs:757-777`). Stalwart fetches it from a GitHub release asset and
   serves it same-origin with JMAP. Pin and verify a SHA-256 and serve it
