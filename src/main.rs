@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         // Loads posthold.toml itself, after taking the requests.
         ["queue"] => panel::run_queue(),
         ["--help" | "-h" | "help"] => {
-            print!("{HELP}\n");
+            println!("{HELP}");
             Ok(())
         }
         ["--version"] => {
