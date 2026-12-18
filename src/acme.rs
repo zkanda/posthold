@@ -157,6 +157,8 @@ pub fn ensure(cfg: &Config) -> Vec<(Fqdn, Outcome)> {
             Ok(_) => due.push(plan),
         }
     }
+    // Hourly through `renew`, whether or not anything is due.
+    remove_leftovers();
     if due.is_empty() {
         return out;
     }
@@ -279,6 +281,11 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
             let mut challenge = auth.challenge(ChallengeType::Dns01).ok_or("Let's Encrypt offered no DNS-01 challenge")?;
             let owner = format!("_acme-challenge.{}", challenge.identifier());
             let value = challenge.key_authorization().dns_value();
+            let left = Challenge { zone: zone.clone(), owner: owner.clone(), value: value.clone() };
+            // Recorded before it is added, so an interruption leaves it findable.
+            let mut pending = pending();
+            pending.push(left);
+            save_pending(&pending)?;
             Knot.add_txt(zone, &owner, 60, &value)?;
             records.push((owner, value));
             challenge.set_ready().await.map_err(|e| e.to_string())?;
@@ -296,8 +303,15 @@ async fn issue(account: &Account, plan: &CertPlan, zone: &Fqdn) -> Result<(Strin
     // The order's own result is what counts. Only Posthold's own values go:
     // Stalwart may have a challenge of its own at the same name.
     for (owner, value) in records {
-        if let Err(e) = Knot.remove_txt(zone, &owner, &value) {
-            println!("acme: {owner} TXT not removed: {e}");
+        match Knot.remove_txt(zone, &owner, &value) {
+            Ok(_) => {
+                let mut pending = pending();
+                pending.retain(|c| !(c.zone == *zone && c.owner == owner && c.value == value));
+                if let Err(e) = save_pending(&pending) {
+                    println!("acme: {e}");
+                }
+            }
+            Err(e) => println!("acme: {owner} TXT not removed: {e}; the next run tries again"),
         }
     }
     result
@@ -337,6 +351,54 @@ fn store(domain: &Fqdn, chain: &str, key: &str) -> Result<CertInfo> {
     system::write_file(&key_file, key, 0o600, system::ROOT)?;
     system::write_file(&crt, chain, 0o640, system::PANEL_READS)?;
     Ok(info)
+}
+
+/// A challenge value Posthold put in a zone; see [`paths::ACME_CHALLENGES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Challenge {
+    zone: Fqdn,
+    owner: String,
+    value: String,
+}
+
+/// The values not removed yet. A missing file means none; an unreadable one
+/// is reported and read as none, since the values are only ever Posthold's.
+fn pending() -> Vec<Challenge> {
+    match std::fs::read(paths::ACME_CHALLENGES) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            println!("acme: {}: {e}; leftover challenge values are not removed", paths::ACME_CHALLENGES);
+            Vec::new()
+        }),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn save_pending(pending: &[Challenge]) -> Result<()> {
+    let text = serde_json::to_string(pending).map_err(|e| e.to_string())?;
+    system::write_file(paths::ACME_CHALLENGES, &text, 0o600, system::ROOT).map(|_| ())
+}
+
+/// Removes the values an interrupted run left, before new orders add theirs.
+/// Only values Posthold recorded go; another writer's at the same name stay.
+fn remove_leftovers() {
+    let pending = pending();
+    if pending.is_empty() {
+        return;
+    }
+    let mut left = Vec::new();
+    for c in pending {
+        match Knot.remove_txt(&c.zone, &c.owner, &c.value) {
+            Ok(true) => println!("acme: removed a challenge value left at {}", c.owner),
+            Ok(false) => {}
+            Err(e) => {
+                println!("acme: {} TXT not removed: {e}", c.owner);
+                left.push(c);
+            }
+        }
+    }
+    if let Err(e) = save_pending(&left) {
+        println!("acme: {e}");
+    }
 }
 
 #[cfg(test)]

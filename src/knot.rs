@@ -233,8 +233,7 @@ impl Txn<'_> {
     /// keeps its TTL. Other writers' values at `owner` stay as they were.
     pub fn unset_value(&self, owner: &str, rdata: &Rdata) -> Result<()> {
         let (o, rtype, value) = (format!("{owner}."), rdata.rtype(), rdata.text());
-        let out = Knot.knotc(&["zone-get", self.zone.as_str(), &o, rtype])?;
-        let lines: Vec<ZoneLine> = out.lines().filter_map(ZoneLine::parse).filter(|l| l.rtype == rtype).collect();
+        let lines = self.lines(owner, rtype)?;
         if !lines.iter().any(|l| l.rdata == value) {
             return Err(format!("{owner} {rtype} {value}: not in {}", self.zone));
         }
@@ -243,6 +242,23 @@ impl Txn<'_> {
             Knot.knotc(&["zone-set", self.zone.as_str(), &o, &l.ttl.to_string(), rtype, &l.rdata])?;
         }
         Ok(())
+    }
+
+    /// Whether the RRset at `owner` holds this value.
+    pub fn has_value(&self, owner: &str, rdata: &Rdata) -> Result<bool> {
+        let value = rdata.text();
+        Ok(self.lines(owner, rdata.rtype())?.iter().any(|l| l.rdata == value))
+    }
+
+    /// The `rtype` records at `owner`, as this transaction holds them; none
+    /// when there is no such name.
+    fn lines(&self, owner: &str, rtype: &str) -> Result<Vec<ZoneLine>> {
+        let out = match Knot.knotc(&["zone-get", self.zone.as_str(), &format!("{owner}."), rtype]) {
+            Ok(out) => out,
+            Err(e) if no_such_owner(&e) => String::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(out.lines().filter_map(ZoneLine::parse).filter(|l| l.rtype == rtype).collect())
     }
 
     /// Removes the whole `rtype` RRset at `owner`.
@@ -406,9 +422,15 @@ impl Knot {
     }
 
     /// Removes the one TXT value `add_txt` added, in its own transaction.
-    pub fn remove_txt(&self, zone: &Fqdn, owner: &str, value: &str) -> Result<()> {
+    /// A value already gone is not an error: `Ok(false)`.
+    pub fn remove_txt(&self, zone: &Fqdn, owner: &str, value: &str) -> Result<bool> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
-        self.edit(zone, |t| t.unset_value(owner, &rdata))
+        let mut removed = false;
+        self.edit(zone, |t| {
+            removed = t.has_value(owner, &rdata)?;
+            if removed { t.unset_value(owner, &rdata) } else { Ok(()) }
+        })?;
+        Ok(removed)
     }
 
     /// Deletes one RRset, in its own transaction.

@@ -36,8 +36,9 @@ impl TryFrom<String> for Fqdn {
     }
 }
 
-/// The longest label Posthold puts under a hosted name, with its dot.
-const CHILD_ROOM: usize = "ua-auto-config.".len();
+/// The most Posthold or Stalwart puts in front of a hosted name: a
+/// certificate challenge for the longest label added under it.
+const CHILD_ROOM: usize = "_acme-challenge.ua-auto-config.".len();
 
 impl Fqdn {
     pub fn as_str(&self) -> &str {
@@ -50,7 +51,7 @@ impl Fqdn {
     /// `label.self`. Not checked again: `Config::validate` keeps hosted
     /// names short enough for every label Posthold adds.
     pub fn child(&self, label: &str) -> Fqdn {
-        debug_assert!(label.len() < CHILD_ROOM, "{label} is longer than CHILD_ROOM allows");
+        debug_assert!("_acme-challenge.".len() + label.len() < CHILD_ROOM, "{label} is longer than CHILD_ROOM allows");
         Fqdn(format!("{label}.{}", self.0))
     }
 }
@@ -284,7 +285,10 @@ impl TryFrom<String> for S3Endpoint {
         let s = s.trim().trim_end_matches('/').to_string();
         let host_port = |rest: &str| rest.split('/').next().unwrap_or_default().to_string();
         // A port, when there is one, is a number.
-        let port_ok = |host: &str| host.rsplit_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_ok_and(|p| p > 0));
+        let port_ok = |host: &str| {
+            host.rsplit_once(':')
+                .is_none_or(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p > 0))
+        };
         if let Some(rest) = s.strip_prefix("https://") {
             let host = host_port(rest);
             let name = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h).to_string();
@@ -421,11 +425,14 @@ impl Config {
         if self.domains.is_empty() {
             return Err("domains must list at least one domain".into());
         }
-        // Posthold names children of these (`ua-auto-config.` is the longest,
-        // `hostmaster.` is the SOA's), and a name stops at 253 characters.
+        // Names go under these (`hostmaster.` for the SOA, `www.`, `admin.`,
+        // `ua-auto-config.`), each with an `_acme-challenge.` name for its
+        // certificate, and a name stops at 253 characters.
         for name in std::iter::once(&self.hostname).chain(&self.domains) {
             if name.as_str().len() + CHILD_ROOM > 253 {
-                return Err(format!("{name} is too long: names under it, such as ua-auto-config.{name}, would pass 253 characters"));
+                return Err(format!(
+                    "{name} is too long: names under it, such as _acme-challenge.ua-auto-config.{name}, would pass 253 characters"
+                ));
             }
         }
         if !self.domains.iter().any(|d| self.hostname.is_in(d)) {
@@ -624,19 +631,21 @@ mod tests {
     #[test]
     fn hosted_names_leave_room_for_the_labels_posthold_adds() {
         let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
-        // Three 60-character labels, then one of `last` characters.
-        let long =
-            |last: usize| super::Fqdn::try_from(format!("{a}.{a}.{a}.{}.example.com", "b".repeat(last), a = "a".repeat(60))).unwrap();
-        let (ok, too_long) = (long(40), long(50));
-        assert!(ok.as_str().len() + super::CHILD_ROOM <= 253 && too_long.as_str().len() + super::CHILD_ROOM > 253);
+        // Exactly at the limit, and one character over: `<label>.example.com`.
+        let named =
+            |len: usize| super::Fqdn::try_from(format!("{a}.{a}.{a}.{}.example.com", "b".repeat(len - 195), a = "a".repeat(60))).unwrap();
+        let (ok, too_long) = (named(253 - super::CHILD_ROOM), named(254 - super::CHILD_ROOM));
+        assert_eq!((ok.as_str().len(), too_long.as_str().len()), (253 - super::CHILD_ROOM, 254 - super::CHILD_ROOM));
         cfg.domains.push(ok.clone());
         assert!(cfg.validate().is_ok());
         cfg.domains.push(too_long);
         assert!(cfg.validate().unwrap_err().contains("too long"));
         cfg.domains.pop();
-        // Every label Posthold adds fits.
+        // Every name Posthold adds, and its certificate challenge, fits.
         for label in crate::web::STALWART_LABELS.iter().chain(&["hostmaster", "www", "ns1", "ns2", crate::web::PANEL_LABEL]) {
-            assert!(super::Fqdn::try_from(ok.child(label).to_string()).is_ok(), "{label}");
+            let child = ok.child(label);
+            assert!(super::Fqdn::try_from(child.to_string()).is_ok(), "{label}");
+            assert!(format!("_acme-challenge.{child}").len() <= 253, "{label}");
         }
     }
 
@@ -725,6 +734,8 @@ mod tests {
             "https://minio.lan:port",
             "https://minio.lan:0",
             "http://10.0.0.5:99999",
+            "https://minio.lan:+443",
+            "https://minio.lan:",
         ] {
             assert!(S3Endpoint::try_from(bad.to_string()).is_err(), "{bad}");
         }
