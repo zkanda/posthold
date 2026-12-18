@@ -8,6 +8,7 @@ request renames that section to the new version.
 ## [Unreleased]
 
 ### Changed
+- The webmail is downloaded by Posthold and checked against a pinned SHA-256, then served from `/usr/local/share/posthold/`; Stalwart no longer fetches it from GitHub. `check` reports a copy that changed, and `apply` replaces it.
 - Signing out of the panel ends the sign-in in every browser, not just the one you clicked in. Everyone signs in again once after the upgrade: the cookie has a new name.
 - Commands that change the server run one at a time. A second one prints `posthold: waiting for another posthold command to finish` and waits, so two changes to `posthold.toml` made by posthold, from the command line or the panel, no longer overwrite each other. Editing the file by hand is not covered: see "One change at a time" in the guide.
 - `apply` replaces only Posthold's own firewall table, `inet posthold`. Before, it removed every table, including Docker's, fail2ban's or the provider's. Posthold's table no longer has a forward chain, so containers' forwarding works. If IP forwarding is on (you turned it on, or Docker did), check your forward rules before upgrading: nothing from Posthold drops forwarded traffic now, so Docker's published ports, for one, become reachable as Docker intends.
