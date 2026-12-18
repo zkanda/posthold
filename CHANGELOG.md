@@ -8,6 +8,7 @@ request renames that section to the new version.
 ## [Unreleased]
 
 ### Changed
+- Signing out of the panel ends the sign-in in every browser, not just the one you clicked in. Everyone signs in again once after the upgrade: the cookie has a new name.
 - `posthold upgrade` downloads releases from GitHub instead of posthold.org. It still installs only a release signed with Posthold's key.
 
 ### Fixed

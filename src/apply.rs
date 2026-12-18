@@ -1022,8 +1022,8 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
 /// capabilities and no ports, and a read-only view of the system that hides
 /// the secrets and the backup staging. It sees only `posthold.toml`, the
 /// sites and their certificates (not the keys), plus the panel's key and
-/// saved results; it writes only the panel's queue and its socket in
-/// `/run/posthold`. It is in the `www-data` group only to hand its socket to
+/// saved results; it writes only the panel's queue, its record of
+/// sign-outs and its socket in `/run/posthold`. It is in the `www-data` group only to hand its socket to
 /// nginx's workers. D-Bus's and systemd's sockets are hidden. The version
 /// line restarts it after an upgrade.
 fn panel_unit() -> String {
@@ -1066,7 +1066,7 @@ fn panel_unit() -> String {
          SystemCallFilter=@system-service\n\
          TemporaryFileSystem={secrets}:ro {state}:ro\n\
          BindReadOnlyPaths={config} {www} {certs} {panel}\n\
-         BindPaths={queue}\n\
+         BindPaths={queue} {sessions}\n\
          InaccessiblePaths=-/var/lib/stalwart -/var/lib/knot -/etc/stalwart -{local_repo} -/run/dbus -/run/knot {systemd_sockets}\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n",
@@ -1082,6 +1082,7 @@ fn panel_unit() -> String {
         certs = paths::CERTS_DIR,
         panel = paths::PANEL_DIR,
         queue = paths::PANEL_QUEUE,
+        sessions = paths::PANEL_SESSIONS,
         local_repo = paths::LOCAL_REPO,
         systemd_sockets = SYSTEMD_SOCKETS.map(|p| format!("-{p}")).join(" "),
     )
@@ -1123,6 +1124,7 @@ fn panel_files() -> Vec<(String, u32, system::Owner)> {
         (paths::CERTS_DIR.to_string(), 0o750, system::PANEL_READS),
         (paths::PANEL_DIR.to_string(), 0o750, system::PANEL_READS),
         (paths::PANEL_QUEUE.to_string(), 0o700, system::Owner(paths::PANEL_USER, paths::PANEL_USER)),
+        (paths::PANEL_SESSIONS.to_string(), 0o700, system::Owner(paths::PANEL_USER, paths::PANEL_USER)),
     ];
     let mut certs: Vec<String> = std::fs::read_dir(paths::CERTS_DIR)
         .into_iter()
@@ -1248,7 +1250,7 @@ fn web_dirs(cfg: &Config) -> Result<()> {
     if system::system_user(paths::PANEL_USER, "/nonexistent")? {
         println!("web: created the {} user for the panel", paths::PANEL_USER);
     }
-    for dir in [paths::WWW_DIR, paths::CERTS_DIR, paths::PANEL_DIR, paths::PANEL_QUEUE] {
+    for dir in [paths::WWW_DIR, paths::CERTS_DIR, paths::PANEL_DIR, paths::PANEL_QUEUE, paths::PANEL_SESSIONS] {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     }
     if !std::path::Path::new(paths::PANEL_KEY).exists() {
@@ -2567,7 +2569,7 @@ mod tests {
             "SupplementaryGroups=www-data",
             "RuntimeDirectory=posthold",
             "CapabilityBoundingSet=",
-            "BindPaths=/var/lib/posthold/panel/queue",
+            "BindPaths=/var/lib/posthold/panel/queue /var/lib/posthold/panel/sessions",
         ] {
             assert!(lines.contains(&want), "{want} missing from:\n{unit}");
         }
@@ -2584,10 +2586,10 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_owns_only_the_queue_and_reads_no_key() {
+    fn the_panel_owns_only_the_queue_and_its_sign_outs_and_reads_no_key() {
         let files = panel_files();
         let owned: Vec<&str> = files.iter().filter(|(_, _, o)| o.0 != "root").map(|(f, _, _)| f.as_str()).collect();
-        assert_eq!(owned, [paths::PANEL_QUEUE]);
+        assert_eq!(owned, [paths::PANEL_QUEUE, paths::PANEL_SESSIONS]);
         // Nothing it reads is writable by its group or by anyone.
         assert!(files.iter().all(|(_, mode, _)| mode & 0o022 == 0));
         // Certificates' keys, wherever they are, are root's alone.

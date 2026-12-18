@@ -103,6 +103,9 @@ pub const PANEL_KEY: &str = "/var/lib/posthold/panel/session.key";
 pub const PANEL_STATUS: &str = "/var/lib/posthold/panel/check.json";
 /// Requests from the panel, one JSON file each; `posthold queue` runs them as root.
 pub const PANEL_QUEUE: &str = "/var/lib/posthold/panel/queue";
+/// The panel's own record of sign-outs: who signed out, and when. The
+/// panel's second writable directory; only the panel reads it.
+pub const PANEL_SESSIONS: &str = "/var/lib/posthold/panel/sessions";
 /// How the panel's latest changes ended, newest first.
 pub const PANEL_RESULTS: &str = "/var/lib/posthold/panel/results.json";
 /// The latest backup runs, newest first, for the panel.

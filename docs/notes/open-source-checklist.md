@@ -122,10 +122,14 @@ not in this repository.
   across them, but the router is chosen once from SNI. Compare Host or
   `:authority` with the connection's route; answer `421 Misdirected
   Request` on mismatch. Add a test.
-- [ ] **Sessions can't be revoked** (`src/panel/http.rs`: `signout`,
+- [x] **Sessions can't be revoked** (`src/panel/http.rs`: `signout`,
   `Panel::session`). Sign-out only clears the cookie; demoting the user in
   Stalwart has no effect for 12 hours. A server-side "not before" epoch
   that sign-out bumps, or re-check admin rights; `__Host-` cookie prefix.
+  Done: sign-out records a per-user time in `panel/sessions/`, which ends
+  every older cookie, and the cookies are `__Host-`. Still open: a
+  demotion takes up to 12 hours (re-checking needs a sign-in, since
+  Stalwart keeps no browser session).
 - [ ] **No lock between mutating commands** (`main.rs`; `apply`, `queue`,
   `renew`, `backup`, `backup setup`, `restore`). Concurrent
   read-modify-writes of `posthold.toml` lose a change; a failed `apply`'s
