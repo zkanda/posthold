@@ -141,10 +141,13 @@ not in this repository.
   `serve` is not root: open with `O_NOFOLLOW | O_NONBLOCK`, require a
   regular file owned by the serve user, cap the size (about 64 KB).
   Done: `panel::read_queued` checks the opened file, owned by the queue's owner.
-- [ ] **`system::write_file`** (`src/system.rs:36-50`) creates the temp file
+- [x] **`system::write_file`** (`src/system.rs:36-50`) creates the temp file
   with umask permissions before `chmod`, with a predictable name and no
   fsync. `OpenOptions::mode(mode).create_new(true)` with `O_NOFOLLOW`,
   `std::os::unix::fs::chown`, `sync_all`, then rename.
+  Done: the mode was already set at creation (`create_new`, which also
+  refuses a link); now `fchown` on the open file, `sync_all`, rename, then
+  the directory is synced.
 - [ ] **Authorization by error text** (`src/stalwart.rs:83-90`):
   `is_admin` matches `"JMAP error"` / `"status code 403"`. A typed
   `StalwartError` so a reworded message can't change who signs in.
