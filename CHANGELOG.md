@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.17] - 2026-12-18
+
 ### Added
 - `posthold --help` lists the commands.
 
@@ -18,7 +20,7 @@ request renames that section to the new version.
 - `posthold upgrade` downloads releases from GitHub instead of posthold.org. It still installs only a release signed with Posthold's key.
 
 ### Fixed
-- Website certificate orders add and remove only their own `_acme-challenge` value; another one at the same name, such as Stalwart's, stays.
+- Website certificate orders add and remove only their own `_acme-challenge` value; another one at the same name, such as Stalwart's, stays. A value left by an interrupted order is removed by the next hourly renewal.
 - `posthold.toml` refuses a hostname or domain so long that names Posthold adds under it would pass 253 characters; `apply` would have stopped with a panic.
 - `posthold.toml` refuses an S3 endpoint whose port is not a number.
 - A link, pipe or directory in the panel's queue is removed instead of stopping the queue: before, it kept starting `posthold queue` until systemd gave up, and the panel's requests stopped running.
@@ -184,7 +186,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.16...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.17...HEAD
+[0.0.17]: https://github.com/zkanda/posthold/compare/v0.0.16...v0.0.17
 [0.0.16]: https://github.com/zkanda/posthold/compare/v0.0.15...v0.0.16
 [0.0.15]: https://github.com/zkanda/posthold/compare/v0.0.14...v0.0.15
 [0.0.14]: https://github.com/zkanda/posthold/compare/v0.0.13...v0.0.14
