@@ -41,8 +41,9 @@ fn reported_version(out: &str) -> Option<Version> {
 pub fn run(cfg: &Config) -> Result<()> {
     let current = Version::try_from(env!("CARGO_PKG_VERSION"))?;
     let base = release::releases();
-    let latest_text = install::download(&format!("{base}/latest"))?;
-    let latest = Version::try_from(String::from_utf8_lossy(&latest_text).trim()).map_err(|e| format!("{base}/latest: {e}"))?;
+    let latest_url = format!("{base}/latest/download/{}", release::VERSION_ASSET);
+    let latest_text = install::download(&latest_url)?;
+    let latest = Version::try_from(String::from_utf8_lossy(&latest_text).trim()).map_err(|e| format!("{latest_url}: {e}"))?;
     if latest == current {
         println!("upgrade: posthold {current} is the newest release");
         return Ok(());
@@ -52,7 +53,7 @@ pub fn run(cfg: &Config) -> Result<()> {
         return Ok(());
     }
 
-    let url = format!("{base}/{latest}/{}", release::POSTHOLD_ASSET);
+    let url = format!("{base}/download/v{latest}/{}", release::POSTHOLD_ASSET);
     println!("upgrade: downloading {url}");
     let bytes = install::download(&url)?;
     let sig = install::download(&format!("{url}.sig"))?;

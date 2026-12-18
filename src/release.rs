@@ -19,16 +19,19 @@ pub const PACKAGES: [&str; 4] = ["knot", "nftables", "unattended-upgrades", "ca-
 /// an upgrade from `posthold serve` take one path.
 pub const NGINX_PACKAGES: [&str; 3] = ["nginx", "libnginx-mod-stream", "logrotate"];
 
-/// Where Posthold's own releases live: static files on the project's website.
-/// `<base>/latest` holds the newest version; `<base>/<version>/` holds
-/// the binary and its `.sig` (`site/README.md` says how they are made).
-const RELEASES: &str = "https://posthold.org/releases";
-/// Tests point this elsewhere; a server always uses posthold.org.
+/// Where Posthold's own releases live: the repository's GitHub releases.
+/// `<base>/latest/download/version` holds the newest version, and
+/// `<base>/download/v<version>/` the binary and its `.sig` (`site/README.md`
+/// says how they are made). GitHub only delivers them: the signature decides.
+const RELEASES: &str = "https://github.com/zkanda/posthold/releases";
+/// Tests point this elsewhere; a server always uses GitHub.
 const RELEASES_ENV: &str = "POSTHOLD_RELEASES";
+/// The release asset that holds its version, from `.github/workflows/release.yml`.
+pub const VERSION_ASSET: &str = "version";
 /// The binary's file name in a release, from `.github/workflows/release.yml`.
 pub const POSTHOLD_ASSET: &str = "posthold-x86_64-linux";
 
-/// The key releases are signed with, off GitHub and off posthold.org:
+/// The key releases are signed with, kept off GitHub and off posthold.org:
 /// `ssh-keygen -Y sign -n posthold-release`. `upgrade` installs nothing it
 /// doesn't verify. The install commands in `README.md` and
 /// `site/index.html` carry the same key.
@@ -36,7 +39,7 @@ pub const SIGNING_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPMSGkTNRsBF9
 /// The namespace in each release signature.
 pub const SIGNING_NAMESPACE: &str = "posthold-release";
 
-/// The releases' base address: posthold.org, unless `POSTHOLD_RELEASES` names another.
+/// The releases' base address: GitHub, unless `POSTHOLD_RELEASES` names another.
 pub fn releases() -> String {
     std::env::var(RELEASES_ENV).map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|_| RELEASES.to_string())
 }

@@ -133,13 +133,13 @@ Upgrades move the whole server from one release to the next. A Posthold release 
 `apply` installs the Stalwart version its release pins, and restarts Stalwart when it replaces the binary. So the new release's `apply` brings the new Stalwart.
 
 `posthold upgrade` changes nothing until each step passes:
-1. It reads the newest version from `releases/latest`. If this binary is that version, it stops.
+1. It reads the newest version from the latest release's `version` file. If this binary is that version, it stops.
 2. It downloads the binary and its signature (`.sig`), and checks the signature against the release key compiled into it (`release::SIGNING_KEY`).
 3. It stages the binary beside `/usr/local/bin/posthold` and runs its `--version`, which must name the expected version.
 4. It takes a backup. If the backup fails, it stops.
 5. It renames the staged binary over the old one and runs the new binary's `apply`.
 
-Releases are static files on posthold.org's website, served by nginx: `releases/latest` holds the version, and `releases/<version>/` the binary and its signature. The address lives in one place, `release.rs`.
+Releases are the repository's GitHub releases: `releases/latest/download/version` holds the newest version, and `releases/download/v<version>/` the binary and its signature. The address lives in one place, `release.rs`. GitHub only delivers them: the signature, not the host, decides what a server installs, so moving them takes one release that changes the address. They were static files on posthold.org until 0.0.16; GitHub took them so that installs and upgrades don't depend on one mail server, and the manual upload went away. The workflow publishes a draft, so no release is the latest before its signature is attached.
 
 Releases are signed with an SSH key (`ssh-keygen -Y sign -n posthold-release`), not a SHA-256 beside the binary: a digest from the same server proves nothing once that server is taken. The key stays on the maintainer's machine, off GitHub and off posthold.org, so taking either one does not reach the servers that run `upgrade`. An SSH signature, not minisign or GPG: `ssh-keygen` is on every Debian server, so the install commands need no extra package, and `src/sshsig.rs` checks the format in about a hundred lines on aws-lc-rs and sha2, already in the tree. Only ed25519 and SHA-512 are accepted. A new key reaches servers inside a release signed by the old one.
 
