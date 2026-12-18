@@ -15,9 +15,23 @@ pub type Result<T> = std::result::Result<T, String>;
 /// the process exits or `exec`s (the file is opened close-on-exec).
 pub struct Lock(#[allow(dead_code)] std::fs::File);
 
-/// Takes `paths::LOCK`, waiting for the command that holds it.
+/// Takes `paths::LOCK`, waiting for the command that holds it. A command
+/// that waited through an upgrade would go on with the old release's code
+/// and could undo part of it, such as putting the old Stalwart back: it stops
+/// instead, and asks to be run again.
 pub fn lock() -> Result<Lock> {
-    lock_at(crate::paths::LOCK, || eprintln!("posthold: waiting for another posthold command to finish"))
+    use std::os::unix::fs::MetadataExt;
+    let installed = || std::fs::metadata(crate::paths::POSTHOLD_BIN).ok().map(|m| (m.dev(), m.ino()));
+    let before = installed();
+    let mut waited = false;
+    let lock = lock_at(crate::paths::LOCK, || {
+        waited = true;
+        eprintln!("posthold: waiting for another posthold command to finish");
+    })?;
+    if waited && installed() != before {
+        return Err("posthold was upgraded while this command waited; run it again, so the new release does it".into());
+    }
+    Ok(lock)
 }
 
 fn lock_at(path: &str, waiting: impl FnOnce()) -> Result<Lock> {
