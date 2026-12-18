@@ -19,6 +19,7 @@ request renames that section to the new version.
 - When Knot can't be read, `apply` stops with the error instead of forgetting custom records it should remove, and `check` says the records could not be checked instead of listing them as missing.
 - A damaged custom-records.json stops `apply` with an error instead of being taken as empty.
 - `posthold apply` sets a Stalwart listener's protocol back when it was changed, instead of restarting Stalwart on every run without fixing it.
+- Private keys and other files Posthold writes are created with their final permissions, so a key is no longer readable by other users for a moment while it is written.
 
 ### Changed
 - nginx (Debian's package) now serves ports 443 and 80, in place of `posthold serve`: it passes mail names through to Stalwart still encrypted, serves the websites and redirects, and sends the panel's name to the panel. The first `posthold apply` after upgrading installs nginx, writes `/etc/nginx/nginx.conf`, stops `posthold serve` and removes its unit; websites and webmail are down for about a second. Don't edit `nginx.conf`: `apply` overwrites it and `check` reports changes. nginx gets Debian's security updates.
