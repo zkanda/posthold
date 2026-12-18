@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Security
+- The panel's requests are read more carefully by root: never through a link, never a pipe, only a file the panel owns, and at most 64 KB. Before, a compromised panel could make root's queue run hang on a pipe, or follow a link to another file.
+
 ## [0.0.16] - 2026-12-18
 
 ### Security

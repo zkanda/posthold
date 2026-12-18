@@ -236,11 +236,38 @@ pub fn busy(queue: &Path) -> bool {
 
 /// The request running, or else the next to run, for what the page says.
 pub fn running(queue: &Path) -> Option<Request> {
-    [TAKEN, "json"].iter().flat_map(|ext| with_extension(queue, ext)).find_map(|p| read_queued(&p)).map(|q| q.request)
+    [TAKEN, "json"].iter().flat_map(|ext| with_extension(queue, ext)).find_map(|p| read_queued(&p).ok()).map(|q| q.request)
 }
 
-fn read_queued(path: &Path) -> Option<Queued> {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())
+/// The largest request root reads. A real one is well under 1 KB.
+const QUEUED_MAX: u64 = 64 * 1024;
+
+/// Reads one request. Root runs this on files `posthold panel` controls, which
+/// may swap a file after [`with_extension`] listed it, so the opened file is
+/// checked itself: no link is followed, a pipe cannot block, and only a
+/// regular file owned by the queue's owner, under [`QUEUED_MAX`], is read.
+fn read_queued(path: &Path) -> Result<Queued> {
+    use rustix::fs::{Mode, OFlags};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let dir = path.parent().ok_or_else(|| fail(&"not in a directory"))?;
+    let owner = std::fs::metadata(dir).map_err(|e| fail(&e))?.uid();
+    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| fail(&std::io::Error::from(e)))?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(|e| fail(&e))?;
+    if !meta.is_file() {
+        return Err(fail(&"not a regular file"));
+    }
+    if meta.uid() != owner {
+        return Err(fail(&format!("owned by uid {}, not the queue's owner", meta.uid())));
+    }
+    let mut text = String::new();
+    file.take(QUEUED_MAX + 1).read_to_string(&mut text).map_err(|e| fail(&e))?;
+    if text.len() as u64 > QUEUED_MAX {
+        return Err(fail(&format!("larger than {QUEUED_MAX} bytes")));
+    }
+    serde_json::from_str(&text).map_err(|e| fail(&format!("not a request: {e}")))
 }
 
 /// A request `posthold queue` is running. Not `.json`, so the path unit does
@@ -286,8 +313,8 @@ pub fn run_queue() -> Result<()> {
             }
         }
         match queued {
-            Some(q) => requests.push(q),
-            None => println!("queue: {}: not a request, skipped", path.display()),
+            Ok(q) => requests.push(q),
+            Err(e) => println!("queue: {e}; skipped"),
         }
     }
     let mut outcomes = Vec::new();
@@ -428,6 +455,28 @@ mod tests {
     }
 
     #[test]
+    fn root_reads_only_small_regular_files() {
+        let dir = std::env::temp_dir().join(format!("posthold-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        std::fs::write(&good, r#"{"action":"check"}"#).unwrap();
+        assert_eq!(read_queued(&good).unwrap().request, Request::Check);
+        // Swapped in after the listing: a link to root's files, a pipe, a huge file.
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(read_queued(&link).is_err());
+        let fifo = dir.join("fifo.json");
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).unwrap();
+        assert!(read_queued(&fifo).unwrap_err().contains("not a regular file"));
+        let big = dir.join("big.json");
+        std::fs::write(&big, format!(r#"{{"action":"check","user":"{}"}}"#, "a".repeat(QUEUED_MAX as usize))).unwrap();
+        assert!(read_queued(&big).unwrap_err().contains("larger than"));
+        std::fs::write(dir.join("junk.json"), "{").unwrap();
+        assert!(read_queued(&dir.join("junk.json")).unwrap_err().contains("not a request"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn requests_parse_as_queued() {
         // Queued before the user was recorded.
         let old: Queued = serde_json::from_str(r#"{"action":"check"}"#).unwrap();
@@ -449,7 +498,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         enqueue(&dir, "a", Request::Backup).unwrap();
         enqueue(&dir, "a", Request::Renew).unwrap();
-        let order: Vec<Request> = with_extension(&dir, "json").iter().filter_map(|p| read_queued(p)).map(|q| q.request).collect();
+        let order: Vec<Request> = with_extension(&dir, "json").iter().filter_map(|p| read_queued(p).ok()).map(|q| q.request).collect();
         assert_eq!(order, [Request::Backup, Request::Renew]);
         assert_eq!(running(&dir), Some(Request::Backup));
         std::fs::remove_dir_all(&dir).unwrap();
