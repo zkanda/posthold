@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Fixed
+- When adding a domain fails, the panel points to `journalctl -u posthold-panel`, not the `posthold-serve` unit 0.0.15 removed.
+
 ## [0.0.15] - 2026-12-18
 
 ### Added

@@ -36,7 +36,9 @@ sake and has no deadline.
 
 ### Security
 
-- [ ] **Run `posthold serve` as its own user** (`src/apply.rs:839-891`).
+- [x] **Run `posthold serve` as its own user** (`src/apply.rs:839-891`).
+  Done: the panel runs as `posthold-web` with no capabilities (#72), and
+  nginx replaced the rest of `serve` (#76).
   Today it runs as uid 0 with capabilities dropped. Root still owns most
   files: it can read `/etc/shadow` and SSH host keys, and `AF_UNIX` lets it
   reach systemd's private socket, which trusts uid 0 fully. A memory-safety
@@ -46,8 +48,9 @@ sake and has no deadline.
   - Certificates and `session.key` group-readable for that user.
   - Drop `AF_UNIX`; `InaccessiblePaths=/run/systemd /run/dbus`.
   - Correct `AGENTS.md` ("holds no privileges") and `docs/design.md:416`.
-- [ ] **Websites must not follow symlinks out of the site**
-  (`src/serve/site.rs:65`). `ServeDir` opens with `File::open`, which
+- [x] **Websites must not follow symlinks out of the site**
+  (then `src/serve/site.rs:65`). Done: nginx serves the websites with
+  `disable_symlinks on` and runs its workers as `www-data` (#76). `ServeDir` opens with `File::open`, which
   follows them, and the sandbox binds `panel/` (with `session.key`) and
   `certs/` beside `www/`. A site uploaded with `rsync -a` containing
   `favicon.ico -> /var/lib/posthold/panel/session.key` hands out the key,
@@ -59,8 +62,9 @@ sake and has no deadline.
   server that runs `posthold upgrade`, as root, followed by `apply`. Sign
   with minisign or ed25519, compile the public key into the binary, verify
   before running `--version`. Install commands check the signature too.
-- [ ] **HTTP timeouts and a connection limit on 443 and 80**
-  (`src/serve/mod.rs:159`). hyper's `auto::Builder` has no timer, so its
+- [x] **HTTP timeouts and a connection limit on 443 and 80**
+  (then `src/serve/mod.rs:159`). Done: nginx's timeouts and per-address
+  limits, explained in `nginx.conf` (#76). hyper's `auto::Builder` has no timer, so its
   default header-read timeout is silently off, and the accept loop
   (`mod.rs:110-133`) spawns without limit. A slowloris client exhausts file
   descriptors and takes down webmail, JMAP and DAV with the websites.
@@ -69,14 +73,14 @@ sake and has no deadline.
 
 ### Correctness
 
-- [ ] **A failed Knot read counts as "no records"** (`src/knot.rs:343`:
+- [x] Done in #70. **A failed Knot read counts as "no records"** (`src/knot.rs:343`:
   `let Ok(out) = self.knotc(&args) else { return Vec::new() }`). In
   `records::withdraw` (`src/records.rs:191-213`), a transient `knotc`
   failure makes a removed record look already gone: Posthold forgets it and
   it stays in Knot for good. `check` reports "missing" instead of "Knot
   unreachable". `Knot::read` returns `Result`; `records::load_state`
   (`records.rs:164`) errors on a corrupt file instead of returning empty.
-- [ ] **Four things `apply` enforces have no drift check**, against
+- [x] Done in #69. **Four things `apply` enforces have no drift check**, against
   "`check` reports drift": Stalwart's listener set and binds
   (`apply.rs:793-819`), the IPv4-only MTA route (`748-755`), the webmail
   `Application` (`757-777`), `DataRetention.backupTarget` (`740-744`).
@@ -94,14 +98,15 @@ sake and has no deadline.
 
 ## Soon after
 
-- [ ] **HTTP/2 coalescing sends panel requests to the website**
-  (`src/serve/mod.rs:146-148`, `web.rs:111-119`). One certificate covers
+- [x] **HTTP/2 coalescing sends panel requests to the website**
+  (then `src/serve/mod.rs:146-148`). Done: 421 Misdirected Request (#73);
+  nginx now picks the server by Host (#76). One certificate covers
   `example.org`, `www.` and `admin.`; browsers reuse an h2 connection
   across them, but the router is chosen once from SNI. Compare Host or
   `:authority` with the connection's route; answer `421 Misdirected
   Request` on mismatch. Add a test.
-- [ ] **Sessions can't be revoked** (`src/serve/panel.rs:416-422`,
-  `467-474`). Sign-out only clears the cookie; demoting the user in
+- [ ] **Sessions can't be revoked** (`src/panel/http.rs`: `signout`,
+  `Panel::session`). Sign-out only clears the cookie; demoting the user in
   Stalwart has no effect for 12 hours. A server-side "not before" epoch
   that sign-out bumps, or re-check admin rights; `__Host-` cookie prefix.
 - [ ] **No lock between mutating commands** (`main.rs`; `apply`, `queue`,
@@ -128,7 +133,7 @@ sake and has no deadline.
   `StalwartError` so a reworded message can't change who signs in.
 - [ ] Nits:
   - [ ] Strip control characters from Stalwart's `error` parameter before
-    it reaches the page and the journal (`serve/panel.rs:376`).
+    it reaches the page and the journal (`src/panel/http.rs:403`).
   - [ ] `acme.rs:261` removes the whole TXT RRset at `_acme-challenge`;
     remove only Posthold's value (one writer per RRset).
   - [ ] `Fqdn::child` (`config.rs:44`) skips the length check;
@@ -152,14 +157,14 @@ sake and has no deadline.
   `unit_active` / `unit_enabled` helpers (17 repeated literals).
 - [ ] **Break module cycles**: `apply ↔ install`, `apply ↔ backup`,
   `apply ↔ records`, `config → records → apply → config`, `panel → apply`,
-  `apply → serve`. Move `own_records`, `caa_records` and `Rrset` out of
+  `apply → panel`. Move `own_records`, `caa_records` and `Rrset` out of
   `apply`; prompts and downloads out of `install` (restore and upgrade use
   them); one `now()` and one random helper.
 - [ ] **Make the privilege boundary visible**: split `src/panel.rs` into a
-  request protocol (`serve` uses it, no `apply` import) and a root-only
-  worker; rename so `src/panel.rs` and `src/serve/panel.rs` aren't
-  confused; a test that nothing under `serve/` imports `apply`, `install`
-  or `system::write_file`.
+  request protocol (`posthold panel` uses it, no `apply` import) and a
+  root-only worker; rename so `src/panel.rs` and `src/panel/http.rs`
+  aren't confused; a test that nothing under `panel/http` imports `apply`,
+  `install` or `system::write_file`.
 - [ ] **Typed errors** at each adapter (Stalwart, Knot, commands), `String`
   only in `main`. `s3::S3Error` is the model. Remove the 23 `let _ =` in
   non-test code or justify each.
