@@ -175,6 +175,11 @@
       <a href="https://www.knot-dns.cz">knot-dns.cz</a>
     </article>
     <article class="card giant">
+      <div class="giant-head"><h3>nginx</h3><span class="pill">Web server</span></div>
+      <p>Answers on ports 443 and 80: passes mail through to Stalwart still encrypted, and serves your websites and the panel.</p>
+      <a href="https://nginx.org">nginx.org</a>
+    </article>
+    <article class="card giant">
       <div class="giant-head"><h3>Bulwark</h3><span class="pill">Webmail</span></div>
       <p>A modern webmail made for Stalwart, served at /webmail on your mail host.</p>
       <a href="https://github.com/bulwarkmail/webmail">github.com/bulwarkmail</a>
@@ -189,13 +194,8 @@
       <p>Free certificates for the mail host and every website, proved through your own nameserver.</p>
       <a href="https://letsencrypt.org">letsencrypt.org</a>
     </article>
-    <article class="card giant">
-      <div class="giant-head"><h3>Debian</h3><span class="pill">The system</span></div>
-      <p>Debian 13 underneath, with its security updates installed automatically.</p>
-      <a href="https://www.debian.org">debian.org</a>
-    </article>
   </div>
-  <p class="note">And the Rust crates Posthold itself is made of, among them tokio, axum, rustls, instant-acme and askama.</p>
+  <p class="note">All of it on <a href="https://www.debian.org">Debian 13</a>, with its security updates installed automatically. Posthold itself is one Rust binary that ties them together.</p>
 </section>
 
 <section id="features" class="wrap stack section">
