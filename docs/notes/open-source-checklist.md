@@ -137,9 +137,10 @@ not in this repository.
 - [ ] **`flush ruleset`** (`src/firewall.rs:36`) wipes Docker's,
   fail2ban's or the provider's tables. Flush only `table inet posthold`, or
   document it.
-- [ ] **Root's queue reader** (`src/panel.rs:221-224`, `252-266`), once
+- [x] **Root's queue reader** (`src/panel.rs:221-224`, `252-266`), once
   `serve` is not root: open with `O_NOFOLLOW | O_NONBLOCK`, require a
   regular file owned by the serve user, cap the size (about 64 KB).
+  Done: `panel::read_queued` checks the opened file, owned by the queue's owner.
 - [ ] **`system::write_file`** (`src/system.rs:36-50`) creates the temp file
   with umask permissions before `chmod`, with a predictable name and no
   fsync. `OpenOptions::mode(mode).create_new(true)` with `O_NOFOLLOW`,
