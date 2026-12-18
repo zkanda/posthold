@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Fixed
+- A website certificate order no longer puts its `_acme-challenge` value beside Stalwart's at a different TTL. In 0.0.17, if both were there at once, Knot could not load the zone after a restart or a restore, and served only the records Posthold writes itself. Posthold now uses Stalwart's TTL (300 seconds), and the TTL of any value already there.
+
 ## [0.0.17] - 2026-12-18
 
 ### Added

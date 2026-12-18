@@ -415,10 +415,15 @@ impl Knot {
 
     /// Adds one TXT value at `owner`, in its own transaction; other values
     /// there, such as Stalwart's own challenges, stay. Takes owners `Fqdn`
-    /// rejects, such as `_acme-challenge.` names.
+    /// rejects, such as `_acme-challenge.` names. Beside other values it takes
+    /// their TTL, not `ttl`: Knot cannot load a journal in which one RRset
+    /// has two TTLs, so a restart or a restore would lose the zone.
     pub fn add_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
-        self.edit(zone, |t| t.set(owner, ttl, &rdata))
+        self.edit(zone, |t| {
+            let ttl = t.lines(owner, "TXT")?.first().map_or(ttl, |l| l.ttl);
+            t.set(owner, ttl, &rdata)
+        })
     }
 
     /// Removes the one TXT value `add_txt` added, in its own transaction.
