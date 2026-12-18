@@ -157,12 +157,23 @@ struct Added {
 
 /// Owners of `rtype` values Posthold added from `[[record]]` tables, including
 /// ones that have since left the config and are about to be removed.
-pub fn added_owners(rtype: &str) -> BTreeSet<String> {
-    load_state().into_iter().filter(|a| a.data.rtype() == rtype).map(|a| a.name.to_string()).collect()
+pub fn added_owners(rtype: &str) -> Result<BTreeSet<String>> {
+    Ok(load_state()?.into_iter().filter(|a| a.data.rtype() == rtype).map(|a| a.name.to_string()).collect())
 }
 
-fn load_state() -> BTreeSet<Added> {
-    std::fs::read_to_string(paths::RECORDS_STATE).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+/// The values Posthold added. No file yet means none; a file that can't be
+/// read or parsed is an error: taken for empty, its values would stay in
+/// Knot for good once they left the config.
+fn load_state() -> Result<BTreeSet<Added>> {
+    match std::fs::read_to_string(paths::RECORDS_STATE) {
+        Ok(text) => parse_state(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(format!("{}: {e}", paths::RECORDS_STATE)),
+    }
+}
+
+fn parse_state(text: &str) -> Result<BTreeSet<Added>> {
+    serde_json::from_str(text).map_err(|e| format!("{}: {e}", paths::RECORDS_STATE))
 }
 
 fn save_state(state: &BTreeSet<Added>) -> Result<()> {
@@ -170,8 +181,8 @@ fn save_state(state: &BTreeSet<Added>) -> Result<()> {
     system::write_file(paths::RECORDS_STATE, &text, 0o600, system::ROOT).map(|_| ())
 }
 
-fn served(zone: &Fqdn, name: &RecordName, data: &RecordData) -> bool {
-    Knot.rrset(zone, name.as_str(), data.rtype()).contains(&data.rdata().text())
+fn served(zone: &Fqdn, name: &RecordName, data: &RecordData) -> Result<bool> {
+    Ok(Knot.rrset(zone, name.as_str(), data.rtype())?.contains(&data.rdata().text()))
 }
 
 /// The values `[[record]]` asks for, each with its zone.
@@ -189,7 +200,7 @@ fn wanted(cfg: &Config) -> Result<BTreeSet<Added>> {
 /// for. `apply` runs it before writing Posthold's own records, which may take
 /// their place: a custom CNAME leaving makes room for the panel's A record.
 pub fn withdraw(cfg: &Config) -> Result<()> {
-    let state = load_state();
+    let state = load_state()?;
     let wanted = wanted(cfg)?;
     let mut by_zone: BTreeMap<&Fqdn, Vec<&Added>> = BTreeMap::new();
     for a in state.difference(&wanted) {
@@ -198,7 +209,12 @@ pub fn withdraw(cfg: &Config) -> Result<()> {
         }
     }
     for (zone, remove) in by_zone {
-        let plan: Vec<&Added> = remove.into_iter().filter(|a| served(zone, &a.name, &a.data)).collect();
+        let mut plan = Vec::new();
+        for a in remove {
+            if served(zone, &a.name, &a.data)? {
+                plan.push(a);
+            }
+        }
         if plan.is_empty() {
             continue;
         }
@@ -217,7 +233,7 @@ pub fn withdraw(cfg: &Config) -> Result<()> {
 /// is never removed by mistake: only values in the state are. Removals
 /// happen earlier, in [`withdraw`].
 pub fn apply(cfg: &Config) -> Result<()> {
-    let state = load_state();
+    let state = load_state()?;
     let mut kept = BTreeSet::new();
     let mut by_zone: BTreeMap<&Fqdn, Vec<&DnsRecord>> = BTreeMap::new();
     for r in &cfg.records {
@@ -228,7 +244,7 @@ pub fn apply(cfg: &Config) -> Result<()> {
         let mut plan = Vec::new();
         for r in add {
             let key = Added { zone: zone.clone(), name: r.name.clone(), data: r.data.clone() };
-            if served(zone, &r.name, &r.data) {
+            if served(zone, &r.name, &r.data)? {
                 // Kept in the state only if Posthold added it; one Stalwart wrote stays Stalwart's.
                 if state.contains(&key) {
                     kept.insert(key);
@@ -250,17 +266,22 @@ pub fn apply(cfg: &Config) -> Result<()> {
 }
 
 /// For `check`: per zone with custom records, the ones Knot does not serve.
-pub fn status(cfg: &Config) -> Vec<(Fqdn, usize, Vec<String>)> {
+pub fn status(cfg: &Config) -> Result<Vec<(Fqdn, usize, Vec<String>)>> {
     let mut out = Vec::new();
     for zone in cfg.zones() {
         let mine: Vec<&DnsRecord> = cfg.records.iter().filter(|r| zone_of(cfg, &r.name) == Some(zone)).collect();
         if mine.is_empty() {
             continue;
         }
-        let missing = mine.iter().filter(|r| !served(zone, &r.name, &r.data)).map(|r| r.to_string()).collect();
+        let mut missing = Vec::new();
+        for r in &mine {
+            if !served(zone, &r.name, &r.data)? {
+                missing.push(r.to_string());
+            }
+        }
         out.push((zone.clone(), mine.len(), missing));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -320,6 +341,21 @@ value = "2001:db8::1"
         assert!(validate(&cname).is_err());
         let outside = cfg("[[record]]\nname = \"example.net\"\ntype = \"A\"\nvalue = \"1.2.3.4\"\n");
         assert!(validate(&outside).unwrap_err().contains("not inside"));
+    }
+
+    #[test]
+    fn state_file_parses_or_fails() {
+        let text = r#"[{"zone": "example.org", "name": "example.org", "data": {"type": "TXT", "value": "site-verification=1"}}]"#;
+        let state = parse_state(text).unwrap();
+        assert_eq!(state.len(), 1);
+        assert_eq!(state.first().unwrap().data.rtype(), "TXT");
+        // What `save_state` writes reads back the same.
+        assert_eq!(parse_state(&serde_json::to_string_pretty(&state).unwrap()).unwrap(), state);
+        assert!(parse_state("[]").unwrap().is_empty());
+        // A truncated or foreign file is an error, never an empty state.
+        assert!(parse_state("").is_err());
+        assert!(parse_state(&text[..40]).is_err());
+        assert!(parse_state(r#"[{"zone": "example.org"}]"#).is_err());
     }
 
     #[test]

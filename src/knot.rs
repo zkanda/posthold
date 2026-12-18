@@ -300,20 +300,21 @@ impl Knot {
         Ok(changed)
     }
 
-    /// `true` once the zone holds data (serial is not `-`).
-    pub fn zone_loaded(&self, zone: &Fqdn) -> bool {
-        self.knotc(&["zone-status", zone.as_str()]).map(|s| !s.contains("serial: -")).unwrap_or(false)
+    /// `true` once the zone holds data (serial is not `-`). An error when
+    /// Knot does not answer: a zone taken for new would get a new SOA.
+    pub fn zone_loaded(&self, zone: &Fqdn) -> Result<bool> {
+        self.knotc(&["zone-status", zone.as_str()]).map(|s| !s.contains("serial: -"))
     }
 
     /// The rdata texts of one RRset, as Knot serves them.
-    pub fn rrset(&self, zone: &Fqdn, owner: &str, rtype: &str) -> BTreeSet<String> {
-        self.read(zone, Some(owner), Some(rtype)).into_iter().map(|l| l.rdata).collect()
+    pub fn rrset(&self, zone: &Fqdn, owner: &str, rtype: &str) -> Result<BTreeSet<String>> {
+        Ok(self.read(zone, Some(owner), Some(rtype))?.into_iter().map(|l| l.rdata).collect())
     }
 
     /// Makes Posthold's own RRsets in `zone` exactly `records`, in one transaction.
     /// Returns the RRsets it changed. SOA is only written when the zone is new.
     pub fn ensure(&self, zone: &Fqdn, records: &[Record]) -> Result<Vec<String>> {
-        let fresh = !self.zone_loaded(zone);
+        let fresh = !self.zone_loaded(zone)?;
         let mut groups: std::collections::BTreeMap<(Fqdn, &str), Vec<&Record>> = Default::default();
         for r in records {
             if matches!(r.rdata, Rdata::Soa { .. }) && !fresh {
@@ -325,7 +326,7 @@ impl Knot {
         let mut plan = Vec::new();
         for ((owner, rtype), want) in &groups {
             let want_set: BTreeSet<String> = want.iter().map(|r| r.rdata.text()).collect();
-            if !fresh && self.rrset(zone, owner.as_str(), rtype) == want_set {
+            if !fresh && self.rrset(zone, owner.as_str(), rtype)? == want_set {
                 continue;
             }
             changes.push(format!("{owner} {rtype} -> {}", want_set.iter().cloned().collect::<Vec<_>>().join(", ")));
@@ -337,6 +338,8 @@ impl Knot {
         self.edit(zone, |t| {
             for (owner, rtype, want) in &plan {
                 if !fresh {
+                    // Fails only when the RRset is not there yet; a Knot that
+                    // stopped answering fails the `set` below.
                     let _ = t.unset(owner.as_str(), rtype);
                 }
                 for r in want {
@@ -349,13 +352,14 @@ impl Knot {
     }
 
     /// Owners of every `rtype` RRset in `zone`, without the trailing dot.
-    pub fn owners(&self, zone: &Fqdn, rtype: &str) -> BTreeSet<String> {
-        self.read(zone, None, Some(rtype)).into_iter().map(|l| l.owner).collect()
+    pub fn owners(&self, zone: &Fqdn, rtype: &str) -> Result<BTreeSet<String>> {
+        Ok(self.read(zone, None, Some(rtype))?.into_iter().map(|l| l.owner).collect())
     }
 
     /// `zone-read` of a zone, an owner or one RRset, parsed. The one reader of
-    /// Knot's zone text; empty when Knot has no such zone or records.
-    fn read(&self, zone: &Fqdn, owner: Option<&str>, rtype: Option<&str>) -> Vec<ZoneLine> {
+    /// Knot's zone text. Empty when the owner has no records; an error when
+    /// Knot cannot be read, so a failed read never passes for "no records".
+    fn read(&self, zone: &Fqdn, owner: Option<&str>, rtype: Option<&str>) -> Result<Vec<ZoneLine>> {
         // `zone-read` takes a type only after an owner; without one, read the
         // whole zone and filter.
         let owner = owner.map(|o| format!("{o}."));
@@ -364,8 +368,12 @@ impl Knot {
             args.push(o);
             args.extend(rtype);
         }
-        let Ok(out) = self.knotc(&args) else { return Vec::new() };
-        out.lines().filter_map(ZoneLine::parse).filter(|l| rtype.is_none_or(|t| l.rtype == t)).collect()
+        let out = match self.knotc(&args) {
+            Ok(out) => out,
+            Err(e) if no_such_owner(&e) => String::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(out.lines().filter_map(ZoneLine::parse).filter(|l| rtype.is_none_or(|t| l.rtype == t)).collect())
     }
 
     /// Removals Knot may undo at its next start, as `owner TYPE rdata`: the
@@ -394,6 +402,7 @@ impl Knot {
     pub fn set_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
         self.edit(zone, |t| {
+            // Fails only when there is no such RRset yet; `set` fails on anything else.
             let _ = t.unset(owner, "TXT");
             t.set(owner, ttl, &rdata)
         })
@@ -410,14 +419,16 @@ impl Knot {
         self.knotc(&["zone-begin", zone.as_str()])?;
         let result = f(&Txn { zone }).and_then(|_| self.knotc(&["zone-commit", zone.as_str()]).map(|_| ()));
         if result.is_err() {
+            // The error worth reporting is the one that made us abort.
             let _ = self.knotc(&["zone-abort", zone.as_str()]);
         }
         result
     }
 
-    /// The DS record the registrar needs, derived from Knot's CDS record.
-    pub fn ds(&self, zone: &Fqdn) -> Option<String> {
-        self.rrset(zone, zone.as_str(), "CDS").into_iter().next()
+    /// The DS record the registrar needs, derived from Knot's CDS record;
+    /// `None` until Knot publishes one.
+    pub fn ds(&self, zone: &Fqdn) -> Result<Option<String>> {
+        Ok(self.rrset(zone, zone.as_str(), "CDS")?.into_iter().next())
     }
 
     /// Full backup of one zone: zone contents (journal), signing keys and timers.
@@ -437,6 +448,13 @@ impl Knot {
         args.extend(["+backupdir", dir, "+journal"]);
         self.knotc(&args).map(|_| ())
     }
+}
+
+/// Whether a failed `zone-read` only means the owner has no records. Knot
+/// answers an owner with none (or a zone with no data yet) with this error;
+/// an owner with records but none of the type read is an empty success.
+fn no_such_owner(err: &str) -> bool {
+    err.contains("error: (no such node in zone found)")
 }
 
 /// Whether Knot accepts TCP on port 53 at each local address, where Stalwart sends its updates.
@@ -461,6 +479,17 @@ mod tests {
         let l = ZoneLine::parse("www.example.test.   \t3600\tAAAA\t2001:db8::99").unwrap();
         assert_eq!((l.owner.as_str(), l.ttl, l.rtype.as_str(), l.rdata.as_str()), ("www.example.test", 3600, "AAAA", "2001:db8::99"));
         assert!(ZoneLine::parse(";; Changes between zone versions: 1 -> 2").is_none());
+    }
+
+    #[test]
+    fn only_a_missing_owner_reads_as_empty() {
+        // As knotc 3.4.6 prints them, behind `Knot::knotc`'s prefix.
+        assert!(no_such_owner(
+            "knotc zone-read example.org nope.example.org. TXT: error: (no such node in zone found) [example.org] nope.example.org. TXT"
+        ));
+        assert!(!no_such_owner("knotc zone-read missing.org: error: (no such zone found) [missing.org]"));
+        assert!(!no_such_owner("knotc zone-read example.org: error: failed to connect to socket '/run/knot/knot.sock' (not exists)"));
+        assert!(!no_such_owner("knotc: No such file or directory (os error 2)"));
     }
 
     #[test]
