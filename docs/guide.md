@@ -68,7 +68,8 @@ nothing.
    knot, nftables, unattended-upgrades.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.1 and verifies its pinned SHA-256.
-6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports),
+6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports)
+   as its own table, `inet posthold`, leaving other tables alone,
    daily security upgrades, and `stalwart.service`; sets the system hostname and its `127.0.1.1` line in `/etc/hosts`, and tells cloud-init to keep both.
 7. Renders `knot.conf`, restarting Knot when its listen settings change, and
    creates each zone with SOA, NS, A and, with IPv6, AAAA records through

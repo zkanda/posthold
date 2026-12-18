@@ -8,6 +8,7 @@ request renames that section to the new version.
 ## [Unreleased]
 
 ### Changed
+- `apply` replaces only Posthold's own firewall table, `inet posthold`. Before, it removed every table, including Docker's, fail2ban's or the provider's. Posthold's table no longer has a forward chain, so containers' forwarding works.
 - `posthold upgrade` downloads releases from GitHub instead of posthold.org. It still installs only a release signed with Posthold's key.
 
 ### Fixed

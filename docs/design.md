@@ -346,6 +346,8 @@ The nftables ruleset is generated from a typed `Ruleset` and allows inbound traf
 | 465/tcp | Mail submission |
 | 993/tcp | IMAP |
 
+Posthold owns one table, `inet posthold`, and `apply` replaces only that one (`destroy table`, not `flush ruleset`), so tables added by Docker, fail2ban or the provider stay. It has no forward chain: in nftables a drop is final across tables, so a forward chain with `policy drop` would break Docker's forwarding, and Debian leaves forwarding off anyway.
+
 Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans abusive IP addresses itself, so Posthold adds no fail2ban. Unattended upgrades install Debian security patches daily.
 
 ## Panel and websites

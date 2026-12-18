@@ -135,9 +135,11 @@ not in this repository.
   `apply.rs:757-777`). Stalwart fetches it from a GitHub release asset and
   serves it same-origin with JMAP. Pin and verify a SHA-256 and serve it
   locally, or turn off auto-update and name it in `SECURITY.md`.
-- [ ] **`flush ruleset`** (`src/firewall.rs:36`) wipes Docker's,
+- [x] **`flush ruleset`** (`src/firewall.rs:36`) wipes Docker's,
   fail2ban's or the provider's tables. Flush only `table inet posthold`, or
   document it.
+  Done: `destroy table inet posthold`, and no forward chain, whose drop
+  would have been final for Docker's tables too.
 - [x] **Root's queue reader** (`src/panel.rs:221-224`, `252-266`), once
   `serve` is not root: open with `O_NOFOLLOW | O_NONBLOCK`, require a
   regular file owned by the serve user, cap the size (about 64 KB).
