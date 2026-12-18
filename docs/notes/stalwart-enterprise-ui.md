@@ -130,7 +130,7 @@ Nothing in it points at an Enterprise page:
 
 - `templates/panel/status.html:95-97` and `templates/panel/account.html` link to
   `/webmail`, `/users` and `/account`.
-- `src/serve/panel.rs:80-82` redirects those to Stalwart's `/webmail`, `/admin`
+- `src/panel/http.rs:107-108` redirects those to Stalwart's `/webmail`, `/admin`
   and `/account`. `/admin` opens on the first page that isn't locked (Directory),
   not on the Dashboard.
 - `x:Trace/query` isn't called anywhere in Posthold's code. The error in the

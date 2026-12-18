@@ -21,9 +21,11 @@ the newest release before reporting.
 ## In scope
 
 - `posthold` itself: install, apply, check, backup, restore, migrate.
-- `posthold serve`: the name routing on ports 443 and 80, websites, and the
-  panel at `admin.<primary domain>`.
-- The configuration Posthold writes: firewall rules, `knot.conf`, systemd
+- `posthold panel` at `admin.<primary domain>`, and the requests it queues
+  for root.
+- The `nginx.conf` Posthold writes: the name routing on ports 443 and 80,
+  websites and redirects.
+- The other configuration Posthold writes: firewall rules, `knot.conf`, systemd
   units, file permissions, and Stalwart's settings that Posthold sets.
 
 Problems in Stalwart, Knot DNS, Bulwark or Debian themselves belong to those

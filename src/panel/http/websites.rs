@@ -312,7 +312,7 @@ pub(super) async fn add(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(fo
         Ok(c) => c,
         Err(e) => {
             eprintln!("posthold panel: {e}");
-            return message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-serve`.");
+            return message(StatusCode::INTERNAL_SERVER_ERROR, "posthold.toml unreadable", "See `journalctl -u posthold-panel`.");
         }
     };
     let request = domain(&form.domain).map(|domain| Request::AddDomain { domain });
@@ -331,7 +331,7 @@ pub(super) async fn add(State(p): State<Arc<Panel>>, headers: HeaderMap, Form(fo
                 return message(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Not added",
-                    "The request could not be queued; see `journalctl -u posthold-serve`.",
+                    "The request could not be queued; see `journalctl -u posthold-panel`.",
                 );
             }
             eprintln!("posthold panel: {} asked to add the domain {what}", session.user);
