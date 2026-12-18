@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.16] - 2026-12-18
+
 ### Security
 - `posthold upgrade` installs only a release signed with Posthold's release key, which is built into Posthold. It used to check a SHA-256 that came from the same place as the binary. The install commands check the signature too, with `ssh-keygen`.
 
