@@ -127,7 +127,8 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
 - **The test bed** (`tests/bed/`, rootless podman) runs install, apply, check,
   backup and restore end to end. It has fake DNS, Pebble for ACME and moto
   for S3. Run it for anything that touches Knot, Stalwart, ACME, systemd or
-  the firewall. See `tests/bed/README.md`.
+  the firewall: `tests/bed/bed.sh test` runs the whole sequence, and CI runs
+  it on pull requests labelled `bed`. See `tests/bed/README.md`.
 - **The real server** is last. Run a dev build there read-only (`check`), then
   delete it. `apply` runs only from a released binary.
 

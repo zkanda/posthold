@@ -12,6 +12,13 @@ tests/bed/bed.sh exec ph1 posthold install
 tests/bed/bed.sh down              # remove it all; images and the Stalwart download stay
 ```
 
+`tests/bed/bed.sh test` runs all of it in one go, on fresh servers: install
+on ph1, a second `apply` that must print only `apply: done`, `check`, backup
+setup and a backup into a new bucket, then a restore onto ph2 with ph1
+stopped, and `apply` and `check` there. It stops at the first failure. CI
+runs it nightly, and on pull requests labelled `bed`
+(`.github/workflows/bed.yml`).
+
 Run every Posthold command through `bed.sh exec`. It points ACME at Pebble.
 A plain `podman exec` would order from Let's Encrypt production.
 

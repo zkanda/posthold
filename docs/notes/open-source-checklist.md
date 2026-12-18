@@ -221,9 +221,11 @@ not in this repository.
   with bad or stale files, SNI dispatch end to end, security headers on
   every route, `write_file` modes, `upgrade` refusing a bad hash or version,
   `firewall.rs`, `probe.rs`.
-- [ ] **A scripted test-bed run in CI**: `bed.sh test` runs install, apply
+- [x] **A scripted test-bed run in CI**: `bed.sh test` runs install, apply
   (output exactly `apply: done` the second time), check (exit 0), backup and
   restore; nightly or on a label.
+  Done: `bed.sh test`, and `.github/workflows/bed.yml` (nightly, by hand,
+  and on pull requests labelled `bed`).
 - [ ] **One async runtime helper** for `acme`, `probe` and `rustic_s3`
   (five runtimes today; calling one from inside `serve` would panic), and
   `spawn_blocking` for file reads in panel handlers.
