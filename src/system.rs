@@ -28,8 +28,11 @@ pub fn run_visible(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()>
 }
 
 /// Owner of a written file: `root:root` unless given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner(pub &'static str, pub &'static str);
 pub const ROOT: Owner = Owner("root", "root");
+/// Root's files that `posthold serve` reads: its group may read them.
+pub const SERVE_READS: Owner = Owner("root", crate::paths::SERVE_USER);
 
 /// Writes `contents` atomically with `mode` and `owner`. Returns `true` if the
 /// file changed. A file with the same contents keeps its mode and owner fixed.
@@ -52,6 +55,49 @@ pub fn write_file(path: &str, contents: &str, mode: u32, owner: Owner) -> Result
 fn set_mode_owner(path: &str, mode: u32, owner: &Owner) -> Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| format!("{path}: {e}"))?;
     run("chown", &[&format!("{}:{}", owner.0, owner.1), path]).map(|_| ())
+}
+
+/// Whether `path` (not followed if a link) has `mode` and `owner`.
+pub fn has_mode_owner(path: &str, mode: u32, owner: &Owner) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(!m.file_type().is_symlink() && m.mode() & 0o7777 == mode && m.uid() == uid(owner.0)? && m.gid() == gid(owner.1)?)
+}
+
+/// Gives `path` `mode` and `owner` unless it has them. `true` if it changed.
+pub fn ensure_mode_owner(path: &str, mode: u32, owner: &Owner) -> Result<bool> {
+    if has_mode_owner(path, mode, owner)? {
+        return Ok(false);
+    }
+    set_mode_owner(path, mode, owner)?;
+    Ok(true)
+}
+
+/// A user's numeric id.
+pub fn uid(user: &str) -> Result<u32> {
+    let out = run("id", &["-u", user])?;
+    out.trim().parse().map_err(|_| format!("id -u {user}: {}", out.trim()))
+}
+
+/// A group's numeric id.
+pub fn gid(group: &str) -> Result<u32> {
+    let out = run("getent", &["group", group])?;
+    group_id(&out).ok_or_else(|| format!("getent group {group}: {}", out.trim()))
+}
+
+/// The id in a `getent group` line: `name:x:gid:members`.
+fn group_id(line: &str) -> Option<u32> {
+    line.trim().split(':').nth(2)?.parse().ok()
+}
+
+/// Creates a system user with a group of its own name, no login and no home
+/// directory, unless it exists. `true` if it created it.
+pub fn system_user(name: &str, home: &str) -> Result<bool> {
+    if run("id", &["-u", name]).is_ok() {
+        return Ok(false);
+    }
+    run("useradd", &["--system", "--user-group", "--home-dir", home, "--no-create-home", "--shell", "/usr/sbin/nologin", name])?;
+    Ok(true)
 }
 
 pub fn remove_file(path: &str) -> Result<()> {
@@ -114,7 +160,15 @@ pub fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Result<T>) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::wait_for;
+    use super::{group_id, wait_for};
+
+    #[test]
+    fn group_id_reads_getent_lines() {
+        assert_eq!(group_id("posthold-web:x:997:\n"), Some(997));
+        assert_eq!(group_id("root:x:0:"), Some(0));
+        assert_eq!(group_id("broken"), None);
+        assert_eq!(group_id(""), None);
+    }
     use std::time::{Duration, Instant};
 
     #[test]

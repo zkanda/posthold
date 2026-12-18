@@ -183,13 +183,13 @@ pub enum By {
     Panel,
 }
 
-/// Saves a check for the status page. Root only: the panel reads it through
-/// a read-only view.
+/// Saves a check for the status page. Root's file; `posthold serve` reads it
+/// as a member of its group, through a read-only view.
 pub fn save_status(report: Report, by: By) -> Result<()> {
     let status = Status { at: now(), by: Some(by), report };
     let json = serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(paths::PANEL_DIR).map_err(|e| format!("{}: {e}", paths::PANEL_DIR))?;
-    system::write_file(paths::PANEL_STATUS, &json, 0o600, system::ROOT).map(|_| ())
+    system::write_file(paths::PANEL_STATUS, &json, 0o640, system::SERVE_READS).map(|_| ())
 }
 
 /// The latest saved check, if there is one.
@@ -206,7 +206,7 @@ fn save_outcomes(new: Vec<Outcome>) -> Result<()> {
     let mut all: Vec<Outcome> = new.into_iter().rev().chain(load_outcomes()).collect();
     all.truncate(OUTCOMES_KEPT);
     let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    system::write_file(paths::PANEL_RESULTS, &json, 0o600, system::ROOT).map(|_| ())
+    system::write_file(paths::PANEL_RESULTS, &json, 0o640, system::SERVE_READS).map(|_| ())
 }
 
 /// Adds a request to the queue, written whole before it gets its `.json`
@@ -239,9 +239,16 @@ fn read_queued(path: &Path) -> Option<Queued> {
 const TAKEN: &str = "taken";
 
 /// The files in `dir` with this extension, in name order: the order queued.
+/// Plain files only: `posthold serve` owns the queue, and root must not
+/// follow a link or block on a pipe it put there.
 fn with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
+    let mut paths: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == ext))
+        .collect();
     paths.sort();
     paths
 }
@@ -359,6 +366,18 @@ mod tests {
         assert_eq!(running(&dir), Some(Request::Check));
         std::fs::rename(&p[0], p[0].with_extension(TAKEN)).unwrap();
         assert!(with_extension(&dir, "json").is_empty() && busy(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_queue_ignores_links_and_directories() {
+        let dir = std::env::temp_dir().join(format!("posthold-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dir.json")).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, r#"{"action":"check"}"#).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("link.json")).unwrap();
+        assert!(with_extension(&dir, "json").is_empty());
+        assert!(!busy(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

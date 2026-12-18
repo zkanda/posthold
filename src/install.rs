@@ -387,21 +387,7 @@ fn bootstrap_settings(cfg: &Config) -> Result<Bootstrap> {
 
 /// The stalwart system user and its config directory.
 pub(crate) fn stalwart_user() -> Result<()> {
-    if system::run("id", &["-u", "stalwart"]).is_err() {
-        system::run(
-            "useradd",
-            &[
-                "--system",
-                "--user-group",
-                "--home-dir",
-                "/var/lib/stalwart",
-                "--no-create-home",
-                "--shell",
-                "/usr/sbin/nologin",
-                "stalwart",
-            ],
-        )?;
-    }
+    system::system_user("stalwart", "/var/lib/stalwart")?;
     std::fs::create_dir_all("/etc/stalwart").map_err(|e| e.to_string())?;
     system::run("chown", &["stalwart:stalwart", "/etc/stalwart"])?;
     system::run("chmod", &["0750", "/etc/stalwart"]).map(|_| ())
