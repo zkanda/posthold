@@ -29,8 +29,8 @@ Re-running `up` rebuilds the images and restarts fakenet. A running Pebble and m
 
 | Address | Container | What |
 | --- | --- | --- |
-| 45.89.0.2 | `fakenet` | The servers' only resolver, from unbound: fake MX for gmail.com and outlook.com, PTR records for the servers, `example.test` sent to the server's own Knot, and everything else forwarded for real. It is also the MX preflight greets on port 25. |
-| 45.89.0.3 | `pebble` | ACME. It checks DNS-01 through fakenet. |
+| 45.89.0.2, 2a0e:89::2 | `fakenet` | The servers' only resolver, from unbound: fake MX for gmail.com and outlook.com, PTR records for the servers, `example.test` sent to the server's own Knot, and everything else forwarded for real. It is also the MX preflight greets on port 25. |
+| 45.89.0.3, 2a0e:89::3 | `pebble` | ACME. It checks DNS-01 through fakenet. |
 | 10.89.1.2 | `moto` | S3 with object lock, on port 5000. It keeps nothing once stopped. |
 | 45.89.0.10, .11 | test servers | Debian 13 booting systemd, with `posthold`, `stalwart` and Pebble's root copied in. Also at 2a0e:89::10 and ::11: the public network is dual-stack, and fakenet has their IPv6 PTR records too. |
 

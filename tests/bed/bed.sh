@@ -21,6 +21,10 @@ pub6_prefix=2a0e:89:
 priv_net=phpriv; priv_prefix=10.89.1
 fakenet_ip=$pub_prefix.2
 pebble_ip=$pub_prefix.3
+# Fixed IPv6 addresses too: left to podman, fakenet or Pebble can take the
+# test servers' ::10 or ::11.
+fakenet_ip6=$pub6_prefix:2
+pebble_ip6=$pub6_prefix:3
 moto_ip=$priv_prefix.2
 
 stalwart_url=$(sed -n '/STALWART_URL/,/;/s/.*"\(https:[^"]*\)".*/\1/p' "$repo/src/release.rs")
@@ -45,13 +49,13 @@ up() {
 
   say "fakenet ($fakenet_ip): resolver and fake MX"
   podman rm -f fakenet >/dev/null 2>&1 || true
-  podman run -d --name fakenet --network $pub_net:ip=$fakenet_ip posthold-fakenet
+  podman run -d --name fakenet --network $pub_net:ip=$fakenet_ip,ip=$fakenet_ip6 posthold-fakenet
 
   # Pebble and moto keep their accounts, orders and buckets in memory only:
   # a running one is kept, or the servers' stored ACME accounts and backups
   # would point at state that no longer exists.
   say "Pebble ($pebble_ip): ACME, checking DNS-01 through fakenet"
-  start_once pebble --network $pub_net:ip=$pebble_ip -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 \
+  start_once pebble --network $pub_net:ip=$pebble_ip,ip=$pebble_ip6 -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 \
     ghcr.io/letsencrypt/pebble:latest -config test/config/pebble-config.json -dnsserver $fakenet_ip:53
 
   say "moto ($moto_ip): S3 with object lock"
