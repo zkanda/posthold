@@ -8,7 +8,7 @@ request renames that section to the new version.
 ## [Unreleased]
 
 ### Changed
-- Commands that change the server run one at a time. A second one prints `posthold: waiting for another posthold command to finish` and waits, so two changes to `posthold.toml` no longer overwrite each other.
+- Commands that change the server run one at a time. A second one prints `posthold: waiting for another posthold command to finish` and waits, so two changes to `posthold.toml` made by posthold, from the command line or the panel, no longer overwrite each other. Editing the file by hand is not covered: see "One change at a time" in the guide.
 - `posthold upgrade` downloads releases from GitHub instead of posthold.org. It still installs only a release signed with Posthold's key.
 
 ### Fixed

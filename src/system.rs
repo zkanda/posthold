@@ -25,6 +25,7 @@ fn lock_at(path: &str, waiting: impl FnOnce()) -> Result<Lock> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
@@ -254,20 +255,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("posthold.lock").to_string_lossy().into_owned();
         let first = lock_at(&path, || panic!("nothing holds it yet")).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (through_tx, through_rx) = std::sync::mpsc::channel();
         let second = {
             let path = path.clone();
             std::thread::spawn(move || {
-                let waited = std::cell::Cell::new(false);
-                let lock = lock_at(&path, || waited.set(true)).unwrap();
-                tx.send(waited.get()).unwrap();
+                let lock = lock_at(&path, || waiting_tx.send(()).unwrap()).unwrap();
+                through_tx.send(()).unwrap();
                 drop(lock);
             })
         };
-        // Still held: the second one is waiting, not through.
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        // The second one reports that it waits, and stays waiting while the first holds the lock.
+        waiting_rx.recv_timeout(Duration::from_secs(5)).expect("the second command said it was waiting");
+        assert!(through_rx.recv_timeout(Duration::from_millis(200)).is_err(), "it got through while the lock was held");
         drop(first);
-        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "the second command said it was waiting");
+        through_rx.recv_timeout(Duration::from_secs(5)).expect("it got through once the lock was free");
         second.join().unwrap();
         std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("link")).unwrap();
         assert!(lock_at(&dir.join("link").to_string_lossy(), || ()).is_err(), "a link is refused");
