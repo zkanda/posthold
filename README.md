@@ -41,10 +41,9 @@ On the server, as root:
 
 ```
 cd /tmp
-v=$(curl -fsSL https://posthold.org/releases/latest)
 curl -fsSL --remote-name-all \
-  https://posthold.org/releases/$v/posthold-x86_64-linux \
-  https://posthold.org/releases/$v/posthold-x86_64-linux.sig
+  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux \
+  https://github.com/zkanda/posthold/releases/latest/download/posthold-x86_64-linux.sig
 echo 'posthold ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPMSGkTNRsBF9QmyOiOWeJw8Y3/bHKL8URQgEY70GaNJ' > posthold.signers
 ssh-keygen -Y verify -f posthold.signers -I posthold -n posthold-release \
   -s posthold-x86_64-linux.sig < posthold-x86_64-linux &&

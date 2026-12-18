@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Changed
+- `posthold upgrade` downloads releases from GitHub instead of posthold.org. It still installs only a release signed with Posthold's key.
+
 ### Fixed
 - A link, pipe or directory in the panel's queue is removed instead of stopping the queue: before, it kept starting `posthold queue` until systemd gave up, and the panel's requests stopped running.
 - A power loss while Posthold writes a file can no longer leave it empty: each file reaches the disk before it replaces the old one.

@@ -1,8 +1,10 @@
 name: Release
 
-# A tag vX.Y.Z publishes a GitHub release with the posthold binary for
-# x86_64 Linux and its SHA-256, with that version's CHANGELOG.md section as
-# its notes. Run by hand to build without releasing.
+# A tag vX.Y.Z makes a draft GitHub release with the posthold binary for
+# x86_64 Linux, its SHA-256 and a `version` file, with that version's
+# CHANGELOG.md section as its notes. The maintainer signs the binary, attaches
+# the .sig and publishes the draft (site/README.md). Run by hand to build
+# without releasing.
 on:
   push:
     tags: ["v*"]
@@ -55,6 +57,7 @@ jobs:
           cp target/release/posthold dist/posthold-x86_64-linux
           strip dist/posthold-x86_64-linux
           cd dist && sha256sum posthold-x86_64-linux > posthold-x86_64-linux.sha256
+          cargo metadata --no-deps --format-version 1 --manifest-path ../Cargo.toml | jq -r '.packages[0].version' > version
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -65,4 +68,4 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Posthold $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --title "Posthold $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

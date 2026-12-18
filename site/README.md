@@ -58,25 +58,38 @@ plain text without a charset, so keep `CHANGELOG.md` to ASCII.
 
 ## Releases
 
-`posthold upgrade` and the install commands download from `releases/` on
-this site: `releases/latest` holds the newest version, and
-`releases/<version>/` the binary, its signature (`.sig`) and its `.sha256`.
-After the release workflow publishes a tag, sign it on your own machine and
-copy it here, `latest` last:
+Releases are on GitHub: `posthold upgrade` reads the latest release's
+`version` file, and the install commands download its binary and signature
+(`.sig`). The release workflow makes a draft from a `vX.Y.Z` tag. Sign the
+binary on your own machine, attach the `.sig`, then publish the draft:
 
 ```bash
-v=0.0.14
+v=0.0.17
 mkdir -p /tmp/release-$v && cd /tmp/release-$v
 gh release download v$v -R zkanda/posthold
 sha256sum -c posthold-x86_64-linux.sha256
 ssh-keygen -Y sign -f ~/.ssh/posthold-release -n posthold-release posthold-x86_64-linux
+gh release upload v$v posthold-x86_64-linux.sig -R zkanda/posthold
+gh release edit v$v --draft=false --latest -R zkanda/posthold
+```
+
+Until it is published, a draft is invisible to installs and upgrades, so no
+server sees a release without its signature.
+
+The signing key, `~/.ssh/posthold-release`, never goes to GitHub or to the
+server: then neither can publish a release that servers install. Its public
+half is `SIGNING_KEY` in `src/release.rs`, and is in the install commands in
+`README.md` and `index.html`.
+
+### Until every server runs 0.0.17
+
+Posthold 0.0.16 and older read releases from `releases/` on this site, so
+copy each release here too, `latest` last:
+
+```bash
 rsync -rtv --chown=root:root --chmod=F644 --mkpath posthold-x86_64-linux posthold-x86_64-linux.sig posthold-x86_64-linux.sha256 \
   root@mail.posthold.org:/var/lib/posthold/www/posthold.org/releases/$v/
 echo $v > latest && rsync -tv --chown=root:root --chmod=F644 latest root@mail.posthold.org:/var/lib/posthold/www/posthold.org/releases/
 ```
 
-The signing key, `~/.ssh/posthold-release`, never goes to GitHub or to the
-server: then neither can publish a release that servers install. Its public
-half is `SIGNING_KEY` in `src/release.rs`, and is in the install commands in
-`README.md` and `index.html`. The `.sha256` is for Posthold 0.0.15 and
-older, whose `upgrade` checks only that.
+Once they have upgraded, delete `releases/` from the server.
