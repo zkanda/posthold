@@ -65,13 +65,14 @@ One typed file, `/etc/posthold/posthold.toml`, is the desired state, and `postho
 struct Config {
     hostname: Fqdn,          // mail.example.com
     ipv4: PublicIpv4,
+    ipv6: Option<PublicIpv6>, // none: mail over IPv4 only
     admin_email: Email,
     domains: Vec<Fqdn>,      // first one is the primary domain
     backup: Backup,          // local copy, optional S3 bucket
 }
 ```
 
-IPv6 and external secondary nameservers are planned and not yet in `Config`.
+External secondary nameservers are planned and not yet in `Config`.
 
 | Boundary | Type source | Wire | Checked when |
 | --- | --- | --- | --- |
@@ -96,10 +97,10 @@ The `registry` crate is licensed `AGPL-3.0-only OR LicenseRef-SEL`, so Posthold 
 
 ## Install and lifecycle
 
-The admin downloads one signed, static `posthold` binary and runs `posthold install`. It asks four questions (hostname, primary domain, admin email, public IPv4 address), writes `posthold.toml`, then runs the same `posthold apply` used for every later change.
+The admin downloads one signed, static `posthold` binary and runs `posthold install`. It asks five questions (hostname, primary domain, admin email, public IPv4 address, public IPv6 address or none), writes `posthold.toml`, then runs the same `posthold apply` used for every later change.
 
-1. **Preflight** refuses to continue unless the server runs Debian 13, has a public IPv4 address and can reach port 25 outbound. It reports, but does not block on, a missing reverse-DNS (PTR) record.
-2. **Delegation first.** After its questions, install prints the glue records and nameservers for the registrar and waits for Enter. Delegation needs only the hostname and IPv4 address. Set later, resolvers keep the registrar’s placeholder records cached for hours; on the field test that delayed DKIM activation and the Let’s Encrypt certificate.
+1. **Preflight** refuses to continue unless the server runs Debian 13, has a public IPv4 address and can reach port 25 outbound. It reports, but does not block on, a missing reverse-DNS (PTR) record for either address.
+2. **Delegation first.** After its questions, install prints the glue records and nameservers for the registrar and waits for Enter. Delegation needs only the hostname and addresses. Set later, resolvers keep the registrar’s placeholder records cached for hours; on the field test that delayed DKIM activation and the Let’s Encrypt certificate.
 3. **Packages.** Posthold pins Stalwart and Bulwark in its release manifest and checks Stalwart's download against a pinned SHA-256. Knot comes from Debian 13, so it follows Debian's security updates.
 4. **Secrets.** Posthold generates one TSIG key, `stalwart`, for Stalwart's DNS updates.
 5. **Knot.** Posthold renders `knot.conf` from `KnotConf` and creates each zone through the control socket with SOA, NS and A/AAAA records. A zone with no zone file cannot be created by an RFC 2136 update (Knot answers SERVFAIL), so the control socket is the one way in for Posthold.
@@ -109,13 +110,13 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 7. **Webmail.** Posthold creates the Bulwark Lite `Application` under `/webmail` and runs the `UpdateApps` action.
 8. **Listeners.** Posthold removes the POP3 and ManageSieve listeners, binds HTTP to `127.0.0.1:8080` for its own use, and restarts Stalwart. A reload does not apply listener changes; a restart does.
 
-   Every domain publishes Stalwart’s default record list except CAA, which Posthold writes itself (DNS with Knot, below). Outbound mail goes over IPv4 only: Posthold publishes no AAAA record, IPv6 reverse DNS or IPv6 in SPF.
+   Every domain publishes Stalwart’s default record list except CAA, which Posthold writes itself (DNS with Knot, below). Outbound mail goes over IPv4 only unless `posthold.toml` sets `ipv6`; see IPv6, below.
 9. **Firewall and OS.** Posthold applies the nftables ruleset, enables unattended security upgrades and sets the system hostname from posthold.toml. On cloud images it also sets cloud-init’s preserve\_hostname, so a reboot keeps the name.
 10. **Handoff.** Posthold repeats the delegation steps and prints the DS record with when to add it: 24 to 48 hours after the nameserver change. Sooner, resolvers still holding the old nameservers fetch DNSKEYs from the registrar’s servers, find none and reject the zone. Then it runs `posthold check`, which lists each DKIM key’s stage: mail is unsigned until a key is active.
 
 | Command | Does |
 | --- | --- |
-| `posthold install` | First run only: preflight, the four questions, then `apply` |
+| `posthold install` | First run only: preflight, the five questions, then `apply` |
 | `posthold apply` | Reconciles the system with `posthold.toml` |
 | `posthold domain add example.org` | Planned: edits `posthold.toml`, then `apply` |
 | `posthold check` | Runs every status check and prints the report |
@@ -149,7 +150,7 @@ The field test on 16 December 2026 used a Hetzner Cloud server running Debian 13
 | Stalwart’s DNS records never reached Knot | The Debian package started Knot with a config that listens nowhere; a reload opened no sockets | Restart Knot when `server:` changes or port 53 is closed (v0.0.2) |
 | `check` missed that Knot was not listening | It read zones only through the control socket | Query SOA over UDP and TCP on loopback (v0.0.2) |
 | CAA never published | The domain bootstrap creates lacks CAA, and `apply` compared only the DNS server | Enforce the full record list (v0.0.3) |
-| Mail could leave over IPv6 | Stalwart’s MX route defaults to IPv4 then IPv6 | Route set to IPv4 only (v0.0.3) |
+| Mail could leave over IPv6 | Stalwart’s MX route defaults to IPv4 then IPv6 | Route set to IPv4 only (v0.0.3); IPv6 again only with `ipv6` set (see IPv6) |
 | System hostname kept the provider’s name | Install never set it | Set from `posthold.toml`; cloud-init told to keep it (v0.0.3) |
 | Outbound mail unsigned for the first hours | DKIM keys stayed pending: resolvers cached the registrar’s records from before delegation | `check` lists each key’s stage; install asks for delegation first |
 | Install sat silent for minutes after Done | The wait counted attempts, not seconds, and printed nothing | Real deadlines with progress lines; HTTP timeouts on calls to Stalwart (v0.0.3) |
@@ -169,7 +170,7 @@ Knot is authoritative for every hosted domain, and no one edits zone files. Post
 
 | Writer | Channel | Record types | Records |
 | --- | --- | --- | --- |
-| Posthold | Control socket | SOA, NS, A, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname; CAA; `_acme-challenge` TXT while a website certificate is ordered |
+| Posthold | Control socket | SOA, NS, A, AAAA, CAA, TXT | Zone apex, `www`, `ns1`, `ns2`, the server hostname, the panel (A, and AAAA with `ipv6`); CAA; `_acme-challenge` TXT while a website certificate is ordered |
 | Posthold, from `[[record]]` | Control socket, one value at a time | A, AAAA, CNAME, TXT, MX, SRV | The operator's custom records; see below |
 | Stalwart | RFC 2136, TSIG key `stalwart` | MX, TXT, CNAME, SRV, TLSA | MX, SPF, DKIM (RSA and Ed25519), DMARC, TLS-RPT, MTA-STS, `autoconfig`, `autodiscover`, client-setup TXT, SRV, TLSA |
 | Knot | Itself | DNSKEY, RRSIG, NSEC3, CDS, CDNSKEY | DNSSEC |
@@ -218,6 +219,19 @@ DNSSEC decisions:
 **Custom records.** Mail-in-a-Box's `custom.yaml` becomes `[[record]]` tables in `posthold.toml`: a typed name (labels may start with `_`, the first may be `*`), a TTL, and per-type data (`A`, `AAAA`, `CNAME`, `TXT`, `MX`, `SRV`). Config validation refuses names outside the hosted domains and the A records Posthold publishes; `apply` refuses, from Stalwart's computed zone, any (owner, type) Stalwart owns, except TXT at a name it does not own, where Stalwart keeps other values beside its SPF (`crates/services/src/task_manager/tasks/dns.rs`). Because of that, Posthold never replaces an RRset for a custom record: it adds and removes single values (a removal rewrites the RRset without the value; see above), and keeps the values it added in `/var/lib/posthold/custom-records.json`, so it removes only those once they leave the config.
 
 Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. Both names are one machine, so when it is down every hosted domain stops resolving, and senders eventually bounce mail instead of queueing it. An external secondary is planned; see the next section.
+
+### IPv6
+
+`ipv6` in `posthold.toml` is optional, typed `PublicIpv6`: global unicast (2000::/3), not documentation, 6to4 or the IETF protocol block, so never link-local, unique local, loopback or a mapped IPv4 address. Install offers the source address of the IPv6 default route, when it is public; `none` declines. Without it, nothing changes from IPv4 only. With it:
+
+- **AAAA records.** `apply::own_records` adds an AAAA beside every A it publishes. A `[[record]]` may not take those names' AAAA, as with A. When `ipv6` leaves the config, `apply` removes each AAAA at those names that no `[[record]]` asks for: only Posthold and `[[record]]` write addresses there. Once a `[[record]]` takes the panel's name, `apply` removes the panel's AAAA the same way, and its A only if it is `ipv4`. `check` reports each such leftover value, and each of Posthold's RRsets whose values differ from the config, not only a missing one.
+- **Sending.** Stalwart's MX route goes from IPv4 only to IPv4 then IPv6, and the `default` connection strategy (the one the outbound strategy names) binds IPv6 connections to the address, through `localIps`. IPv4 stays unbound: `ipv4` may be a provider's NAT address that is not on the host. IPv4 first, because Gmail holds IPv6 senders to stricter rules (PTR, and SPF or DKIM), and IPv4 is the path already tested at each receiver. Stalwart reads both at start, so a change restarts it.
+- **SPF.** Unchanged: Stalwart publishes `v=spf1 mx -all` at each domain and `v=spf1 a -all` at the hostname, and `mx` and `a` match AAAA records too.
+- **Knot and the firewall.** Knot already listens on `::` when the kernel has IPv6, and Stalwart's listeners bind `[::]`. The nftables table is `inet`, so its rules cover both families, and it accepts ICMPv6, which neighbour discovery needs.
+- **Glue.** `install` and `restore` print IPv6 glue for `ns1` and `ns2` beside the IPv4 glue. When `apply` changes or removes `ns1`'s AAAA in an existing zone, it prints what to set or remove at the registrar. `restore` never offers the backed-up server's IPv6 address as the default, only the one detected on the new host. A restored `[[record]]` AAAA at one of Posthold's names refuses IPv6, and restore asks again.
+- **`check`.** Each AAAA is served, the address is on this host (a socket binds to it), its PTR is the hostname, and Stalwart's route and source address match. Gmail refuses IPv6 mail from an address without a matching PTR, so a wrong one fails; only the hosting provider can set it.
+
+In the test bed, the public network is dual-stack (`2a0e:89::/64`) and fakenet holds PTR records for the servers' IPv6 addresses. Mail out over IPv6 is not tested there: mail to other domains stays queued in the bed.
 
 ### Secondary nameserver (planned)
 
@@ -283,6 +297,8 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
 | Firewall | The nftables ruleset is not loaded | Built |
 | Reverse DNS | The PTR record for `ipv4` is not the hostname | Planned; install's preflight reports it |
+| IPv6 | With `ipv6` set: the address is on no interface of this host, or its PTR record is not the hostname; without it, a lookup error is a warning | Built |
+| Outbound route | Stalwart's MX route or source address differs from `posthold.toml`: IPv4 only, or IPv4 then IPv6 from `ipv6` | Built |
 | Outbound port 25 | The server cannot open an SMTP connection to the outside | Planned; install's preflight checks it |
 | Blocklists | `warn` when the server's IPv4 address is on Spamhaus ZEN, Barracuda or PSBL, or a domain is on Spamhaus DBL or URIBL, with where to ask for removal. Each list is asked at its own nameservers, because Spamhaus and URIBL refuse queries through shared resolvers such as a hosting provider's, and each lookup first asks for the list's always-listed test entry, so a list that does not really answer reads "could not check" (`info`), never "not listed". SpamCop, Mailspike and SURBL are left out: their test entries do not answer this way | Built |
 | Delegation | The parent zone's NS or glue records differ from what Posthold serves | Planned |
@@ -310,7 +326,7 @@ Install creates the repository password, prints it once, to be stored off the se
 
 The bucket must have S3 object lock, so a stolen key cannot delete the backups. Most providers only offer it when the bucket is created; setup refuses a bucket without it. Setup makes new objects locked for 30 days in governance mode, unless the bucket already locks for 30 days or more, and sets a lifecycle rule that deletes data a day after it is unused and unlocked. The rule leaves out delete-marker cleanup (`ExpiredObjectDeleteMarker`): Backblaze B2 accepts it only paired with an expiration by days, which would hide current data, and removes orphan markers itself. On other providers the markers stay; they hold no data. A lock counts from upload, so each backup extends the lock of every object still in use once fewer than 7 days are left; otherwise mail older than a month would sit unlocked. rustic needs no lock files and its backups never delete, so it works under object lock; pruning only adds delete markers. Uploads carry Content-MD5, which object lock requires. Governance mode was chosen over compliance so that locked data can be deleted early, at the cost that a key allowed to bypass governance can delete it too.
 
-`posthold restore` on a fresh server asks where the backup is: the bucket, or a directory holding a copy of `/var/backups/posthold`. It installs the pinned versions and reads the newest snapshot. It runs `knotc zone-restore +journal`, then `stalwart --restore-backup`, then `apply`, a first backup and `check`. It asks for the new server’s IPv4 and, when it changed, prints the new glue records. The restored database also holds the backup task that made the snapshot; restore removes it. After an attack on the bucket, the repository as it was before is copied out of the locked versions (for example `rclone copy --s3-version-at`) and restored from that directory. In container tests, restores onto new addresses from the locked bucket and from a copied local repository each brought back every message (3 users, 8 mailboxes each), the same DKIM keys and the same DNSSEC keys, so the DS records stay valid.
+`posthold restore` on a fresh server asks where the backup is: the bucket, or a directory holding a copy of `/var/backups/posthold`. It installs the pinned versions and reads the newest snapshot. It runs `knotc zone-restore +journal`, then `stalwart --restore-backup`, then `apply`, a first backup and `check`. It asks for the new server’s IPv4 and IPv6 and, when either changed, prints the new glue records. The restored database also holds the backup task that made the snapshot; restore removes it. After an attack on the bucket, the repository as it was before is copied out of the locked versions (for example `rclone copy --s3-version-at`) and restored from that directory. In container tests, restores onto new addresses from the locked bucket and from a copied local repository each brought back every message (3 users, 8 mailboxes each), the same DKIM keys and the same DNSSEC keys, so the DS records stay valid.
 
 ### Security
 

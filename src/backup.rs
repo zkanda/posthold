@@ -22,7 +22,7 @@
 use crate::rustic_s3::S3Repo;
 use crate::{
     apply::{self, Result},
-    config::{Backup, BackupTarget, Bucket, Config, PublicIpv4, S3Endpoint},
+    config::{Backup, BackupTarget, Bucket, Config, PublicIpv4, PublicIpv6, S3Endpoint},
     install,
     knot::{self, Knot, KnotConf, TsigKey},
     paths,
@@ -658,7 +658,23 @@ pub fn restore() -> Result<()> {
     let old_ip = cfg.ipv4;
     let detected = install::detect_ipv4().and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok());
     cfg.ipv4 = install::ask_typed("This server's public IPv4 address", Some(&detected.unwrap_or(old_ip).to_string()))?;
-    cfg.validate()?;
+    // The old server's IPv6 address is never the default: on another host it
+    // would publish AAAA records for a machine this is not.
+    let old_ipv6 = cfg.ipv6;
+    if let Some(ip) = old_ipv6 {
+        println!("  The backed-up server's IPv6 address was {ip}.");
+    }
+    loop {
+        cfg.ipv6 = install::ask_ipv6(install::detect_ipv6())?;
+        match cfg.validate() {
+            Ok(()) => break,
+            // A `[[record]]` from before IPv6 may hold an AAAA Posthold would now publish.
+            Err(e) if cfg.ipv6.is_some() => {
+                println!("  {e}\n  Answer none, then remove that [[record]] and add ipv6 to posthold.toml after the restore.")
+            }
+            Err(e) => return Err(e),
+        }
+    }
     secrets.save()?;
 
     install::step("Installing Stalwart");
@@ -714,8 +730,19 @@ pub fn restore() -> Result<()> {
 
     install::step("Done");
     if cfg.ipv4 != old_ip {
-        println!("This server's address changed from {old_ip} to {}. At your registrar, update:", cfg.ipv4);
+        println!("This server's address changed from {old_ip} to {}.", cfg.ipv4);
+    }
+    if cfg.ipv6 != old_ipv6 {
+        let show = |ip: Option<PublicIpv6>| ip.map_or("none".to_string(), |ip| ip.to_string());
+        println!("This server's IPv6 address changed from {} to {}.", show(old_ipv6), show(cfg.ipv6));
+    }
+    let ns_glue = cfg.zones().any(|z| cfg.hostname.child("ns1").is_in(z));
+    if cfg.ipv4 != old_ip || (cfg.ipv6 != old_ipv6 && ns_glue) {
+        println!("At your registrar, update:");
         install::print_delegation(&cfg);
+        if old_ipv6.is_some() && cfg.ipv6.is_none() && ns_glue {
+            println!("    and remove the IPv6 glue records of ns1 and ns2.");
+        }
         println!("The DS record stays as it is: the DNSSEC keys came back with the backup.\n");
     }
     if cfg.backup.s3.is_none() {

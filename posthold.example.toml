@@ -3,6 +3,8 @@
 hostname = "mail.example.com"
 # Placeholder: replace with this server's public address.
 ipv4 = "1.2.3.4"
+# Optional: this server's public IPv6 address. Without it, mail goes over IPv4 only.
+# ipv6 = "2001:db8::1"
 admin_email = "postmaster@example.net"
 domains = ["example.com", "example.org"]
 

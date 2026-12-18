@@ -2,7 +2,10 @@
 
 use crate::{paths, system};
 use serde::{Deserialize, Serialize};
-use std::{fmt, net::Ipv4Addr};
+use std::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 /// A lowercase, absolute-free DNS name, validated at parse time.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -221,6 +224,47 @@ impl fmt::Display for PublicIpv4 {
     }
 }
 
+/// An IPv6 address other servers can reach: global unicast (2000::/3), not
+/// documentation (2001:db8::/32, 3fff::/20), 6to4 (2002::/16) or the IETF
+/// protocol block (2001::/23, with Teredo and benchmarking). So never
+/// link-local, unique local, loopback, multicast or a mapped IPv4 address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PublicIpv6(Ipv6Addr);
+
+impl TryFrom<String> for PublicIpv6 {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        let ip: Ipv6Addr = s.trim().parse().map_err(|_| format!("invalid IPv6 address {s:?}"))?;
+        let [a, b, ..] = ip.segments();
+        let global = a & 0xe000 == 0x2000;
+        let special = (a == 0x2001 && b == 0x0db8) || a & 0xfff0 == 0x3ff0 || a == 0x2002 || (a == 0x2001 && b & 0xfe00 == 0);
+        if global && !special {
+            Ok(PublicIpv6(ip))
+        } else {
+            Err(format!("{ip} is not a public address: other mail servers cannot reach it"))
+        }
+    }
+}
+
+impl From<PublicIpv6> for String {
+    fn from(ip: PublicIpv6) -> String {
+        ip.0.to_string()
+    }
+}
+
+impl PublicIpv6 {
+    pub fn addr(&self) -> Ipv6Addr {
+        self.0
+    }
+}
+
+impl fmt::Display for PublicIpv6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// An S3 endpoint URL. HTTPS, except plain HTTP to a private IPv4 address
 /// (a storage server on the same network): credentials never cross the
 /// internet unencrypted.
@@ -340,6 +384,10 @@ pub struct Config {
     pub hostname: Fqdn,
     /// Public IPv4 address, published in A and glue records.
     pub ipv4: PublicIpv4,
+    /// Public IPv6 address, if the server has one: published in AAAA and glue
+    /// records, and the source of mail sent over IPv6. None: IPv4 only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<PublicIpv6>,
     /// Where failure reports go. Best outside the hosted domains.
     pub admin_email: Email,
     /// Hosted domains. The first is the primary one.
@@ -481,7 +529,7 @@ fn merge(doc: &mut toml_edit::Table, old: &toml::Table, new_doc: &toml_edit::Tab
 
 #[cfg(test)]
 mod tests {
-    use super::{Backup, Bucket, Config, PublicIpv4, S3Endpoint};
+    use super::{Backup, Bucket, Config, PublicIpv4, PublicIpv6, S3Endpoint};
 
     #[test]
     fn admin_email_cannot_be_a_hosted_postmaster() {
@@ -593,5 +641,39 @@ mod tests {
         ] {
             assert!(PublicIpv4::try_from(bad.to_string()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn public_ipv6() {
+        for ok in ["2a01:4f8:c17:1234::1", "2001:200::1", "2600::1", "2c0f:fb50::1"] {
+            assert!(PublicIpv6::try_from(ok.to_string()).is_ok(), "{ok}");
+        }
+        for bad in [
+            "::",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "fc00::1",
+            "ff02::1",
+            "::ffff:45.10.20.30",
+            "64:ff9b::1.2.3.4",
+            "2001:db8::1",
+            "2001::1",
+            "2001:1ff::1",
+            "2002:c000:204::1",
+            "3fff::1",
+            "4000::1",
+            "45.10.20.30",
+            "mail",
+        ] {
+            assert!(PublicIpv6::try_from(bad.to_string()).is_err(), "{bad}");
+        }
+        // Optional: a config without it is IPv4 only, and saving keeps it out.
+        let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        assert!(cfg.ipv6.is_none() && !toml::to_string(&cfg).unwrap().contains("ipv6"));
+        let text = "hostname = \"mail.example.com\"\nipv4 = \"45.10.20.30\"\nipv6 = \"2a01:4f8::1\"\nadmin_email = \"me@example.net\"\ndomains = [\"example.com\"]\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.ipv6.map(|ip| ip.to_string()).as_deref(), Some("2a01:4f8::1"));
+        assert!(toml::from_str::<Config>(&text.replace("2a01:4f8::1", "fe80::1")).is_err());
     }
 }

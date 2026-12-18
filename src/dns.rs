@@ -19,9 +19,22 @@ const PTR: u16 = 12;
 const MX: u16 = 15;
 
 /// The names in the PTR records of `ip`; empty if it has none.
-pub fn ptr(ip: Ipv4Addr) -> Result<Vec<String>> {
-    let [a, b, c, d] = ip.octets();
-    Ok(query(&format!("{d}.{c}.{b}.{a}.in-addr.arpa"), PTR)?.into_iter().map(|(_, n)| n).collect())
+pub fn ptr(ip: IpAddr) -> Result<Vec<String>> {
+    Ok(query(&reverse_name(ip), PTR)?.into_iter().map(|(_, n)| n).collect())
+}
+
+/// The name a PTR record for `ip` lives at: `in-addr.arpa`, or one nibble per label under `ip6.arpa`.
+fn reverse_name(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+        }
+        IpAddr::V6(v6) => {
+            let nibbles: Vec<String> = v6.octets().iter().rev().flat_map(|b| [b & 0xf, b >> 4]).map(|n| format!("{n:x}")).collect();
+            format!("{}.ip6.arpa", nibbles.join("."))
+        }
+    }
 }
 
 /// The mail exchangers of `domain`, most preferred first; empty if it has none.
@@ -301,5 +314,14 @@ mod tests {
     #[test]
     fn pointer_loop_is_error() {
         assert!(read_name(&[0xc0, 0], 0).is_err());
+    }
+
+    #[test]
+    fn reverse_names() {
+        assert_eq!(reverse_name("45.89.0.10".parse().unwrap()), "10.0.89.45.in-addr.arpa");
+        assert_eq!(
+            reverse_name("2a01:4f8:c17::1".parse().unwrap()),
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.7.1.c.0.8.f.4.0.1.0.a.2.ip6.arpa"
+        );
     }
 }
