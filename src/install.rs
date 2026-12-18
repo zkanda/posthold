@@ -12,6 +12,7 @@ use crate::{
     paths, release,
     stalwart::Stalwart,
     system::{self, ROOT},
+    units,
 };
 use registry::schema::{
     enums::{IpProtocol, LogRotateFrequency, TracingLevel, TsigAlgorithm},
@@ -375,8 +376,8 @@ pub(crate) fn stalwart_binary() -> Result<bool> {
         return Err(format!("installed stalwart reports version {:?}", version.trim()));
     }
     println!("stalwart {} installed at {} (sha256 verified)", release::STALWART_VERSION, paths::STALWART_BIN);
-    if system::run("systemctl", &["is-active", "--quiet", "stalwart"]).is_ok() {
-        system::systemctl(&["restart", "stalwart"])?;
+    if units::is_active(units::STALWART) {
+        system::systemctl(&["restart", units::STALWART])?;
         println!("stalwart: restarted on {}", release::STALWART_VERSION);
     }
     Ok(true)
@@ -564,7 +565,7 @@ fn bootstrap(cfg: &Config) -> Result<()> {
 
     if Path::new(paths::STALWART_CONF).exists() && Path::new(paths::STALWART_ADMIN).exists() {
         println!("stalwart already bootstrapped");
-        system::systemctl(&["enable", "--now", "stalwart"])?;
+        system::systemctl(&["enable", "--now", units::STALWART])?;
         return Ok(());
     }
 
@@ -573,8 +574,8 @@ fn bootstrap(cfg: &Config) -> Result<()> {
     let env = format!("STALWART_RECOVERY_ADMIN=posthold:{password}\nSTALWART_RECOVERY_MODE_BIND=127.0.0.1\n");
     system::write_file(paths::BOOTSTRAP_ENV, &env, 0o600, ROOT)?;
     system::systemctl(&["daemon-reload"])?;
-    system::systemctl(&["enable", "stalwart"])?;
-    system::systemctl(&["restart", "stalwart"])?;
+    system::systemctl(&["enable", units::STALWART])?;
+    system::systemctl(&["restart", units::STALWART])?;
     let setup = Stalwart::new(paths::STALWART_URL, "posthold", &password);
     setup.wait_ready(90)?;
 
@@ -584,7 +585,7 @@ fn bootstrap(cfg: &Config) -> Result<()> {
     println!("stalwart: administrator {} created (credentials in {})", admin.username, paths::STALWART_ADMIN);
 
     system::remove_file(paths::BOOTSTRAP_ENV)?;
-    system::systemctl(&["restart", "stalwart"])?;
+    system::systemctl(&["restart", units::STALWART])?;
     Stalwart::local()?.wait_ready(90)
 }
 

@@ -31,6 +31,7 @@ guide in the same PR as the behavior it describes.
   - `web::routes(&Config)`: the routing table for `apply`, `check` and `nginx.conf`
   - `NginxConf::render`: `nginx.conf`, the whole file
   - `KnotConf::render`: `knot.conf`
+  - `units::Unit::render`: the systemd units Posthold writes
   - `Knot::read`: Knot's zone text
   - `stalwart::id` and `id_str`: Stalwart's registry ids
   - `apply::own_records`: the records Posthold publishes for itself
@@ -95,6 +96,7 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/blocklist.rs`: `check`'s blocklist lookups
 - `src/firewall.rs`: the nftables ruleset
 - `src/system.rs`: checked wrappers around commands, files and services
+- `src/units.rs`: the systemd units Posthold writes, their names, and `is_active` / `is_enabled`
 - `src/release.rs`, `src/paths.rs`: pinned versions, the release signing key and the fixed file layout
 - `src/upgrade.rs`: `posthold upgrade`
 - `src/sshsig.rs`: checks release signatures (`ssh-keygen -Y sign`)

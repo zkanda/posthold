@@ -7,7 +7,7 @@
 
 use crate::{
     config::{Fqdn, TxtValue},
-    paths, system,
+    paths, system, units,
 };
 use std::{
     collections::BTreeSet,
@@ -296,11 +296,11 @@ impl Knot {
             check.map_err(|e| format!("generated knot.conf rejected: {e}"))?;
         }
         system::write_file(paths::KNOT_CONF, &new, 0o640, system::Owner("root", "knot"))?;
-        let active = system::run("systemctl", &["is-active", "--quiet", "knot"]).is_ok();
+        let active = units::is_active(units::KNOT);
         if !active {
-            system::systemctl(&["enable", "--now", "knot"])?;
+            system::systemctl(&["enable", "--now", units::KNOT])?;
         } else if server_changed {
-            system::systemctl(&["restart", "knot"])?;
+            system::systemctl(&["restart", units::KNOT])?;
         } else if changed {
             self.knotc(&["reload"])?;
         }
@@ -310,7 +310,7 @@ impl Knot {
         } else if let Err(e) = listening(conf.ipv6) {
             // A Knot only ever reloaded since the package started it.
             println!("knot: {e}; restarting");
-            system::systemctl(&["restart", "knot"])?;
+            system::systemctl(&["restart", units::KNOT])?;
             system::wait_for("Knot on port 53", 30, || listening(conf.ipv6))?;
         }
         Ok(changed)

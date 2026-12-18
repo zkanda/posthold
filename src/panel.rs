@@ -17,7 +17,7 @@ use crate::{
     findings::Report,
     paths,
     records::DnsRecord,
-    system, web,
+    system, units, web,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -119,10 +119,10 @@ impl Request {
         match self {
             // The timers' own services: one code path, one journal, and a
             // run the timer started meanwhile is joined, not doubled.
-            Request::Renew => system::systemctl(&["start", "posthold-renew.service"]),
+            Request::Renew => system::systemctl(&["start", units::RENEW_SERVICE]),
             Request::Backup => Config::load().and_then(|cfg| match self.refused(&cfg) {
                 Some(why) => Err(why),
-                None => system::systemctl(&["start", "posthold-backup.service"]),
+                None => system::systemctl(&["start", units::BACKUP_SERVICE]),
             }),
             _ => change_config(|cfg| self.edit(cfg).unwrap_or(Ok(()))),
         }

@@ -26,6 +26,7 @@ mod s3;
 mod sshsig;
 mod stalwart;
 mod system;
+mod units;
 mod upgrade;
 mod web;
 

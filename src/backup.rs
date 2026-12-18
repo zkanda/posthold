@@ -29,6 +29,7 @@ use crate::{
     s3::{self, Lock, LockState},
     stalwart::Stalwart,
     system::{self, ROOT},
+    units,
 };
 use rustic_backend::local::LocalBackend;
 use rustic_core::{
@@ -722,7 +723,7 @@ pub fn restore() -> Result<()> {
         &["-u", "stalwart", "--", paths::STALWART_BIN, &format!("--config={}", paths::STALWART_CONF), "--restore-backup", &backup_dir],
     )?;
     system::systemctl(&["daemon-reload"])?;
-    system::systemctl(&["enable", "--now", "stalwart"])?;
+    system::systemctl(&["enable", "--now", units::STALWART])?;
     let s = Stalwart::local()?;
     s.wait_ready(90)?;
     // The restored database holds the backup task that made this snapshot,
