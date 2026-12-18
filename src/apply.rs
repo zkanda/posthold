@@ -56,6 +56,61 @@ const LISTENERS: [Listener; 5] = [
 /// leaves them at their defaults and never writes them.
 const ENTERPRISE_FIELDS: [&str; 3] = ["memberTenantId", "directoryId", "allowScimProvisioning"];
 
+/// What `apply` writes to a listener Posthold keeps: its protocol, bind and
+/// the networks it takes PROXY headers from.
+fn listener_patch(want: &Listener) -> serde_json::Value {
+    let addr: SocketAddr = want.bind.parse().expect("valid address");
+    let proxy = want.proxy_from.map_or(json!({}), |ip| json!({ ip: true }));
+    json!({ "protocol": want.protocol, "bind": { addr.to_string(): true }, "overrideProxyTrustedNetworks": proxy })
+}
+
+/// Whether a listener is as Posthold keeps it: [`listener_patch`] would change nothing.
+fn listener_matches(want: &Listener, have: &NetworkListener) -> bool {
+    let (Ok(have), serde_json::Value::Object(patch)) = (serde_json::to_value(have), listener_patch(want)) else { return false };
+    patch.iter().all(|(k, v)| have.get(k) == Some(v))
+}
+
+/// How Stalwart's listeners differ from [`LISTENERS`], by name.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListenerDrift {
+    /// Not Posthold's: `apply` removes them.
+    extra: Vec<String>,
+    /// Posthold's, bound or set up otherwise: `apply` rebinds them.
+    changed: Vec<String>,
+    /// Posthold's, but gone: `apply` does not create listeners.
+    missing: Vec<&'static str>,
+}
+
+impl ListenerDrift {
+    fn is_empty(&self) -> bool {
+        *self == ListenerDrift::default()
+    }
+}
+
+fn listener_drift(have: &[NetworkListener]) -> ListenerDrift {
+    let mut drift = ListenerDrift::default();
+    for l in have {
+        match LISTENERS.iter().find(|want| want.name == l.name) {
+            None => drift.extra.push(l.name.clone()),
+            Some(want) if !listener_matches(want, l) => drift.changed.push(l.name.clone()),
+            Some(_) => {}
+        }
+    }
+    drift.missing = LISTENERS.iter().map(|w| w.name).filter(|n| !have.iter().any(|l| l.name == *n)).collect();
+    drift
+}
+
+/// The MX routes that try other address families than `want`.
+fn routes_off(routes: &[MtaRoute], want: MtaIpStrategy) -> Vec<&str> {
+    routes
+        .iter()
+        .filter_map(|r| match r {
+            MtaRoute::Mx(mx) if mx.ip_lookup_strategy != want => Some(mx.name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 const WEBMAIL_PREFIX: &str = "/webmail";
 
 /// The connection strategy Stalwart's outbound strategy names by default.
@@ -72,6 +127,36 @@ fn outbound(cfg: &Config) -> (MtaIpStrategy, List<MtaConnectionIpHost>) {
             List::from_iter([MtaConnectionIpHost { local_ip: registry::types::ipaddr::IpAddr(ip.addr().into()), ehlo_hostname: None }]),
         ),
         None => (MtaIpStrategy::V4Only, List::default()),
+    }
+}
+
+/// Whether an Application is the webmail: the one served at [`WEBMAIL_PREFIX`].
+fn is_webmail(app: &Application) -> bool {
+    serde_json::to_value(&app.url_prefix).ok().is_some_and(|p| p.get(WEBMAIL_PREFIX).is_some())
+}
+
+/// Whether the webmail is on, at the pinned release.
+fn webmail_current(app: &Application) -> bool {
+    app.enable && app.resource_url == release::BULWARK_URL
+}
+
+/// Where Stalwart's own backup task writes, from `DataRetention`.
+#[derive(Debug, PartialEq, Eq)]
+enum OwnBackup {
+    /// As `apply` leaves it.
+    Off,
+    /// Posthold's staging directory: set while `posthold backup` runs.
+    Staging,
+    /// Anywhere else.
+    Other,
+}
+
+fn own_backup(retention: &serde_json::Value) -> OwnBackup {
+    let target = &retention["backupTarget"];
+    match target["@type"].as_str() {
+        Some("Disabled") => OwnBackup::Off,
+        Some("FileSystem") if target["path"] == paths::STAGED_STALWART => OwnBackup::Staging,
+        _ => OwnBackup::Other,
     }
 }
 
@@ -138,6 +223,11 @@ const POSTMASTER: &str = "postmaster";
 /// Services Stalwart advertises (SRV records, autoconfig) that Posthold does not
 /// serve: their listeners are removed and the firewall drops their ports.
 const UNSERVED: [ServiceProtocol; 2] = [ServiceProtocol::Pop3, ServiceProtocol::Managesieve];
+
+/// A listener protocol as Stalwart names it, such as `smtp`.
+fn listener_protocol(p: NetworkListenerProtocol) -> String {
+    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
 
 fn service_name(p: ServiceProtocol) -> String {
     serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
@@ -800,7 +890,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
     // Left set (a restored database has it), Stalwart's scheduled backup
     // would write copies of every mailbox that nobody uploads.
     let retention = s.singleton("DataRetention", &["backupTarget"])?;
-    if retention["backupTarget"]["@type"] != "Disabled" {
+    if own_backup(&retention) != OwnBackup::Off {
         s.update("DataRetention", "singleton", json!({ "backupTarget": { "@type": "Disabled" } }))?;
         println!("stalwart: own backup target disabled (Posthold's backup sets it while it runs)");
     }
@@ -835,7 +925,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
 
     // Webmail: Bulwark Lite at the pinned version.
     let apps = s.get::<Application>("Application")?;
-    let webmail = apps.iter().find(|a| serde_json::to_value(&a.value.url_prefix).ok().is_some_and(|p| p.get(WEBMAIL_PREFIX).is_some()));
+    let webmail = apps.iter().find(|a| is_webmail(&a.value));
     match webmail {
         None => {
             let app = Application {
@@ -848,7 +938,7 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
             s.action("UpdateApps")?;
             println!("stalwart: webmail installed at {WEBMAIL_PREFIX}");
         }
-        Some(a) if a.value.resource_url != release::BULWARK_URL || !a.value.enable => {
+        Some(a) if !webmail_current(&a.value) => {
             s.update("Application", &a.id, json!({ "resourceUrl": release::BULWARK_URL, "enable": true }))?;
             s.action("UpdateApps")?;
             println!("stalwart: webmail updated");
@@ -876,19 +966,21 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
                 restart = true;
             }
             Some(want) => {
-                let addr: SocketAddr = want.bind.parse().expect("valid address");
-                let bind = json!({ addr.to_string(): true });
-                let proxy = want.proxy_from.map_or(json!({}), |ip| json!({ ip: true }));
-                if l.value.protocol != want.protocol
-                    || serde_json::to_value(&l.value.bind).ok() != Some(bind.clone())
-                    || serde_json::to_value(&l.value.override_proxy_trusted_networks).ok() != Some(proxy.clone())
-                {
-                    s.update("NetworkListener", &l.id, json!({ "bind": bind, "overrideProxyTrustedNetworks": proxy }))?;
-                    match want.proxy_from {
-                        Some(ip) => {
-                            println!("stalwart: listener {} bound to {addr}, behind posthold serve (PROXY headers from {ip})", l.value.name)
+                if !listener_matches(want, &l.value) {
+                    let addr: SocketAddr = want.bind.parse().expect("valid address");
+                    s.update("NetworkListener", &l.id, listener_patch(want))?;
+                    if l.value.protocol != want.protocol {
+                        println!("stalwart: listener {} speaks {} again", l.value.name, listener_protocol(want.protocol));
+                    }
+                    // Bind or PROXY networks changed too, not only the protocol.
+                    if !listener_matches(want, &NetworkListener { protocol: want.protocol, ..l.value.clone() }) {
+                        match want.proxy_from {
+                            Some(ip) => println!(
+                                "stalwart: listener {} bound to {addr}, behind posthold serve (PROXY headers from {ip})",
+                                l.value.name
+                            ),
+                            None => println!("stalwart: listener {} bound to {addr}", l.value.name),
                         }
-                        None => println!("stalwart: listener {} bound to {addr}", l.value.name),
                     }
                     restart = true;
                 }
@@ -1254,6 +1346,76 @@ fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, r: &mut Report) {
 const STALWART_IMAPS: &str = "127.0.0.1:993";
 
 /// The daemon, each website's certificate, and what port 443 and 80 answer.
+/// What `apply` sets in Stalwart outside the domains: listeners, the webmail
+/// and Stalwart's own backup target. The outbound route is `check_outbound`'s. Changed in Stalwart's
+/// web UI, they stay changed until `apply` runs.
+fn check_stalwart_settings(s: &Stalwart, r: &mut Report) -> Result<()> {
+    let listeners: Vec<NetworkListener> = s.get::<NetworkListener>("NetworkListener")?.into_iter().map(|o| o.value).collect();
+    let drift = listener_drift(&listeners);
+    let names = LISTENERS.iter().map(|l| l.name).collect::<Vec<_>>().join(", ");
+    let mut off = Vec::new();
+    for (what, list) in [("extra", &drift.extra), ("rebound", &drift.changed)] {
+        if !list.is_empty() {
+            off.push(format!("{what}: {}", list.join(", ")));
+        }
+    }
+    if !drift.missing.is_empty() {
+        off.push(format!("missing: {}", drift.missing.join(", ")));
+    }
+    let added = r.check(
+        drift.is_empty(),
+        "stalwart",
+        if drift.is_empty() {
+            format!("listens only on {names}, as Posthold binds them")
+        } else {
+            format!("listeners differ ({})", off.join("; "))
+        },
+    );
+    if drift.missing.is_empty() {
+        added
+            .help(
+                "Stalwart listens other than Posthold sets",
+                "A listener was added or rebound outside Posthold. `posthold apply` removes or rebinds it and restarts Stalwart.",
+            )
+            .fix(Fix::run("posthold apply"));
+    } else {
+        added.help(
+            "One of Stalwart's listeners is gone",
+            "Mail clients or other servers can't reach that service. `posthold apply` does not create listeners: add it back in Stalwart's web UI, with the name shown.",
+        );
+    }
+
+    let apps = s.get::<Application>("Application")?;
+    let line = match apps.iter().find(|a| is_webmail(&a.value)).map(|a| &a.value) {
+        None => Err(format!("no webmail at {WEBMAIL_PREFIX}")),
+        Some(a) if !a.enable => Err(format!("webmail at {WEBMAIL_PREFIX} is turned off")),
+        Some(a) if !webmail_current(a) => Err(format!("webmail at {WEBMAIL_PREFIX} is not the pinned Bulwark release")),
+        Some(_) => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release")),
+    };
+    r.check(line.is_ok(), "stalwart", line.unwrap_or_else(|e| e))
+        .help("The webmail is not as Posthold sets it", format!("Users may find no webmail at {WEBMAIL_PREFIX}, or an older one."))
+        .fix(Fix::run("posthold apply"));
+
+    let retention = s.singleton("DataRetention", &["backupTarget"])?;
+    match own_backup(&retention) {
+        OwnBackup::Off => {
+            r.check(true, "stalwart", "own scheduled backup off");
+        }
+        OwnBackup::Staging if system::run("systemctl", &["is-active", "--quiet", "posthold-backup.service"]).is_ok() => {
+            r.push(Level::Wait, "stalwart", "own backup target set while the nightly backup runs");
+        }
+        OwnBackup::Staging | OwnBackup::Other => {
+            r.check(false, "stalwart", "own scheduled backup is on")
+                .help(
+                    "Stalwart's own backup is on",
+                    "Its scheduled backup writes copies of every mailbox that nobody uploads, filling the disk. Posthold's backup sets it only while it runs.",
+                )
+                .fix(Fix::run("posthold apply"));
+        }
+    }
+    Ok(())
+}
+
 fn check_web(cfg: &Config, r: &mut Report) {
     let running = system::run("systemctl", &["is-active", "--quiet", "posthold-serve"]).is_ok();
     r.check(running, "web", "posthold serve running")
@@ -1519,6 +1681,7 @@ fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
             if unserved.is_empty() { String::new() } else { format!(" (also: {})", unserved.join(", ")) }
         ),
     );
+    check_stalwart_settings(&s, r)?;
     match stale_srv(cfg, &s) {
         Ok(stale) => r.check(
             stale.is_empty(),
@@ -1648,8 +1811,8 @@ fn join(values: &std::collections::BTreeSet<String>) -> String {
 /// hostname. Gmail refuses IPv6 mail from an address without one.
 fn check_outbound(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
     let (strategy, local_ips) = outbound(cfg);
-    let routes = s.get::<MtaRoute>("MtaRoute")?;
-    let route_ok = routes.iter().all(|o| !matches!(&o.value, MtaRoute::Mx(mx) if mx.ip_lookup_strategy != strategy));
+    let routes: Vec<MtaRoute> = s.get::<MtaRoute>("MtaRoute")?.into_iter().map(|o| o.value).collect();
+    let route_ok = routes_off(&routes, strategy).is_empty();
     let strategies = s.get::<MtaConnectionStrategy>("MtaConnectionStrategy")?;
     let source_ok = strategies.iter().filter(|c| c.value.name == CONNECTION_STRATEGY).all(|c| c.value.local_ips == local_ips);
     let what = match cfg.ipv6 {
@@ -2296,5 +2459,97 @@ mail.example.com. IN TXT \"v=spf1 a -all\"\n";
         let parent: Fqdn = "example.org".to_string().try_into().unwrap();
         assert!(!same_dns(&wanted_dns(id("b"), Some(&parent)), &want));
         assert!(!same_dns(&want, &wanted_dns(id("b"), Some(&parent))));
+    }
+
+    /// A listener as Stalwart would return it.
+    fn listener(name: &str, protocol: NetworkListenerProtocol, bind: &str, proxy: Option<&str>) -> NetworkListener {
+        NetworkListener {
+            name: name.into(),
+            protocol,
+            bind: serde_json::from_value(json!({ bind: true })).unwrap(),
+            override_proxy_trusted_networks: serde_json::from_value(proxy.map_or(json!({}), |ip| json!({ ip: true }))).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn as_posthold_keeps() -> Vec<NetworkListener> {
+        LISTENERS.iter().map(|l| listener(l.name, l.protocol, l.bind, l.proxy_from)).collect()
+    }
+
+    #[test]
+    fn listeners_as_apply_leaves_them_have_no_drift() {
+        let have = as_posthold_keeps();
+        assert!(LISTENERS.iter().zip(&have).all(|(want, l)| listener_matches(want, l)));
+        assert!(listener_drift(&have).is_empty());
+    }
+
+    #[test]
+    fn listener_drift_names_extra_rebound_and_missing() {
+        let mut have = as_posthold_keeps();
+        have.retain(|l| l.name != "imaps");
+        have.push(listener("pop3s", NetworkListenerProtocol::Pop3, "[::]:995", None));
+        let smtp = have.iter_mut().find(|l| l.name == "smtp").unwrap();
+        *smtp = listener("smtp", NetworkListenerProtocol::Smtp, "0.0.0.0:25", None);
+        let https = have.iter_mut().find(|l| l.name == "https").unwrap();
+        *https = listener("https", NetworkListenerProtocol::Http, paths::STALWART_HTTPS, None); // no PROXY networks
+        let http = have.iter_mut().find(|l| l.name == "http").unwrap();
+        http.protocol = NetworkListenerProtocol::Smtp;
+        assert_eq!(
+            listener_drift(&have),
+            ListenerDrift {
+                extra: vec!["pop3s".into()],
+                changed: vec!["smtp".into(), "https".into(), "http".into()],
+                missing: vec!["imaps"]
+            }
+        );
+    }
+
+    #[test]
+    fn listener_patch_writes_the_protocol_it_compares() {
+        let want = LISTENERS.iter().find(|l| l.name == "http").unwrap();
+        assert_eq!(listener_patch(want)["protocol"], json!(listener_protocol(NetworkListenerProtocol::Http)));
+        assert_eq!(listener_protocol(NetworkListenerProtocol::Smtp), "smtp");
+        let mut have = listener(want.name, NetworkListenerProtocol::Smtp, want.bind, want.proxy_from);
+        assert!(!listener_matches(want, &have));
+        have.protocol = want.protocol;
+        assert!(listener_matches(want, &have));
+    }
+
+    #[test]
+    fn routes_off_names_only_mx_routes_with_another_strategy() {
+        let mx = |name: &str, s: MtaIpStrategy| {
+            MtaRoute::Mx(registry::schema::structs::MtaRouteMx { name: name.into(), ip_lookup_strategy: s, ..Default::default() })
+        };
+        let local: MtaRoute = serde_json::from_value(json!({ "@type": "Local", "name": "local" })).unwrap();
+        let routes = [mx("mx", MtaIpStrategy::V4Only), mx("other", MtaIpStrategy::V6ThenV4), local];
+        assert_eq!(routes_off(&routes, MtaIpStrategy::V4Only), ["other"]);
+        assert!(routes_off(&routes[..1], MtaIpStrategy::V4Only).is_empty());
+        assert_eq!(routes_off(&routes, MtaIpStrategy::V4ThenV6), ["mx", "other"]);
+    }
+
+    #[test]
+    fn webmail_is_found_by_prefix_and_current_only_when_on_at_the_pin() {
+        let app = |prefix: &str, url: &str, enable: bool| Application {
+            url_prefix: serde_json::from_value(json!({ prefix: true })).unwrap(),
+            resource_url: url.into(),
+            enable,
+            ..Default::default()
+        };
+        assert!(is_webmail(&app(WEBMAIL_PREFIX, "", false)));
+        assert!(!is_webmail(&app("/other", release::BULWARK_URL, true)));
+        assert!(webmail_current(&app(WEBMAIL_PREFIX, release::BULWARK_URL, true)));
+        assert!(!webmail_current(&app(WEBMAIL_PREFIX, release::BULWARK_URL, false)));
+        assert!(!webmail_current(&app(WEBMAIL_PREFIX, "https://example.org/old.zip", true)));
+    }
+
+    #[test]
+    fn own_backup_tells_off_from_postholds_staging_and_anything_else() {
+        assert_eq!(own_backup(&json!({ "backupTarget": { "@type": "Disabled" } })), OwnBackup::Off);
+        let staging = json!({ "backupTarget": { "@type": "FileSystem", "path": paths::STAGED_STALWART } });
+        assert_eq!(own_backup(&staging), OwnBackup::Staging);
+        let elsewhere = json!({ "backupTarget": { "@type": "FileSystem", "path": "/var/backups" } });
+        assert_eq!(own_backup(&elsewhere), OwnBackup::Other);
+        assert_eq!(own_backup(&json!({ "backupTarget": { "@type": "S3" } })), OwnBackup::Other);
+        assert_eq!(own_backup(&json!({})), OwnBackup::Other);
     }
 }
