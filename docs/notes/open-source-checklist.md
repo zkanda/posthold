@@ -101,13 +101,13 @@ not in this repository.
 ### GitHub, on the day
 
 - [x] Pin Actions in `ci.yml` and `release.yml` to commit SHAs; checkout keeps no credentials (zizmor: no findings).
-- [ ] Turn on private vulnerability reporting (`SECURITY.md` links to it).
+- [x] Turn on private vulnerability reporting (`SECURITY.md` links to it).
   GitHub's free plan offers it only on public repositories.
-- [ ] Branch protection on `main`, requiring CI (`check` and `deny`).
+- [x] Branch protection on `main`, requiring CI (`check` and `deny`).
   Also public repositories only, on the free plan.
 - [x] Dependabot alerts, and its security update pull requests.
 - [x] Description, homepage and topics.
-- [ ] Put the repository, issues and release-notes links back on the home
+- [x] Put the repository, issues and release-notes links back on the home
   page and in `CHANGELOG.md`'s intro; redeploy the site.
 - [x] Optional: `CONTRIBUTING.md` (build and test commands, `AGENTS.md`'s
   rules). It points to `AGENTS.md` rather than copying it.
