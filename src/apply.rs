@@ -972,11 +972,15 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
                     if l.value.protocol != want.protocol {
                         println!("stalwart: listener {} speaks {} again", l.value.name, listener_protocol(want.protocol));
                     }
-                    match want.proxy_from {
-                        Some(ip) => {
-                            println!("stalwart: listener {} bound to {addr}, behind posthold serve (PROXY headers from {ip})", l.value.name)
+                    // Bind or PROXY networks changed too, not only the protocol.
+                    if !listener_matches(want, &NetworkListener { protocol: want.protocol, ..l.value.clone() }) {
+                        match want.proxy_from {
+                            Some(ip) => println!(
+                                "stalwart: listener {} bound to {addr}, behind posthold serve (PROXY headers from {ip})",
+                                l.value.name
+                            ),
+                            None => println!("stalwart: listener {} bound to {addr}", l.value.name),
                         }
-                        None => println!("stalwart: listener {} bound to {addr}", l.value.name),
                     }
                     restart = true;
                 }
