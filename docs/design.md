@@ -628,7 +628,7 @@ Each new web feature, and each security bug in one, would have stayed Posthold's
 - `apply` removes `posthold-serve.service` as soon as nginx answers, and a second `apply` prints only `apply: done`. `check` fails while that unit is still there.
 - While that unit is there, `apply` runs the web step first, before Stalwart's and Knot's. The unit restarts the daemon whenever it stops, and the new binary has no `serve`: if a later step failed with the unit still installed, the next restart or reboot would leave ports 443 and 80 to a unit that only fails. Stalwart's loopback listener already takes PROXY headers, so nginx can take over before Stalwart's step.
 - nginx reloads as soon as `apply` has written `nginx.conf`, a certificate or its drop-in, not at the end of the step, so a later failure can't leave the files right and nginx on the old ones, with nothing left for the next run to write.
-- Files that hold keys are created with their final mode (`system::write_file`), so a key is never readable by others while it is written, and only `.crt` files in the certificates folder are readable by the panel's group.
+- Files that hold keys are created with their final mode (`system::write_file`), so a key is never readable by others while it is written, and only `.crt` files in the certificates folder are readable by the panel's group. `write_file` sets the owner on the open file, syncs it before the rename and the directory after, so a power loss leaves the old file or the new one, never an empty `posthold.toml` or key.
 
 ### Test bed results
 

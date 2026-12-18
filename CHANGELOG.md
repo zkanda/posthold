@@ -9,6 +9,7 @@ request renames that section to the new version.
 
 ### Fixed
 - A link, pipe or directory in the panel's queue is removed instead of stopping the queue: before, it kept starting `posthold queue` until systemd gave up, and the panel's requests stopped running.
+- A power loss while Posthold writes a file can no longer leave it empty: each file reaches the disk before it replaces the old one.
 
 ### Security
 - The panel's requests are read more carefully by root: never through a link, never a pipe, only a file the panel owns, and at most 64 KB. Before, a compromised panel could make root's queue run hang on a pipe, or follow a link to another file.

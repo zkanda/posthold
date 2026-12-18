@@ -144,10 +144,13 @@ not in this repository.
   Done: `panel::read_queued` checks the opened file, owned by the queue's owner.
   The test bed then showed that a link left in the queue stopped it
   (`start-limit-hit`); root now removes every entry it takes.
-- [ ] **`system::write_file`** (`src/system.rs:36-50`) creates the temp file
+- [x] **`system::write_file`** (`src/system.rs:36-50`) creates the temp file
   with umask permissions before `chmod`, with a predictable name and no
   fsync. `OpenOptions::mode(mode).create_new(true)` with `O_NOFOLLOW`,
   `std::os::unix::fs::chown`, `sync_all`, then rename.
+  Done: the mode was already set at creation (`create_new`, which also
+  refuses a link); now `fchown` on the open file, `sync_all`, rename, then
+  the directory is synced.
 - [x] **Authorization by error text** (`src/stalwart.rs:83-90`):
   `is_admin` matches `"JMAP error"` / `"status code 403"`. A typed
   `StalwartError` so a reworded message can't change who signs in.

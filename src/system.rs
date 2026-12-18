@@ -36,16 +36,25 @@ pub const PANEL_READS: Owner = Owner("root", crate::paths::PANEL_USER);
 
 /// Writes `contents` atomically with `mode` and `owner`. Returns `true` if the
 /// file changed. A file with the same contents keeps its mode and owner fixed.
+///
+/// The new file gets its mode, owner and contents through its own descriptor
+/// and reaches the disk before it takes the old one's name; the directory is
+/// synced after, so a power loss leaves the old file or the new one, never an
+/// empty one.
 pub fn write_file(path: &str, contents: &str, mode: u32, owner: Owner) -> Result<bool> {
     let changed = std::fs::read_to_string(path).map(|old| old != contents).unwrap_or(true);
     if changed {
-        if let Some(dir) = Path::new(path).parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
+        let dir = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let tmp = format!("{path}.posthold-new");
-        create_with_mode(&tmp, contents, mode)?;
-        set_mode_owner(&tmp, mode, &owner)?;
+        let file = create_with_mode(&tmp, contents, mode)?;
+        let fail = |e: std::io::Error| format!("{tmp}: {e}");
+        file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(fail)?;
+        std::os::unix::fs::fchown(&file, Some(uid(owner.0)?), Some(gid(owner.1)?)).map_err(fail)?;
+        file.sync_all().map_err(fail)?;
+        drop(file);
         std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {e}", dir.display()))?;
     } else {
         set_mode_owner(path, mode, &owner)?;
     }
@@ -55,13 +64,15 @@ pub fn write_file(path: &str, contents: &str, mode: u32, owner: Owner) -> Result
 /// Writes a new file that has `mode` from its creation, so a key is never
 /// readable by others, even for a moment. A file left at `path` by an
 /// interrupted run is removed first: a mode applies only when a file is created.
-fn create_with_mode(path: &str, contents: &str, mode: u32) -> Result<()> {
+/// `create_new` also refuses a link put in its place.
+fn create_with_mode(path: &str, contents: &str, mode: u32) -> Result<std::fs::File> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{path}: {e}")),
         _ => {}
     }
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path).map_err(|e| format!("{path}: {e}"))?;
-    std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|e| format!("{path}: {e}"))
+    std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    Ok(file)
 }
 
 fn set_mode_owner(path: &str, mode: u32, owner: &Owner) -> Result<()> {
@@ -185,6 +196,24 @@ mod tests {
         super::create_with_mode(path, "secret", 0o600).unwrap();
         assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "secret");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_writes_once_with_mode_and_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = |flag| -> &'static str { super::run("id", &[flag]).unwrap().trim().to_string().leak() };
+        let owner = super::Owner(me("-un"), me("-gn"));
+        let dir = std::env::temp_dir().join(format!("posthold-write-{}", std::process::id()));
+        let path = dir.join("sub").join("session.key");
+        let path = path.to_str().unwrap();
+        assert!(super::write_file(path, "one", 0o640, owner).unwrap());
+        assert!(!super::write_file(path, "one", 0o640, owner).unwrap());
+        assert!(super::write_file(path, "two", 0o600, owner).unwrap());
+        let m = std::fs::metadata(path).unwrap();
+        assert_eq!((m.permissions().mode() & 0o777, m.uid()), (0o600, super::uid(owner.0).unwrap()));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "two");
+        assert!(!std::path::Path::new(&format!("{path}.posthold-new")).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
