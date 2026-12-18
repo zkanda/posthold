@@ -34,8 +34,8 @@ guide in the same PR as the behavior it describes.
   - `units::Unit::render`: the systemd units Posthold writes
   - `Knot::read`: Knot's zone text
   - `stalwart::id` and `id_str`: Stalwart's registry ids
-  - `apply::own_records`: the records Posthold publishes for itself
-  - `apply::stalwart_intended`: the records Stalwart publishes
+  - `apply::own_records` (`src/apply/zone.rs`): the records Posthold publishes for itself
+  - `stalwart_intended` (`src/apply/dns_records.rs`): the records Stalwart publishes
   - `sshsig::verify`: SSH signatures over releases
 - **Typed state files.** Files Posthold keeps for itself hold serde values,
   not tuples of strings.
@@ -55,6 +55,9 @@ guide in the same PR as the behavior it describes.
 - **One writer per DNS record.** The table in `docs/design.md` says who owns
   which records. Posthold never replaces an RRset that another writer shares:
   custom records are added and removed one value at a time.
+- **Apply and check side by side.** Each part in `src/apply/` keeps one
+  thing, with its apply and its check in the same file. A new thing Posthold
+  keeps gets both.
 - **No duplicate options.** No setting or command does what another one
   already does. To add a new way, remove the old one in the same change.
 - **No second copies.** Don't add a cache, a mirror file or a hand-written
@@ -85,7 +88,8 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 
 - `src/main.rs`: the command line
 - `src/install.rs`: the install steps and Stalwart bootstrap
-- `src/apply.rs`: `apply` and `check`
+- `src/apply.rs`: `apply` and `check`, as loops over the parts in `src/apply/`:
+  `host`, `zone` (Knot), `mail` (Stalwart), `dns_records`, `sites`, `backups`
 - `src/config.rs`: `Config`, the typed `posthold.toml`
 - `src/findings.rs`: `check`'s typed results, for the CLI, the nightly mail and the panel
 - `src/report.rs`: `posthold report`, the nightly status mail

@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Changed
+- `check` prints its lines grouped by what they are about: the server, Knot, Stalwart, DNS records, the websites, then the backups.
+
 ### Fixed
 - A website certificate order no longer puts its `_acme-challenge` value beside Stalwart's at a different TTL. In 0.0.17, if both were there at once, Knot could not load the zone after a restart or a restore, and served only the records Posthold writes itself. Posthold now uses Stalwart's TTL (300 seconds), and the TTL of any value already there.
 
