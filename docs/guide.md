@@ -251,8 +251,12 @@ website.
 
 The panel refuses a name already listed, the names Posthold uses for this
 server (the hostname, `ns1`, `ns2`, the panel, `www.` and Stalwart's names),
-and a parent of a hosted domain. Removing a domain is done in
-`posthold.toml` only.
+and a parent of a hosted domain. A hostname or domain may be at most 222
+characters long: Posthold and Stalwart put names such as
+`_acme-challenge.ua-auto-config.` in front of it, and a name stops at 253.
+A hostname that is not also a domain may be 237: only `ns1.`, `ns2.` and
+`_acme-challenge.` go in front of it.
+Removing a domain is done in `posthold.toml` only.
 
 ## Custom DNS records
 

@@ -1,18 +1,6 @@
 //! `posthold`: one command that runs a mail server on Debian 13 with
-//! Stalwart (mail) and Knot DNS (authoritative, DNSSEC).
-//!
-//!   posthold install              set up this server; asks five questions
-//!   posthold apply                make the system match /etc/posthold/posthold.toml
-//!   posthold check                report drift, DNS and firewall status
-//!   posthold backup setup         choose the S3 bucket; turns on nightly backups
-//!   posthold backup               take a backup now
-//!   posthold restore              rebuild a fresh server from its backup
-//!   posthold panel                the panel, behind nginx on a local socket (run by systemd)
-//!   posthold renew                order website certificates that are missing or due
-//!   posthold report               mail check's problems to admin_email if they changed
-//!   posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
-//!   posthold upgrade              install the newest release, backing up first
-//!   posthold --version            print Posthold's version and the Stalwart it pins
+//! Stalwart (mail) and Knot DNS (authoritative, DNSSEC). [`HELP`] lists the
+//! commands; `posthold --help` prints it.
 
 mod acme;
 mod apply;
@@ -45,7 +33,25 @@ use config::Config;
 use stalwart::Stalwart;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: posthold install | apply | check | backup [setup] | restore | panel | renew | report | queue | migrate <mail-in-a-box user-data dir> | upgrade | --version";
+const HELP: &str = "\
+usage: posthold <command>
+
+  install              set up this server; asks five questions
+  apply                make the system match /etc/posthold/posthold.toml
+  check                report drift, DNS and firewall status
+  backup setup         choose the S3 bucket; turns on nightly backups
+  backup               take a backup now
+  restore              rebuild a fresh server from its backup
+  upgrade              install the newest release, backing up first
+  migrate <user-data>  import a Mail-in-a-Box /home/user-data
+  renew                order website certificates that are missing or due (hourly timer)
+  report               mail check's problems to admin_email if they changed (nightly timer)
+  panel                the panel, behind nginx on a local socket (run by systemd)
+  queue                run the panel's requests as root (run by systemd)
+  --version            print Posthold's version and the Stalwart it pins
+  --help               print this
+
+The guide: https://posthold.org/guide/";
 
 fn main() -> ExitCode {
     // Other crates also compile in ring; every TLS client and server here uses aws-lc-rs.
@@ -76,13 +82,17 @@ fn main() -> ExitCode {
         ["report"] => Config::load().and_then(|c| report::run(&c)),
         // Loads posthold.toml itself, after taking the requests.
         ["queue"] => panel::run_queue(),
+        ["--help" | "-h" | "help"] => {
+            println!("{HELP}");
+            Ok(())
+        }
         ["--version"] => {
             println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
             Ok(())
         }
         ["upgrade"] => Config::load().and_then(|c| upgrade::run(&c)),
         ["migrate", dir] => Config::load().and_then(|c| miab::migrate(&c, &Stalwart::local()?, dir)),
-        _ => Err(USAGE.into()),
+        _ => Err(format!("unknown command\n\n{HELP}")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

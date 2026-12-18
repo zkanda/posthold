@@ -168,18 +168,23 @@ not in this repository.
   Done: a typed `CallError` (Denied, Method, Other) from one `try_call`;
   `is_admin` and `wait_ready` match on it. It already failed closed: only a
   successful read counted as admin.
-- [ ] Nits:
-  - [ ] Strip control characters from Stalwart's `error` parameter before
+- [x] Nits (all done):
+  - [x] Strip control characters from Stalwart's `error` parameter before
     it reaches the page and the journal (`src/panel/http.rs:403`).
-  - [ ] `acme.rs:261` removes the whole TXT RRset at `_acme-challenge`;
+    Done: control characters dropped, at most 100 characters.
+  - [x] `acme.rs:261` removes the whole TXT RRset at `_acme-challenge`;
     remove only Posthold's value (one writer per RRset).
-  - [ ] `Fqdn::child` (`config.rs:44`) skips the length check;
+    Done: `Knot::add_txt` and `remove_txt` touch only Posthold's value.
+  - [x] `Fqdn::child` (`config.rs:44`) skips the length check;
     `apply.rs:426` then `expect`s on `hostmaster.{zone}` and panics for a
     243–253 character zone.
-  - [ ] `S3Endpoint` accepts a non-numeric port.
-  - [ ] Document that Stalwart trusts PROXY headers from loopback.
-  - [ ] `main.rs` module doc omits `queue`; there is no `--help`.
-  - [ ] Misplaced doc comment: `apply.rs:565-571` describes
+    Done: `Config::validate` refuses a hosted name without room for
+    `ua-auto-config.`, the longest label Posthold adds.
+  - [x] `S3Endpoint` accepts a non-numeric port.
+  - [x] Document that Stalwart trusts PROXY headers from loopback
+    (`docs/design.md`, "Client IPs survive").
+  - [x] `main.rs` module doc omits `queue`; there is no `--help`.
+  - [x] Misplaced doc comment: `apply.rs:565-571` describes
     `stalwart_certificate` but sits on `panel_client`.
 
 ## Gradually, for contributors
