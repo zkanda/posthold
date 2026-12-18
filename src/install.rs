@@ -311,6 +311,11 @@ pub(crate) fn install_self() -> Result<()> {
 
 /// Downloads `url` whole, with timeouts.
 pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
+    download_at_most(url, u64::MAX)
+}
+
+/// Downloads `url`, refusing more than `max` bytes.
+fn download_at_most(url: &str, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -320,8 +325,12 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
         .call()
         .map_err(|e| format!("download failed: {e}"))?
         .into_reader()
+        .take(max.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("download failed: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("download failed: {url} is larger than {max} bytes"));
+    }
     Ok(bytes)
 }
 
@@ -373,6 +382,54 @@ pub(crate) fn stalwart_binary() -> Result<bool> {
     Ok(true)
 }
 
+/// The most a webmail bundle may be, read or downloaded; the pinned one is
+/// about 35 MB.
+const BULWARK_MAX: u64 = 128 << 20;
+
+/// Whether [`release::BULWARK_FILE`] is the pinned bundle: a regular file,
+/// not a link, with the pinned SHA-256. Reads at most [`BULWARK_MAX`].
+pub(crate) fn webmail_bundle_matches() -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = release::BULWARK_FILE;
+    let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, BULWARK_MAX + 1), &mut bytes).is_ok()
+        && bytes.len() as u64 <= BULWARK_MAX
+        && sha256_hex(&bytes) == release::BULWARK_SHA256
+}
+
+/// What differs in the bundle's folder and file from what Posthold sets:
+/// both root's, so only root can change what Stalwart loads; the folder
+/// 0755 and the file 0644, so Stalwart can read them.
+pub(crate) fn webmail_access() -> Vec<(std::path::PathBuf, u32, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::path::PathBuf::from(release::BULWARK_FILE);
+    let dir = file.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let mut differs = Vec::new();
+    for (path, want) in [(dir, 0o755), (file, 0o644)] {
+        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+        // A link in the bundle's place does not match, and a new copy replaces
+        // it; its mode is not changed, since that would change what it points to.
+        if m.file_type().is_symlink() {
+            if want == 0o755 {
+                differs.push((path.clone(), want, format!("{} is a link; should be a folder of root's", path.display())));
+            }
+            continue;
+        }
+        let mode = m.mode() & 0o7777;
+        if m.uid() != 0 || m.gid() != 0 || mode != want {
+            let what = format!("{} is {mode:o}, owned by {}:{}; should be {want:o}, root's", path.display(), m.uid(), m.gid());
+            differs.push((path, want, what));
+        }
+    }
+    differs
+}
+
 /// Puts the pinned webmail bundle at [`release::BULWARK_FILE`] unless it is
 /// already there, checked; says nothing then. Other bundles in its folder,
 /// left by earlier pins, are removed. Returns whether Stalwart must load it
@@ -382,33 +439,40 @@ pub(crate) fn webmail_bundle() -> Result<bool> {
     let path = release::BULWARK_FILE;
     let dir = std::path::Path::new(path).parent().ok_or("webmail bundle has no folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // Stalwart runs as its own user: it must get into the folder, whatever root's umask.
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?.permissions().mode() & 0o7777;
-    if mode != 0o755 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", dir.display()))?;
-        println!("webmail: {} made readable by Stalwart (was {mode:o})", dir.display());
-    }
-    if std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == release::BULWARK_SHA256) {
-        // Readable by Stalwart, and by nobody else writable.
-        let mode = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.permissions().mode() & 0o7777;
-        if mode != 0o644 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).map_err(|e| format!("{path}: {e}"))?;
-            println!("webmail: {path} set to 0644 (was {mode:o})");
+    let fix_access = || -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for (p, mode, what) in webmail_access() {
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("webmail: {what}"));
+            }
+            let failed = |e: std::io::Error| format!("{}: {e}", p.display());
+            std::os::unix::fs::lchown(&p, Some(0), Some(0)).map_err(failed)?;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).map_err(failed)?;
+            println!("webmail: {what}: fixed");
         }
+        Ok(())
+    };
+    fix_access()?;
+    if webmail_bundle_matches() {
         return Ok(std::path::Path::new(release::BULWARK_RELOAD).exists());
     }
     println!("downloading {}", release::BULWARK_URL);
-    let bytes = download(release::BULWARK_URL)?;
+    let bytes = download_at_most(release::BULWARK_URL, BULWARK_MAX)?;
     let digest = sha256_hex(&bytes);
     if digest != release::BULWARK_SHA256 {
         return Err(format!("webmail bundle checksum mismatch: got {digest}, pinned {}", release::BULWARK_SHA256));
     }
     std::fs::write(release::BULWARK_RELOAD, "").map_err(|e| format!("{}: {e}", release::BULWARK_RELOAD))?;
     let staged = format!("{path}.posthold-new");
-    std::fs::write(&staged, &bytes).map_err(|e| format!("{staged}: {e}"))?;
-    system::run("chmod", &["0644", &staged])?;
+    let _ = std::fs::remove_file(&staged);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let failed = |e: std::io::Error| format!("{staged}: {e}");
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&staged).map_err(failed)?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(failed)?;
+    }
     std::fs::rename(&staged, path).map_err(|e| format!("{path}: {e}"))?;
+    fix_access()?;
     for old in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
         let name = old.file_name();
         if old.path() != std::path::Path::new(path) && name.to_string_lossy().starts_with("bulwark-") {
