@@ -21,12 +21,20 @@ pub const NGINX_PACKAGES: [&str; 3] = ["nginx", "libnginx-mod-stream", "logrotat
 
 /// Where Posthold's own releases live: static files on the project's website.
 /// `<base>/latest` holds the newest version; `<base>/<version>/` holds
-/// the binary and its `.sha256`, as the release workflow writes them.
+/// the binary and its `.sig` (`site/README.md` says how they are made).
 const RELEASES: &str = "https://posthold.org/releases";
 /// Tests point this elsewhere; a server always uses posthold.org.
 const RELEASES_ENV: &str = "POSTHOLD_RELEASES";
 /// The binary's file name in a release, from `.github/workflows/release.yml`.
 pub const POSTHOLD_ASSET: &str = "posthold-x86_64-linux";
+
+/// The key releases are signed with, off GitHub and off posthold.org:
+/// `ssh-keygen -Y sign -n posthold-release`. `upgrade` installs nothing it
+/// doesn't verify. The install commands in `README.md` and
+/// `site/index.html` carry the same key.
+pub const SIGNING_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPMSGkTNRsBF9QmyOiOWeJw8Y3/bHKL8URQgEY70GaNJ";
+/// The namespace in each release signature.
+pub const SIGNING_NAMESPACE: &str = "posthold-release";
 
 /// The releases' base address: posthold.org, unless `POSTHOLD_RELEASES` names another.
 pub fn releases() -> String {

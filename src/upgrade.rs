@@ -1,10 +1,10 @@
 //! `posthold upgrade`: installs the newest Posthold release, then lets its
 //! own `apply` bring the server, Stalwart included, to what it pins.
 //!
-//! Nothing changes until the download matches its SHA-256 and reports the
-//! expected version, and a backup has been taken.
+//! Nothing changes until the download carries a valid signature from the
+//! release key, reports the expected version, and a backup has been taken.
 
-use crate::{backup, config::Config, install, paths, release, system};
+use crate::{backup, config::Config, install, paths, release, sshsig, system};
 use std::{fmt, os::unix::process::CommandExt, process::Command};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -31,21 +31,6 @@ impl fmt::Display for Version {
     }
 }
 
-/// The digest in a `.sha256` file: `sha256sum` output for exactly `file`.
-fn parse_sha256(text: &str, file: &str) -> Result<String> {
-    let mut words = text.split_whitespace();
-    let (Some(hex), Some(name), None) = (words.next(), words.next(), words.next()) else {
-        return Err(format!("{file}.sha256: expected one line, \"<sha256>  {file}\""));
-    };
-    if name.trim_start_matches('*') != file {
-        return Err(format!("{file}.sha256 names {name}"));
-    }
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("{file}.sha256: {hex:?} is not a SHA-256"));
-    }
-    Ok(hex.to_ascii_lowercase())
-}
-
 /// What `posthold --version` printed: `posthold 0.0.13 (Stalwart 1.3.0)`.
 fn reported_version(out: &str) -> Option<Version> {
     let mut words = out.split_whitespace();
@@ -70,12 +55,10 @@ pub fn run(cfg: &Config) -> Result<()> {
     let url = format!("{base}/{latest}/{}", release::POSTHOLD_ASSET);
     println!("upgrade: downloading {url}");
     let bytes = install::download(&url)?;
-    let sums = install::download(&format!("{url}.sha256"))?;
-    let want = parse_sha256(&String::from_utf8_lossy(&sums), release::POSTHOLD_ASSET)?;
-    let got = install::sha256_hex(&bytes);
-    if got != want {
-        return Err(format!("posthold {latest} checksum mismatch: got {got}, published {want}; nothing changed"));
-    }
+    let sig = install::download(&format!("{url}.sig"))?;
+    let key = sshsig::PublicKey::try_from(release::SIGNING_KEY)?;
+    sshsig::verify(&key, release::SIGNING_NAMESPACE, &bytes, &String::from_utf8_lossy(&sig))
+        .map_err(|e| format!("posthold {latest}: {e}; nothing changed"))?;
 
     // Staged beside the live binary, so the swap is one rename.
     let staged = format!("{}.posthold-new", paths::POSTHOLD_BIN);
@@ -106,9 +89,8 @@ pub fn run(cfg: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Version, parse_sha256, reported_version};
-
-    const HEX: &str = "e5c275d312c36d213248d1c68227424a7eb4d2dc533c93e44c41913097fcdcdb";
+    use super::{Version, reported_version};
+    use crate::{release, sshsig};
 
     #[test]
     fn versions_parse_and_order_numerically() {
@@ -123,14 +105,8 @@ mod tests {
     }
 
     #[test]
-    fn sha256_file_is_sha256sum_output() {
-        let file = "posthold-x86_64-linux";
-        assert_eq!(parse_sha256(&format!("{HEX}  {file}\n"), file).unwrap(), HEX);
-        assert_eq!(parse_sha256(&format!("{}  *{file}\n", HEX.to_uppercase()), file).unwrap(), HEX);
-        assert!(parse_sha256(&format!("{HEX}  other-file\n"), file).is_err());
-        assert!(parse_sha256(&format!("{HEX}\n"), file).is_err());
-        assert!(parse_sha256(&format!("{}  {file}\n", &HEX[1..]), file).is_err());
-        assert!(parse_sha256(&format!("{HEX}  {file}\n{HEX}  {file}\n"), file).is_err());
+    fn signing_key_parses() {
+        sshsig::PublicKey::try_from(release::SIGNING_KEY).unwrap();
     }
 
     #[test]

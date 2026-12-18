@@ -35,6 +35,7 @@ guide in the same PR as the behavior it describes.
   - `stalwart::id` and `id_str`: Stalwart's registry ids
   - `apply::own_records`: the records Posthold publishes for itself
   - `apply::stalwart_intended`: the records Stalwart publishes
+  - `sshsig::verify`: SSH signatures over releases
 - **Typed state files.** Files Posthold keeps for itself hold serde values,
   not tuples of strings.
 - **Typed results.** `check` builds a `findings::Report`. The CLI prints it,
@@ -93,7 +94,9 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/blocklist.rs`: `check`'s blocklist lookups
 - `src/firewall.rs`: the nftables ruleset
 - `src/system.rs`: checked wrappers around commands, files and services
-- `src/release.rs`, `src/paths.rs`: pinned versions and the fixed file layout
+- `src/release.rs`, `src/paths.rs`: pinned versions, the release signing key and the fixed file layout
+- `src/upgrade.rs`: `posthold upgrade`
+- `src/sshsig.rs`: checks release signatures (`ssh-keygen -Y sign`)
 - `src/backup.rs`: `backup`, `backup setup` and `restore`
 - `src/s3.rs`: the bucket's object lock, lifecycle and retention calls
 - `src/rustic_s3.rs`: the off-site repository's storage: S3 through OpenDAL, with only S3 compiled in
