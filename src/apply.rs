@@ -1586,7 +1586,7 @@ fn check_stalwart_settings(s: &Stalwart, r: &mut Report) -> Result<()> {
         Some(_) if !install::webmail_bundle_matches() => {
             Err(format!("webmail bundle {} does not match the pinned SHA-256", release::BULWARK_FILE))
         }
-        Some(_) if let Some((_, _, what)) = install::webmail_access().into_iter().next() => Err(format!("webmail: {what}")),
+        Some(_) if let Some((_, what)) = install::webmail_access().into_iter().next() => Err(format!("webmail: {what}")),
         Some(_) if std::path::Path::new(release::BULWARK_RELOAD).exists() => {
             Err(format!("webmail at {WEBMAIL_PREFIX}: a new copy is saved but Stalwart has not loaded it"))
         }
