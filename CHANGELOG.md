@@ -7,10 +7,16 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Added
+- `posthold --help` lists the commands.
+
 ### Changed
 - `posthold upgrade` downloads releases from GitHub instead of posthold.org. It still installs only a release signed with Posthold's key.
 
 ### Fixed
+- Website certificate orders add and remove only their own `_acme-challenge` value; another one at the same name, such as Stalwart's, stays.
+- `posthold.toml` refuses a hostname or domain so long that names Posthold adds under it would pass 253 characters; `apply` would have stopped with a panic.
+- `posthold.toml` refuses an S3 endpoint whose port is not a number.
 - A link, pipe or directory in the panel's queue is removed instead of stopping the queue: before, it kept starting `posthold queue` until systemd gave up, and the panel's requests stopped running.
 - A power loss while Posthold writes a file can no longer leave it empty: each file reaches the disk before it replaces the old one.
 
