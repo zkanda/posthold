@@ -24,11 +24,12 @@ Re-running `up` rebuilds the images and restarts fakenet. A running Pebble and m
 | 45.89.0.2 | `fakenet` | The servers' only resolver, from unbound: fake MX for gmail.com and outlook.com, PTR records for the servers, `example.test` sent to the server's own Knot, and everything else forwarded for real. It is also the MX preflight greets on port 25. |
 | 45.89.0.3 | `pebble` | ACME. It checks DNS-01 through fakenet. |
 | 10.89.1.2 | `moto` | S3 with object lock, on port 5000. It keeps nothing once stopped. |
-| 45.89.0.10, .11 | test servers | Debian 13 booting systemd, with `posthold`, `stalwart` and Pebble's root copied in. |
+| 45.89.0.10, .11 | test servers | Debian 13 booting systemd, with `posthold`, `stalwart` and Pebble's root copied in. Also at 2a0e:89::10 and ::11: the public network is dual-stack, and fakenet has their IPv6 PTR records too. |
 
 The rules behind these addresses:
 - **Servers sit in a routable range.** Posthold refuses a private IPv4 for a server. Inside the bed this hides only the real 45.89.0.0/24.
 - **moto sits on a private network.** Posthold accepts an `http://` S3 endpoint only at a private address.
+- **The public network is dual-stack.** A bed brought up before it was keeps its IPv4-only network until `down`.
 - **Both networks run with `--disable-dns`.** Otherwise podman's own resolver answers in place of fakenet, and adds container names to the reverse lookups preflight reads.
 
 ## Install answers
@@ -36,12 +37,13 @@ The rules behind these addresses:
 Press Enter for the hostname and the domain (`mail.example.test`, `example.test`). Then answer:
 - Admin email: `admin@elsewhere.test`
 - IPv4: `45.89.0.10`
+- IPv6: Enter for the detected `2a0e:89::10`, or `none` for IPv4 only
 - Then Enter after the delegation steps.
 
 To pipe the answers instead:
 
 ```bash
-printf '\n\nadmin@elsewhere.test\n45.89.0.10\n\n' | tests/bed/bed.sh exec ph1 posthold install
+printf '\n\nadmin@elsewhere.test\n45.89.0.10\n\n\n' | tests/bed/bed.sh exec ph1 posthold install
 ```
 
 ## Backups and restore
@@ -51,7 +53,7 @@ tests/bed/bed.sh exec ph1 curl -fsS -X PUT -H 'x-amz-bucket-object-lock-enabled:
 tests/bed/bed.sh exec ph1 posthold backup setup   # http://10.89.1.2:5000, us-east-1, phbackup, any keys
 tests/bed/bed.sh server ph2 11
 podman stop ph1
-tests/bed/bed.sh exec ph2 posthold restore        # same answers, the password from ph1's backup.toml, IPv4 45.89.0.11
+tests/bed/bed.sh exec ph2 posthold restore        # same answers, the password from ph1's backup.toml, IPv4 45.89.0.11, IPv6 2a0e:89::11
 ```
 
 Stop the old server before restoring. fakenet sends `example.test` to both .10 and .11. While both answer, Pebble can ask the old one and miss the new server's challenge record. A real move changes the glue, so this doesn't happen there.

@@ -50,9 +50,9 @@ chmod +x posthold-x86_64-linux
 ./posthold-x86_64-linux install    # copies itself to /usr/local/bin/posthold
 ```
 
-Install asks four questions (hostname, primary domain, admin email, IPv4),
-then prints the glue records and nameservers to set at your registrar and
-waits for you. When it finishes, it prints the DS record that turns on
+Install asks five questions (hostname, primary domain, admin email, IPv4,
+optional IPv6), then prints the glue records and nameservers to set at your
+registrar and waits for you. When it finishes, it prints the DS record that turns on
 DNSSEC, and runs a full check. Every step can be run again if one fails.
 
 Then open `https://admin.<your domain>` and sign in with the admin account.

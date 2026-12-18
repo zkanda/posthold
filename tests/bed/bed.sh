@@ -2,7 +2,7 @@
 # The Posthold test bed on rootless podman. See README.md.
 #
 #   tests/bed/bed.sh up                  networks, images, fakenet, Pebble, moto
-#   tests/bed/bed.sh server ph1 10       a test server at 45.89.0.10 (10 or 11), binaries copied in
+#   tests/bed/bed.sh server ph1 10       a test server at 45.89.0.10 and 2a0e:89::10 (10 or 11), binaries copied in
 #   tests/bed/bed.sh exec ph1 posthold install   a command on it, pointed at Pebble
 #   tests/bed/bed.sh down                remove every container and network
 set -euo pipefail
@@ -15,6 +15,8 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}/posthold-bed
 # refuses private addresses as a server's IPv4. moto sits on a private one,
 # because Posthold allows http:// S3 endpoints only at private addresses.
 pub_net=phnet;  pub_prefix=45.89.0
+# The same network's IPv6 range: a server at .10 is also at 2a0e:89::10.
+pub6_prefix=2a0e:89:
 priv_net=phpriv; priv_prefix=10.89.1
 fakenet_ip=$pub_prefix.2
 pebble_ip=$pub_prefix.3
@@ -32,7 +34,8 @@ up() {
   say "networks"
   # No podman DNS: it would answer in place of fakenet and add container
   # names to reverse lookups, which preflight reads.
-  podman network exists $pub_net || podman network create --disable-dns --subnet $pub_prefix.0/24 --gateway $pub_prefix.1 $pub_net
+  podman network exists $pub_net || podman network create --disable-dns --ipv6 --subnet $pub_prefix.0/24 --gateway $pub_prefix.1 \
+    --subnet $pub6_prefix:/64 --gateway $pub6_prefix:1 $pub_net
   podman network exists $priv_net || podman network create --disable-dns --subnet $priv_prefix.0/24 --gateway $priv_prefix.1 $priv_net
 
   say "images"
@@ -94,10 +97,10 @@ server() {
   local bin=$repo/target/release/posthold
   [ -x "$bin" ] || { echo "build first: cargo build --release" >&2; exit 1; }
 
-  say "$name at $pub_prefix.$octet and $priv_prefix.$octet"
+  say "$name at $pub_prefix.$octet, $pub6_prefix:$octet and $priv_prefix.$octet"
   podman rm -f "$name" >/dev/null 2>&1 || true
   podman run -d --name "$name" --privileged --systemd=always \
-    --network $pub_net:ip=$pub_prefix.$octet --network $priv_net:ip=$priv_prefix.$octet \
+    --network $pub_net:ip=$pub_prefix.$octet,ip=$pub6_prefix:$octet --network $priv_net:ip=$priv_prefix.$octet \
     --hostname mail.example.test --dns $fakenet_ip posthold-deb13
   podman cp "$bin" "$name:/usr/local/bin/posthold"
   podman cp "$(stalwart_binary)" "$name:/usr/local/bin/stalwart"
@@ -121,7 +124,7 @@ server() {
 
   cat <<EOF
 
-Install (answers: Enter, Enter, admin@elsewhere.test, $pub_prefix.$octet, Enter):
+Install (answers: Enter, Enter, admin@elsewhere.test, $pub_prefix.$octet, Enter or none for IPv6, Enter):
   $0 exec $name posthold install
 S3 bucket with object lock, then backup setup (endpoint http://$moto_ip:5000,
 region us-east-1, bucket phbackup, any keys):

@@ -9,6 +9,7 @@ posthold.org.
 - [The panel](#the-panel)
 - [Websites](#websites)
 - [Custom DNS records](#custom-dns-records)
+- [IPv6](#ipv6)
 - [Backups](#backups)
 - [Moving from Mail-in-a-Box](#moving-from-mail-in-a-box)
 - [Files](#files)
@@ -17,7 +18,7 @@ posthold.org.
 ## The commands
 
 ```
-posthold install              set up this server; asks four questions
+posthold install              set up this server; asks five questions
 posthold apply                make the system match /etc/posthold/posthold.toml
 posthold check                report drift, DNS and firewall status
 posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
@@ -45,7 +46,9 @@ nothing.
 1. Checks: root, Debian 13, x86_64, systemd, not installed yet, and outbound
    port 25 (it greets Gmail's or Outlook's mail server). Refuses otherwise.
 2. Asks: hostname, primary domain, admin email, public IPv4 (a private,
-   shared or reserved address is refused). Reports a missing or wrong PTR record.
+   shared or reserved address is refused), and public IPv6 (the one this
+   server has, if any, is the default; `none` for IPv4 only; see IPv6).
+   Reports a missing or wrong PTR record for each address.
    Prints the glue records and nameservers to set at the registrar right away,
    and waits for Enter: delegating later leaves the registrar's placeholder
    records in resolver caches, which delays DKIM and Let's Encrypt.
@@ -56,12 +59,14 @@ nothing.
 6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports),
    daily security upgrades, and `stalwart.service`; sets the system hostname and its `127.0.1.1` line in `/etc/hosts`, and tells cloud-init to keep both.
 7. Renders `knot.conf`, restarting Knot when its listen settings change, and
-   creates each zone with SOA, NS and A records through Knot's control socket.
+   creates each zone with SOA, NS, A and, with IPv6, AAAA records through
+   Knot's control socket.
 8. Starts Stalwart in bootstrap mode on loopback and completes its setup
    through Stalwart's API.
 9. Publishes Stalwart's default record types (CAA included; TLSA and the
    DKIM2 policy are not), makes `postmaster@` each domain a list forwarding to
-   the admin email, sends mail over IPv4 only, installs Bulwark at
+   the admin email, sends mail over IPv4 only (with IPv6: IPv4, then IPv6
+   from that address), installs Bulwark at
    `/webmail`, removes the POP3 and ManageSieve listeners and stops advertising
    them (SRV records, autoconfig), binds HTTP to loopback and HTTPS to
    `127.0.0.1:8443` behind `posthold serve`, restarts Stalwart, and deletes SRV
@@ -191,11 +196,41 @@ ttl = 300             # seconds; 3600 when left out
 Types: `A`, `AAAA`, `CNAME`, `TXT`, `MX` (with `priority`) and `SRV` (with
 `priority`, `weight` and `port`). The name must be inside a hosted domain.
 `apply` refuses a record that would collide with one Posthold or Stalwart
-publishes: the A records of each domain, its `www`, the panel's `admin`, the
-hostname, `ns1` and `ns2`; the mail records (MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, SRV,
+publishes: the A records (and, with `ipv6`, the AAAA records) of each
+domain, its `www`, the panel's `admin`, the hostname, `ns1` and `ns2`; the mail records (MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, SRV,
 autoconfig); and a CNAME beside other records. A TXT record next to
 Stalwart's SPF at a domain is fine, unless it is a second SPF record.
 Removing a table and running `apply` removes the record.
+
+## IPv6
+
+Without `ipv6` in `posthold.toml`, Posthold sends mail over IPv4 only and
+publishes no AAAA records. Mail and DNS still answer on IPv6 if the server
+has it. With it:
+
+```
+ipv4 = "203.0.113.10"
+ipv6 = "2001:db8:1234::1"   # this server's public IPv6 address
+```
+
+- Every name with an A record from Posthold gets an AAAA record beside it:
+  the hostname, `ns1`, `ns2`, each domain, its `www`, and the panel.
+- Stalwart sends over IPv4 first, then IPv6 from that address, for
+  receivers it cannot reach over IPv4.
+- SPF needs no change: Stalwart's records say `mx` and `a`, which cover the
+  AAAA records.
+- `check` reports that the address is on this server, and that its reverse
+  DNS (PTR) is the hostname.
+
+Before you add it, ask your hosting provider to set the reverse DNS of the
+IPv6 address to the hostname. Gmail refuses mail sent over IPv6 from an
+address without it, and `check` fails until it is there. Then add the line,
+run `posthold apply`. At the registrar, add IPv6 glue records beside the
+IPv4 ones: `ns1.<hostname>` and `ns2.<hostname>`, both to the IPv6 address;
+`apply` prints that step. Without them the domain still resolves, over IPv4.
+
+Removing the line and running `apply` removes the AAAA records and sends
+over IPv4 only again; `apply` then reminds you to remove the IPv6 glue.
 
 ## Backups
 
@@ -252,7 +287,8 @@ markers; the locked versions stay.
 `posthold restore`, on a fresh Debian 13 server, asks where the backup is:
 the bucket, or a directory holding a copy of `/var/backups/posthold`. It
 installs everything from the newest snapshot, asks for the new server's
-IPv4, and takes a first backup. DKIM and DNSSEC keys come back, so the DS
+IPv4 and IPv6 (the default is the address this server has, never the old
+server's), and takes a first backup. DKIM and DNSSEC keys come back, so the DS
 record does not change; if the address changed, it prints the glue records
 to update at the registrar.
 
@@ -305,8 +341,6 @@ secrets (users enroll again in Stalwart), custom DNS records (they belong in
   `posthold.toml` and run `posthold apply`.
 - **One nameserver.** `ns1` and `ns2` are both this server, so DNS for
   your domains is down whenever it is.
-- **No IPv6.** Posthold publishes no AAAA records, and Stalwart delivers
-  mail over IPv4 only.
 - **Mail forwarded from `postmaster@` fails SPF at the admin's mailbox.**
   Stalwart 1.3.1 does not rewrite the envelope sender (SRS), so a forwarded
   message arrives only if its sender signed it with DKIM, as Gmail's and

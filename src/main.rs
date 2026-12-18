@@ -1,7 +1,7 @@
 //! `posthold`: one command that runs a mail server on Debian 13 with
 //! Stalwart (mail) and Knot DNS (authoritative, DNSSEC).
 //!
-//!   posthold install              set up this server; asks four questions
+//!   posthold install              set up this server; asks five questions
 //!   posthold apply                make the system match /etc/posthold/posthold.toml
 //!   posthold check                report drift, DNS and firewall status
 //!   posthold backup setup         choose the S3 bucket; turns on nightly backups

@@ -1,12 +1,12 @@
 //! `posthold install`: a fresh Debian 13 server to a running mail host.
 //!
-//! Asks four questions, runs the same steps as `posthold apply` with
+//! Asks five questions, runs the same steps as `posthold apply` with
 //! Stalwart's one-time bootstrap in between, then writes `posthold.toml`.
 //! Every step is idempotent, so a failed install can be run again.
 
 use crate::{
     apply, backup,
-    config::{Config, Email, Fqdn, PublicIpv4},
+    config::{Config, Email, Fqdn, PublicIpv4, PublicIpv6},
     dns,
     knot::Knot,
     paths, release,
@@ -20,7 +20,7 @@ use registry::schema::{
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, Read, Write},
-    net::{Ipv4Addr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs},
     path::Path,
     time::Duration,
 };
@@ -158,7 +158,7 @@ pub(crate) fn ask_typed<T: TryFrom<String, Error = String>>(question: &str, defa
 }
 
 fn ask() -> Result<Config> {
-    println!("Posthold will turn this server into a mail host. Four questions:\n");
+    println!("Posthold will turn this server into a mail host. Five questions:\n");
     let host_default = system::run("hostname", &["-f"]).ok().map(|h| h.trim().to_string()).filter(|h| h.matches('.').count() >= 2);
     let hostname: Fqdn = ask_typed("Server hostname, e.g. mail.example.com", host_default.as_deref())?;
     let domain_default = domain_default(&hostname).map(String::from);
@@ -176,7 +176,8 @@ fn ask() -> Result<Config> {
         println!("  This server's own address, {ip}, is not public. Enter the public address your provider assigned.");
     }
     let ipv4: PublicIpv4 = ask_typed("Public IPv4 address", ip_default.as_deref())?;
-    let cfg = Config { hostname, ipv4, admin_email, domains: vec![domain], backup: Default::default(), records: Vec::new() };
+    let ipv6 = ask_ipv6(detect_ipv6())?;
+    let cfg = Config { hostname, ipv4, ipv6, admin_email, domains: vec![domain], backup: Default::default(), records: Vec::new() };
     cfg.validate()?;
     Ok(cfg)
 }
@@ -190,28 +191,56 @@ fn domain_default(hostname: &Fqdn) -> Option<Fqdn> {
 
 /// The source address of the default route.
 pub(crate) fn detect_ipv4() -> Option<Ipv4Addr> {
-    let out = system::run("ip", &["-4", "route", "get", "1.1.1.1"]).ok()?;
+    route_source(&["-4", "route", "get", "1.1.1.1"])
+}
+
+/// The source address of the IPv6 default route, if it is public.
+pub(crate) fn detect_ipv6() -> Option<PublicIpv6> {
+    let ip: Ipv6Addr = route_source(&["-6", "route", "get", "2001:4860:4860::8888"])?;
+    PublicIpv6::try_from(ip.to_string()).ok()
+}
+
+fn route_source<T: std::str::FromStr>(args: &[&str]) -> Option<T> {
+    let out = system::run("ip", args).ok()?;
     let mut words = out.split_whitespace();
     words.find(|w| *w == "src")?;
     words.next()?.parse().ok()
 }
 
+/// The optional IPv6 question: `detected` is the default, `none` declines.
+pub(crate) fn ask_ipv6(detected: Option<PublicIpv6>) -> Result<Option<PublicIpv6>> {
+    let default = detected.map_or("none".to_string(), |ip| ip.to_string());
+    loop {
+        let answer = prompt("Public IPv6 address, or none to send over IPv4 only", Some(&default))?;
+        if answer.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        match PublicIpv6::try_from(answer) {
+            Ok(ip) => return Ok(Some(ip)),
+            Err(e) => println!("  {e}"),
+        }
+    }
+}
+
 /// Many receivers reject mail from an address whose PTR record is missing or
-/// names another host. Only the hosting provider can set it, so this reports.
+/// names another host; Gmail refuses all IPv6 mail without one. Only the
+/// hosting provider can set it, so this reports.
 fn reverse_dns(cfg: &Config) {
-    let ip = cfg.ipv4;
     let host = &cfg.hostname;
-    match dns::ptr(ip.addr()) {
-        Ok(names) if names.iter().any(|n| n == host.as_str()) => println!("\nReverse DNS: {ip} -> {host}"),
-        Ok(names) if names.is_empty() => {
-            println!("\nwarning: {ip} has no reverse DNS (PTR) record; many mail servers will reject its mail.");
-            println!("  Ask your hosting provider to set it to {host}.");
+    let addrs: Vec<IpAddr> = [Some(IpAddr::V4(cfg.ipv4.addr())), cfg.ipv6.map(|ip| IpAddr::V6(ip.addr()))].into_iter().flatten().collect();
+    for ip in addrs {
+        match dns::ptr(ip) {
+            Ok(names) if names.iter().any(|n| n == host.as_str()) => println!("\nReverse DNS: {ip} -> {host}"),
+            Ok(names) if names.is_empty() => {
+                println!("\nwarning: {ip} has no reverse DNS (PTR) record; many mail servers will reject its mail.");
+                println!("  Ask your hosting provider to set it to {host}.");
+            }
+            Ok(names) => {
+                println!("\nwarning: reverse DNS of {ip} is {}, not {host}; many mail servers will reject its mail.", names.join(", "));
+                println!("  Ask your hosting provider to set it to {host}.");
+            }
+            Err(e) => println!("\nwarning: could not look up reverse DNS of {ip}: {e}"),
         }
-        Ok(names) => {
-            println!("\nwarning: reverse DNS of {ip} is {}, not {host}; many mail servers will reject its mail.", names.join(", "));
-            println!("  Ask your hosting provider to set it to {host}.");
-        }
-        Err(e) => println!("\nwarning: could not look up reverse DNS of {ip}: {e}"),
     }
 }
 
@@ -475,6 +504,9 @@ pub(crate) fn print_delegation(cfg: &Config) {
         println!("  {zone}");
         if ns1.is_in(zone) {
             println!("    glue records: {ns1} -> {ip}, {ns2} -> {ip}", ip = cfg.ipv4);
+            if let Some(ip) = cfg.ipv6 {
+                println!("    IPv6 glue:    {ns1} -> {ip}, {ns2} -> {ip}");
+            }
         }
         println!("    nameservers:  {ns1}, {ns2}");
     }
