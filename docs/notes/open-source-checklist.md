@@ -29,8 +29,10 @@ sake and has no deadline.
 
 ### Repository content
 
-- [ ] Move "The server: mail.posthold.org" out of `AGENTS.md` into an
+- [x] Move "The server: mail.posthold.org" out of `AGENTS.md` into an
   untracked local file: it is about one server, not the project.
+  Done: `AGENTS.local.md`, ignored by git; `AGENTS.md` keeps the rules
+  that hold for any real server.
 - [x] `src/blocklist.rs:161`: replace the production server's IP in the test
   with a documentation address (`192.0.2.1`).
 

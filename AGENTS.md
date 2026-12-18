@@ -143,9 +143,11 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
   Its release notes are that version's CHANGELOG.md section; the workflow
   refuses a tag without one.
 
-## The server: mail.posthold.org
+## A real server
 
-- **Registrar:** never change anything at Porkbun.
+Notes about a particular server (its name, registrar, how to reach it) go in
+`AGENTS.local.md`, which git ignores. Read it if it exists.
+
 - **DNSSEC keys:** keep `/var/lib/knot`; new keys break the published DS.
 - **Generated files:** don't hand-edit them. Change `posthold.toml`, then run
   `apply`.
