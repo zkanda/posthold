@@ -15,12 +15,13 @@ tests/bed/bed.sh down              # remove it all; images and the Stalwart down
 `tests/bed/bed.sh test` runs all of it in one go, on fresh servers: install
 on ph1, a second `apply` that must print only `apply: done`, `check`, backup
 setup and a backup into a new bucket, then a restore onto ph2 with ph1
-stopped, and `apply` and `check` there. It stops at the first failure. CI
-runs it nightly, and on pull requests labelled `bed`
-(`.github/workflows/bed.yml`).
+stopped, and `apply` and `check` there. It stops at the first failure. Run it
+before each release. It isn't in CI: runs there failed now and then for
+reasons of the bed's own.
 
-Run every Posthold command through `bed.sh exec`. It points ACME at Pebble.
-A plain `podman exec` would order from Let's Encrypt production.
+Every command in a test server orders from Pebble, through `bed.sh exec` or
+a plain `podman exec`: `server` sets `POSTHOLD_ACME_DIRECTORY` on the
+container, and on Posthold's units.
 
 Re-running `up` rebuilds the images and restarts fakenet. A running Pebble and moto are kept, because their accounts, orders and buckets exist only in memory. Servers live at .10 and .11 only; those are the addresses fakenet knows.
 
@@ -63,7 +64,7 @@ podman stop ph1
 tests/bed/bed.sh exec ph2 posthold restore        # same answers, the password from ph1's backup.toml, IPv4 45.89.0.11, IPv6 2a0e:89::11
 ```
 
-Stop the old server before restoring. fakenet sends `example.test` to both .10 and .11. While both answer, Pebble can ask the old one and miss the new server's challenge record. A real move changes the glue, so this doesn't happen there.
+`server` points fakenet's `example.test` at the newest server alone, as a real move changes the glue. Stop the old server before restoring all the same: both would send mail as mail.example.test.
 
 ## Known limits
 

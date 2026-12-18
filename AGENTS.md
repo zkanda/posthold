@@ -127,8 +127,8 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
 - **The test bed** (`tests/bed/`, rootless podman) runs install, apply, check,
   backup and restore end to end. It has fake DNS, Pebble for ACME and moto
   for S3. Run it for anything that touches Knot, Stalwart, ACME, systemd or
-  the firewall: `tests/bed/bed.sh test` runs the whole sequence, and CI runs
-  it on pull requests labelled `bed`. See `tests/bed/README.md`.
+  the firewall, and before each release: `tests/bed/bed.sh test` runs the
+  whole sequence. See `tests/bed/README.md`.
 - **The real server** is last. Run a dev build there read-only (`check`), then
   delete it. `apply` runs only from a released binary.
 
@@ -144,7 +144,8 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
   under Unreleased, written for the person running the server. The
   version-bump PR renames Unreleased to the version and date.
 - A release is a version-bump PR, then a `vX.Y.Z` tag that matches
-  `Cargo.toml`. The workflow takes 12–16 minutes.
+  `Cargo.toml`. Run `tests/bed/bed.sh test` on the version-bump branch
+  first. The workflow takes 12–16 minutes.
   Its release notes are that version's CHANGELOG.md section; the workflow
   refuses a tag without one.
 

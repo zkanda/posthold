@@ -102,7 +102,11 @@ server() {
   podman rm -f "$name" >/dev/null 2>&1 || true
   podman run -d --name "$name" --privileged --systemd=always \
     --network $pub_net:ip=$pub_prefix.$octet,ip=$pub6_prefix:$octet --network $priv_net:ip=$priv_prefix.$octet \
-    --hostname mail.example.test --dns $fakenet_ip posthold-deb13
+    --hostname mail.example.test --dns $fakenet_ip "${acme_env[@]/#/--env=}" posthold-deb13
+  # example.test now goes to this server alone.
+  printf 'stub-zone:\n  name: "example.test."\n  stub-addr: %s.%s\n' $pub_prefix "$octet" |
+    podman exec -i fakenet tee /etc/unbound/example-test.conf >/dev/null
+  podman kill -s HUP fakenet >/dev/null
   podman cp "$bin" "$name:/usr/local/bin/posthold"
   podman cp "$(stalwart_binary)" "$name:/usr/local/bin/stalwart"
   podman cp pebble:/test/certs/pebble.minica.pem "$name:/root/pebble.minica.pem"
@@ -137,10 +141,9 @@ EOF
 # A command on a test server, pointed at Pebble; interactive from a terminal.
 run() {
   local name=${1:?name}; shift
-  local flags=(-i) env=()
+  local flags=(-i)
   [ -t 0 ] && flags+=(-t)
-  for e in "${acme_env[@]}"; do env+=(--env "$e"); done
-  podman exec "${flags[@]}" "${env[@]}" "$name" "$@"
+  podman exec "${flags[@]}" "$name" "$@"
 }
 
 down() {
@@ -165,8 +168,7 @@ out() { run "$@" </dev/null 2>&1; }
 test_all() {
   [ -x "$repo/target/release/posthold" ] || fail "build first: cargo build --release"
   up
-  # No server from an earlier run: fakenet sends example.test to both
-  # addresses, and Pebble could ask the old one for a challenge.
+  # Fresh servers: nothing left from an earlier run.
   podman rm -f ph1 ph2 >/dev/null 2>&1 || true
   server ph1 10 >/dev/null
 
@@ -189,7 +191,7 @@ test_all() {
   printf '%s\n' "$answers" | run ph1 posthold backup setup || fail "backup setup"
   out ph1 posthold backup || fail "backup"
 
-  # The old server stops first: fakenet sends example.test to both.
+  # The old server stops before the restore, as on a real move.
   local password
   password=$(podman exec ph1 sed -n 's/^password = "\(.*\)"$/\1/p' /etc/posthold/backup.toml)
   [ -n "$password" ] || fail "no repository password in ph1's backup.toml"
