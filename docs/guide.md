@@ -48,6 +48,18 @@ address, that it reaches other mail servers on port 25, each domain's
 nameservers, glue and DS record as the parent zone (`.org`, say) holds them,
 and that the disks holding mail and backups are less than 85% full.
 
+### One change at a time
+
+Commands that change the server (`install`, `apply`, `backup`,
+`backup setup`, `restore`, `renew`, `migrate`, `upgrade`, and the panel's
+changes) run one at a time. A second one prints `posthold: waiting for
+another posthold command to finish` and starts when the first is done.
+
+Editing `posthold.toml` by hand is not part of this. If you save it while
+a change from the panel runs, and that change fails, Posthold puts back the
+file as it was before the panel's change, and your edit is lost. Edit the
+file when nothing else runs, then run `posthold apply`.
+
 Every night at 04:30, after the backup, `posthold report` runs the checks
 and mails the admin email when the problems differ from the last mail: new
 ones, or an all-clear once they are gone. A night with no change sends
