@@ -1586,6 +1586,9 @@ fn check_stalwart_settings(s: &Stalwart, r: &mut Report) -> Result<()> {
         Some(_) if !std::fs::read(release::BULWARK_FILE).is_ok_and(|b| install::sha256_hex(&b) == release::BULWARK_SHA256) => {
             Err(format!("webmail bundle {} does not match the pinned SHA-256", release::BULWARK_FILE))
         }
+        Some(_) if std::path::Path::new(release::BULWARK_RELOAD).exists() => {
+            Err(format!("webmail at {WEBMAIL_PREFIX}: a new copy is saved but Stalwart has not loaded it"))
+        }
         Some(_) => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release, checked")),
     };
     r.check(line.is_ok(), "stalwart", line.unwrap_or_else(|e| e))

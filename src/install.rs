@@ -390,6 +390,12 @@ pub(crate) fn webmail_bundle() -> Result<bool> {
         println!("webmail: {} made readable by Stalwart (was {mode:o})", dir.display());
     }
     if std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == release::BULWARK_SHA256) {
+        // Readable by Stalwart, and by nobody else writable.
+        let mode = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.permissions().mode() & 0o7777;
+        if mode != 0o644 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).map_err(|e| format!("{path}: {e}"))?;
+            println!("webmail: {path} set to 0644 (was {mode:o})");
+        }
         return Ok(std::path::Path::new(release::BULWARK_RELOAD).exists());
     }
     println!("downloading {}", release::BULWARK_URL);
