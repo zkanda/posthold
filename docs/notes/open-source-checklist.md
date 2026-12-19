@@ -111,7 +111,7 @@ not in this repository.
   page and in `CHANGELOG.md`'s intro; redeploy the site.
 - [x] Optional: `CONTRIBUTING.md` (build and test commands, `AGENTS.md`'s
   rules). It points to `AGENTS.md` rather than copying it.
-- [ ] Optional: issue templates.
+- [x] Optional: issue templates. Done: `.github/ISSUE_TEMPLATE/`, a bug form asking for `posthold --version` and the output, a feature form, and the private security report as a contact link.
 
 ## Soon after
 
