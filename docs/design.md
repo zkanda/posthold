@@ -164,6 +164,10 @@ A third test on 17 December 2026 upgraded the same server from v0.0.4 to v0.0.6 
 
 `apply` now keeps `postmaster@` each domain as a mailing list forwarding to `admin_email`. Stalwart 1.3.0 does not rewrite the envelope sender, so forwarded mail fails SPF at the admin’s mailbox and arrives only if its sender signed it with DKIM; Gmail’s and Microsoft’s reports are signed. Spam sent to `postmaster@` is forwarded from the server’s IP. A local postmaster mailbox avoids both, at the cost of one more mailbox to read; forwarding was chosen.
 
+The same holds for any alias or list that forwards outside. Stalwart 1.3.1 has no SRS and no ARC signing; its DKIM2 would fix forwarding, but receivers don't check it yet. By default it DKIM-signs only mail from its own signed-in users (`MtaStageData.dkimSignDomain`). Signing all incoming mail with the primary domain's key would let forwarded copies pass Gmail's "SPF or DKIM" rule without SRS. The rule is evaluated once per message, so mail delivered locally would be signed too, and forwarded spam would carry the domain's signature. Not done until someone needs it.
+
+Sending as a shared address: Stalwart lets a user send from their own addresses and their groups' addresses (in SMTP and JMAP), not from mailing lists'. Mail-in-a-Box's permitted senders and send-only aliases would map to a user alias (one sender) or a group (several, whose mail lands in a shared folder). `MtaStageAuth.mustMatchSender` could allow more, but in SMTP only, not in webmail. `migrate` reports these and creates nothing for them.
+
 ## DNS with Knot
 
 Knot is authoritative for every hosted domain, and no one edits zone files. Posthold writes its own records through Knot's control socket, in one transaction per zone. Stalwart writes its records as RFC 2136 updates signed with its TSIG key, and Knot's ACL limits that key to the record types Stalwart owns. In the prototype, the ACL refused an A record from Stalwart's key (NOTAUTH) and accepted TXT.
