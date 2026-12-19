@@ -399,9 +399,12 @@ posthold restore    # answer /srv/backup
 `posthold migrate` imports a Mail-in-a-Box data directory (`/home/user-data`)
 into a running Posthold server: users with their passwords, aliases and
 catch-alls, mail with its folders and flags, and Nextcloud contacts and
-calendars. It reports what it leaves behind: send-only aliases, two-factor
-secrets (users enroll again in Stalwart), custom DNS records (they belong in
-`posthold.toml`) and the old DKIM key.
+calendars. It reports what it leaves behind: send-only aliases and
+permitted senders, two-factor secrets (users enroll again in Stalwart),
+custom DNS records (they belong in `posthold.toml`) and the old DKIM key.
+An alias with several destinations becomes a mailing list, whose members
+can no longer send as it, and forwarding to outside addresses fails SPF
+(see Known limitations).
 
 1. Install Posthold on a new server with the same domains.
 2. Copy `/home/user-data` from the old server and run
@@ -437,11 +440,17 @@ secrets (users enroll again in Stalwart), custom DNS records (they belong in
   leaves its SRV records unpublished, and `check` reports them missing.
 - **One nameserver.** `ns1` and `ns2` are both this server, so DNS for
   your domains is down whenever it is.
-- **Mail forwarded from `postmaster@` fails SPF at the admin's mailbox.**
-  Stalwart 1.3.1 does not rewrite the envelope sender (SRS), so a forwarded
-  message arrives only if its sender signed it with DKIM, as Gmail's and
-  Microsoft's DMARC reports are. Spam sent to `postmaster@` is forwarded too,
-  from this server's IP.
+- **Forwarding to another provider fails SPF.** This covers `postmaster@`
+  and any alias or list with an outside address, such as one that forwards
+  to Gmail. Stalwart 1.3.1 does not rewrite the envelope sender (SRS) and
+  signs only its own users' mail with DKIM. So a forwarded message arrives
+  only if its sender signed it with DKIM, as Gmail's and Microsoft's DMARC
+  reports are; Gmail refuses the rest. Spam sent to these addresses is
+  forwarded too, from this server's IP.
+- **Members of a list can't send as it.** A user can send from their own
+  addresses and from those of a Stalwart group they belong to, but not
+  from a mailing list's. Make the address an alias on one user, or a group
+  (its mail then goes to a shared folder, not each member's inbox).
 - **Governance mode can be bypassed.** A key allowed to bypass governance
   retention can delete locked backups. Where the provider's keys cannot be
   limited, that includes the key on this server.
