@@ -59,18 +59,16 @@ plain text without a charset, so keep `CHANGELOG.md` to ASCII.
 
 Releases are on GitHub: `posthold upgrade` reads the latest release's
 `version` file, and the install commands download its binary and signature
-(`.sig`). The release workflow makes a draft from a `vX.Y.Z` tag. Sign the
-binary on your own machine, attach the `.sig`, then publish the draft:
+(`.sig`). The release workflow makes a draft from a `vX.Y.Z` tag. When it
+has finished, sign and publish the draft on your own machine:
 
 ```bash
-v=0.0.18  # the version being released
-mkdir -p /tmp/release-$v && cd /tmp/release-$v
-gh release download v$v -R zkanda/posthold
-sha256sum -c posthold-x86_64-linux.sha256
-ssh-keygen -Y sign -f ~/.ssh/posthold-release -n posthold-release posthold-x86_64-linux
-gh release upload v$v posthold-x86_64-linux.sig -R zkanda/posthold
-gh release edit v$v --draft=false --latest -R zkanda/posthold
+scripts/publish-release.sh          # the version in Cargo.toml, or name one: 0.0.18
 ```
+
+It downloads the draft, checks its SHA-256 and `version` file, signs the
+binary, checks the signature against `SIGNING_KEY` in `src/release.rs`, then
+uploads the `.sig` and publishes the release.
 
 Until it is published, a draft is invisible to installs and upgrades, so no
 server sees a release without its signature.
