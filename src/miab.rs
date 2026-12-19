@@ -427,22 +427,7 @@ struct MailboxMap {
 impl MailboxMap {
     fn load(s: &Stalwart, account: &str) -> Result<Self> {
         let resp = s.call(json!([["Mailbox/get", { "accountId": account, "properties": ["name", "role", "parentId"] }, "0"]]))?;
-        let mut by_path = BTreeMap::new();
-        for m in resp[0]["list"].as_array().into_iter().flatten() {
-            let id = m["id"].as_str().unwrap_or_default().to_string();
-            // Dovecot's special folders map to Stalwart's roles, not to new names.
-            let key = match m["role"].as_str() {
-                Some("inbox") => vec![],
-                Some("sent") => vec!["Sent".into()],
-                Some("drafts") => vec!["Drafts".into()],
-                Some("trash") => vec!["Trash".into()],
-                Some("junk") => vec!["Spam".into()],
-                Some("archive") => vec!["Archive".into()],
-                _ if m["parentId"].is_null() => vec![m["name"].as_str().unwrap_or_default().to_string()],
-                _ => continue,
-            };
-            by_path.insert(key, id);
-        }
+        let by_path = mailbox_paths(resp[0]["list"].as_array().map_or(&[], Vec::as_slice));
         Ok(MailboxMap { by_path })
     }
 
@@ -460,6 +445,35 @@ impl MailboxMap {
         self.by_path.insert(parts.to_vec(), id.clone());
         Ok(id)
     }
+}
+
+/// Every mailbox's id by its Maildir path, nested ones included: a repeat
+/// run must find the folders the first one created.
+fn mailbox_paths(list: &[Value]) -> BTreeMap<Vec<String>, String> {
+    fn path(m: &Value, by_id: &BTreeMap<&str, &Value>) -> Option<Vec<String>> {
+        // Dovecot's special folders map to Stalwart's roles, not to new names.
+        let special = match m["role"].as_str() {
+            Some("inbox") => return Some(vec![]),
+            Some("sent") => Some("Sent"),
+            Some("drafts") => Some("Drafts"),
+            Some("trash") => Some("Trash"),
+            Some("junk") => Some("Spam"),
+            Some("archive") => Some("Archive"),
+            _ => None,
+        };
+        if let Some(name) = special {
+            return Some(vec![name.into()]);
+        }
+        let mut parts = match m["parentId"].as_str() {
+            None => vec![],
+            // A folder inside the inbox has no Maildir path: `.A` is a top-level `A`.
+            Some(parent) => path(by_id.get(parent)?, by_id).filter(|p| !p.is_empty())?,
+        };
+        parts.push(m["name"].as_str()?.to_string());
+        Some(parts)
+    }
+    let by_id: BTreeMap<&str, &Value> = list.iter().filter_map(|m| Some((m["id"].as_str()?, m))).collect();
+    by_id.iter().filter_map(|(id, m)| Some((path(m, &by_id)?, id.to_string()))).collect()
 }
 
 /// Each user's own contacts and calendars. Nextcloud's system address book
@@ -554,6 +568,27 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn finds_nested_mailboxes() {
+        let list = [
+            json!({ "id": "a", "name": "Inbox", "role": "inbox", "parentId": null }),
+            json!({ "id": "b", "name": "Sent Items", "role": "sent", "parentId": null }),
+            json!({ "id": "e", "name": "2026", "role": null, "parentId": "f" }),
+            json!({ "id": "f", "name": "Projects", "role": null, "parentId": null }),
+            json!({ "id": "g", "name": "Old", "role": null, "parentId": "b" }),
+            json!({ "id": "h", "name": "Projects", "role": null, "parentId": "a" }),
+        ];
+        let paths = mailbox_paths(&list);
+        let id = |p: &[&str]| paths.get(&p.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(String::as_str);
+        assert_eq!(id(&[]), Some("a"));
+        assert_eq!(id(&["Sent"]), Some("b"));
+        assert_eq!(id(&["Projects", "2026"]), Some("e"));
+        assert_eq!(id(&["Sent", "Old"]), Some("g"));
+        // Not the one inside the inbox.
+        assert_eq!(id(&["Projects"]), Some("f"));
+        assert_eq!(paths.len(), 5);
     }
 
     #[test]

@@ -7,6 +7,9 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Fixed
+- A second `posthold migrate` no longer stops with `mailbox ...: already exists` when a user has folders inside folders. It finds the ones the first run created, and brings over only new mail.
+
 ## [0.0.18] - 2026-12-19
 
 ### Changed
