@@ -173,10 +173,30 @@ impl Stalwart {
         resp["blobId"].as_str().map(str::to_string).ok_or_else(|| format!("upload: no blobId in {resp}"))
     }
 
+    /// A login of this account's that can't send calendar invitations, and
+    /// its id for [`Self::destroy`] (`AppPassword`). Over CalDAV Stalwart
+    /// invites an upcoming event's guests on every new copy, unless the login
+    /// lacks this permission. It ends at `expires` (RFC 3339) by itself.
+    pub fn without_invitations(&self, expires: &str) -> Result<(Self, String)> {
+        let login = json!({
+            "description": "posthold migrate",
+            "expiresAt": expires,
+            "permissions": { "@type": "Disable", "permissions": { "calendarSchedulingSend": true } }
+        });
+        let resp = self.call(json!([["x:AppPassword/set", { "create": { "n": login } }, "0"]]))?;
+        let made = &resp[0]["created"]["n"];
+        match (made["id"].as_str(), made["secret"].as_str()) {
+            (Some(id), Some(secret)) => Ok((Self::new(&self.base, &self.username()?, secret), id.to_string())),
+            _ => Err(format!("x:AppPassword/set create refused: {}", resp[0]["notCreated"]["n"])),
+        }
+    }
+
     /// WebDAV request against `/dav/...`; returns the status code.
-    pub fn dav(&self, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<u16> {
-        let req =
-            self.agent.request(method, &format!("{}{path}", self.base)).set("Authorization", &self.auth).set("Content-Type", content_type);
+    pub fn dav(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<u16> {
+        let mut req = self.agent.request(method, &format!("{}{path}", self.base)).set("Authorization", &self.auth);
+        for (name, value) in headers {
+            req = req.set(name, value);
+        }
         match req.send_bytes(body) {
             Ok(r) => Ok(r.status()),
             Err(ureq::Error::Status(code, _)) => Ok(code),

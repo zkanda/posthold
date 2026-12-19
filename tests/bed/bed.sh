@@ -5,7 +5,8 @@
 #   tests/bed/bed.sh server ph1 10       a test server at 45.89.0.10 and 2a0e:89::10 (10 or 11), binaries copied in
 #   tests/bed/bed.sh exec ph1 posthold install   a command on it, pointed at Pebble
 #   tests/bed/bed.sh down                remove every container and network
-#   tests/bed/bed.sh test                all of it, scripted: install, apply twice, check, backup, restore
+#   tests/bed/bed.sh migrate ph1         a synthetic Mail-in-a-Box, migrated twice into a server just installed
+#   tests/bed/bed.sh test                all of it, scripted: install, apply twice, check, backup, restore, migrate
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -166,6 +167,24 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 # One command's output on a server, with nothing on its stdin.
 out() { run "$@" </dev/null 2>&1; }
 
+# Migrates a synthetic Mail-in-a-Box into a server, twice, with changes in
+# between: tests/bed/migrate.sh has the expectations.
+migrate() {
+  local name=${1:?name} tmp
+  tmp=$(mktemp -d)
+  python3 "$repo/tests/make_miab_fixture.py" "$tmp/miab" 16 >/dev/null || fail "building the fixture"
+  cp -a "$tmp/miab" "$tmp/miab-later"
+  python3 "$repo/tests/make_miab_fixture.py" --later "$tmp/miab-later" || fail "building the later fixture"
+  podman exec "$name" rm -rf /root/miab /root/miab-later
+  podman cp "$tmp/miab" "$name:/root/miab" && podman cp "$tmp/miab-later" "$name:/root/miab-later" &&
+    podman cp "$here/migrate.sh" "$name:/root/migrate.sh" || fail "copying the fixture"
+  rm -rf "$tmp"
+  # The fixture's second domain.
+  podman exec "$name" sed -i 's/^domains = .*/domains = ["example.test", "example.org"]/' /etc/posthold/posthold.toml
+  out "$name" posthold apply >/dev/null || fail "apply with example.org"
+  out "$name" bash /root/migrate.sh || fail "migrate"
+}
+
 # The README's whole sequence on fresh servers, stopping at the first
 # failure: install, a second apply that changes nothing, check, backup
 # setup and a backup, then a restore onto a second server.
@@ -210,6 +229,10 @@ test_all() {
   [ "$again" = "apply: done" ] || fail "apply on ph2 printed more than 'apply: done':"$'\n'"$again"
   out ph2 posthold check || fail "check on ph2"
 
+  # Last: it adds a domain fakenet doesn't delegate.
+  say "ph2: migrate from Mail-in-a-Box"
+  migrate ph2
+
   say "passed"
 }
 
@@ -217,7 +240,8 @@ case ${1:-} in
   up) up ;;
   test) test_all ;;
   server) shift; server "$@" ;;
+  migrate) shift; migrate "$@" ;;
   exec) shift; run "$@" ;;
   down) down ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
 esac

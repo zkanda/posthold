@@ -54,6 +54,9 @@ pub const REPORT_STATE: &str = "/var/lib/posthold/last-report";
 /// The custom record values Posthold added to Knot, to withdraw once they leave the config.
 pub const RECORDS_STATE: &str = "/var/lib/posthold/custom-records.json";
 
+/// What `posthold migrate` already brought over, so a repeat run leaves it alone.
+pub const MIGRATED_STATE: &str = "/var/lib/posthold/migrated.json";
+
 /// Websites: one directory per hosted domain, uploaded over SFTP.
 pub const WWW_DIR: &str = "/var/lib/posthold/www";
 /// The websites' certificates: `<domain>.crt` (chain) and `<domain>.key`, root's, the chains readable by the panel, the keys by root alone (nginx reads them).

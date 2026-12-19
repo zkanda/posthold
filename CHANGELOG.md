@@ -7,7 +7,14 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Changed
+- `posthold migrate` keeps each Nextcloud calendar and address book separate, with its name. They used to be merged into the default one, and an event whose file name was already taken there was refused with `HTTP 403`.
+- `migrate` lists the users whose mail filters it leaves behind. It used to drop them without a word.
+
 ### Fixed
+- `migrate` no longer sends invitations for the events it imports. Stalwart mailed the guests of every upcoming event a user had organized.
+- A second `posthold migrate` leaves alone what the first one imported. It used to undo changes to contacts and events, bring back deleted ones and messages that were moved or deleted, and set the old catch-all again. It now keeps a record in `/var/lib/posthold/migrated.json`. If your first run was with 0.0.18 or older, there is no record of it yet: things deleted or moved since can still come back once, and events from calendars other than the default one are added again in their own calendar.
+- `migrate` leaves out the events in Nextcloud's trash, which came back as if never deleted, and its copies of calendars subscribed to elsewhere.
 - A second `posthold migrate` no longer stops with `mailbox ...: already exists` when a user has folders inside folders. It finds the ones the first run created, and brings over only new mail.
 
 ## [0.0.18] - 2026-12-19
