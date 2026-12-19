@@ -1,3 +1,5 @@
+<img src="docs/mascot.svg" alt="The Posthold mascot: a pigeon carrying a mailbag" width="150">
+
 # posthold
 
 Your own mail server, in one command. Posthold turns a fresh Debian 13 server

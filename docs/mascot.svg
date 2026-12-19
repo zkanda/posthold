@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="4 14 150 126" role="img" aria-label="The Posthold pigeon, happy">
+  <path d="M76 122v14m-6 2h12M96 122v14m-6 2h12" stroke="#E0708A" stroke-width="4" stroke-linecap="round" fill="none"/>
+  <path stroke="#1C1A17" d="M112 86L150 74L144 104Z" fill="#B7AEC2" stroke-width="3" stroke-linejoin="round"/>
+  <ellipse stroke="#1C1A17" cx="86" cy="96" rx="40" ry="30" fill="#E8E2EC" stroke-width="3"/>
+  <path stroke="#1C1A17" d="M80 90C98 78 124 86 124 100C114 114 92 112 80 102Z" fill="#CBC2D6" stroke-width="3" stroke-linejoin="round"/>
+  <rect stroke="#1C1A17" x="100" y="94" width="20" height="14" rx="2" fill="#fff" stroke-width="2.5"/>
+  <path stroke="#1C1A17" d="M100 96l10 6 10-6" stroke-width="2" fill="none" stroke-linejoin="round"/>
+  <rect stroke="#1C1A17" x="94" y="104" width="32" height="22" rx="5" fill="#1D5B9E" stroke-width="3"/>
+  <path stroke="#1C1A17" d="M94 111h32" stroke-width="2.5"/>
+  <path d="M66 74C80 88 94 98 104 104" stroke="#1D5B9E" stroke-width="5" fill="none" stroke-linecap="round"/>
+  <path d="M44 68C52 82 70 84 80 74" stroke="#3FA796" stroke-width="7" fill="none" stroke-linecap="round"/>
+  <path d="M58 28C58 20 66 18 71 23" stroke="#E8E2EC" stroke-width="6" fill="none" stroke-linecap="round"/>
+  <circle stroke="#1C1A17" cx="56" cy="52" r="24" fill="#E8E2EC" stroke-width="3"/>
+  <path stroke="#1C1A17" d="M58 28C58 20 66 18 71 23" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path stroke="#1C1A17" d="M34 52L19 58L34 62Z" fill="#F2A23A" stroke-width="2.5" stroke-linejoin="round"/>
+  <ellipse cx="61" cy="62" rx="5" ry="3" fill="#F4A7B9"/>
+  <g><path stroke="#1C1A17" d="M42 50q6-8 12 0" stroke-width="3.5" fill="none" stroke-linecap="round"/><path stroke="#1C1A17" d="M14 26l3 6 6 1-5 4 1 6-5-3-5 3 1-6-5-4 6-1z" fill="#F2C94C" stroke-width="1.5" stroke-linejoin="round"/></g>
+</svg>
