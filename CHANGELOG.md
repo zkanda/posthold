@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.18] - 2026-12-19
+
 ### Changed
 - `check` prints its lines grouped by what they are about: the server, Knot, Stalwart, DNS records, the websites, then the backups.
 
@@ -192,7 +194,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.17...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.18...HEAD
+[0.0.18]: https://github.com/zkanda/posthold/compare/v0.0.17...v0.0.18
 [0.0.17]: https://github.com/zkanda/posthold/compare/v0.0.16...v0.0.17
 [0.0.16]: https://github.com/zkanda/posthold/compare/v0.0.15...v0.0.16
 [0.0.15]: https://github.com/zkanda/posthold/compare/v0.0.14...v0.0.15
