@@ -252,7 +252,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// URI encoding as SigV4 wants it: unreserved characters stay, the rest is %XX;
 /// `/` stays in paths.
-fn encode(s: &str, slash: bool) -> String {
+pub fn encode(s: &str, slash: bool) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {

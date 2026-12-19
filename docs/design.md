@@ -669,7 +669,8 @@ Run on 18 December 2026 in the test bed. The shared bed's network was IPv4-only 
 | Alias to several or outside addresses | Stalwart mailing list | `team@` delivered to alice and bob |
 | Catch-all `@domain` | The domain's catch-all address | `anything@example.org` delivered to carol |
 | Maildir++ folders and flags | Mailboxes and keywords; Sent, Drafts, Trash, Spam and Archive map to roles; nested folders kept | 1,200 messages in 1.2 s; every folder count and all 130 flagged messages match |
-| Nextcloud contacts and calendars (`owncloud/owncloud.db`) | CardDAV and CalDAV, as the user's default books; Nextcloud's system address book (its list of accounts) is left out | 5 contacts and 3 events |
+| Nextcloud contacts and calendars (`owncloud/owncloud.db`) | CardDAV and CalDAV. `contacts` and `personal`, which Nextcloud gives each user, become the user's default books; any other keeps its name. Left out: Nextcloud's system address book (its list of accounts), its trash, and its copies of calendars subscribed to elsewhere | 5 contacts and 3 events |
+| Sieve filters (`mail/sieve/`) | Not migrated; reported | Added later |
 | Send-only alias (permitted senders, no destination) | Not migrated; reported | Reported |
 | TOTP secrets | Not migrated; reported | See below |
 | `dns/custom.yaml` | Reported; belongs in `posthold.toml` | Reported |
@@ -682,7 +683,11 @@ Cutover:
 1. Install Posthold on a new server with the same domains in `posthold.toml`.
 2. Copy `/home/user-data` and run `posthold migrate`.
 3. At the registrar, point the NS and glue records at the server and set the DS record `posthold check` prints.
-4. After the old NS records expire from caches, run `posthold migrate` again for mail that reached the old server in between. A repeat run skips what an earlier one imported: users and lists that exist, and messages already in the same mailbox, matched by Message-ID (or, without one, by arrival time and size). Contacts and calendars are written to the same addresses again. Flags changed on the old server in between are not carried over.
+4. After the old NS records expire from caches, run `posthold migrate` again for mail that reached the old server in between. A repeat run skips what an earlier one imported, and users and lists that exist.
+
+**What a repeat run knows.** `/var/lib/posthold/migrated.json` records what earlier runs imported: messages by folder and Message-ID (or, without one, arrival time and size), contacts and events by their Nextcloud address, lists and catch-alls by name. Comparing with the server alone is not enough: what a user moved or deleted there would come back. The record is kept after a failed run too. For a run cut off before it could keep it, messages already in the same mailbox count as imported, and contacts and events are sent with `If-None-Match: *`, so one that is there is never overwritten. A user who had to be created starts with an empty record, and on a server with none of the users the whole record is dropped. Changes made on the old server to something already imported, flags included, are not carried over.
+
+**No invitations.** Over CalDAV, Stalwart invites the guests of every upcoming event it is given, with no header to turn that off. It does so only if the login has the `calendarSchedulingSend` permission, so `migrate` writes contacts and events with an app password that lacks it, which it deletes at the end and which expires after a day in any case.
 
 ## Prototype results
 

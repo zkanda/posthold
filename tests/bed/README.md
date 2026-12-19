@@ -15,7 +15,9 @@ tests/bed/bed.sh down              # remove it all; images and the Stalwart down
 `tests/bed/bed.sh test` runs all of it in one go, on fresh servers: install
 on ph1, a second `apply` that must print only `apply: done`, `check`, backup
 setup and a backup into a new bucket, then a restore onto ph2 with ph1
-stopped, and `apply` and `check` there. It stops at the first failure. Run it
+stopped, and `apply` and `check` there. Last, it migrates a synthetic
+Mail-in-a-Box into ph2 twice, with changes in between (`bed.sh migrate ph2`
+runs that part alone, on a server just installed). It stops at the first failure. Run it
 before each release. It isn't in CI: runs there failed now and then for
 reasons of the bed's own.
 
