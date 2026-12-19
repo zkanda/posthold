@@ -243,5 +243,5 @@ case ${1:-} in
   migrate) shift; migrate "$@" ;;
   exec) shift; run "$@" ;;
   down) down ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
 esac
