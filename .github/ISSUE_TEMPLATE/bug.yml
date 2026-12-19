@@ -1,0 +1,33 @@
+name: Something doesn't work
+description: A command failed, a check is wrong, or mail, DNS or a website misbehaves.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A security problem goes to [a private report](https://github.com/zkanda/posthold/security/advisories/new), not here.
+        Before pasting output, take out what you'd rather not publish: passwords, keys, addresses.
+  - type: input
+    id: version
+    attributes:
+      label: posthold --version
+      placeholder: posthold 0.0.18 (Stalwart 1.3.1)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you did, and what happened
+      description: The command you ran, or the panel page and button.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The command's output, and `posthold check` if it says something about this.
+      render: text
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
