@@ -1,15 +1,23 @@
-<img src="docs/mascot.svg" alt="The Posthold mascot: a pigeon carrying a mailbag" width="150">
+<div align="center">
+
+<img src="docs/mascot.svg" alt="The Posthold mascot: a pigeon carrying a mailbag" width="180">
 
 # posthold
 
-Your own mail server, in one command. Posthold turns a fresh Debian 13 server
-into a complete mail host, and keeps it that way.
+**Your own mail server, in one command.**
+
+Posthold turns a fresh Debian 13 server into a complete mail host, and keeps it
+that way.
+
+[Website](https://posthold.org) · [Guide](docs/guide.md) · [Releases](https://github.com/zkanda/posthold/releases)
+
+</div>
 
 ![The panel's status page: problems first, in plain words, with the command that fixes each](docs/screenshots/status-problems.png)
 
 Inspired by [Mail-in-a-Box](https://mailinabox.email), which showed that
 running your own mail can be one command and a set of sane defaults. Posthold
-tries that idea on a different stack. Website: [posthold.org](https://posthold.org).
+tries that idea on a different stack.
 
 ## What you get
 
