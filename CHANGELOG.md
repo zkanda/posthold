@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.19] - 2026-12-19
+
 ### Changed
 - `posthold migrate` keeps each Nextcloud calendar and address book separate, with its name. They used to be merged into the default one, and an event whose file name was already taken there was refused with `HTTP 403`.
 - `migrate` lists the users whose mail filters it leaves behind. It used to drop them without a word.
