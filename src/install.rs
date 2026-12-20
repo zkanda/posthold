@@ -1,12 +1,14 @@
 //! `posthold install`: a fresh Debian 13 server to a running mail host.
 //!
-//! Asks five questions, runs the same steps as `posthold apply` with
-//! Stalwart's one-time bootstrap in between, then writes `posthold.toml`.
-//! Every step is idempotent, so a failed install can be run again.
+//! Asks five questions, sets up what Stalwart's one-time bootstrap needs,
+//! bootstraps it, then writes `posthold.toml` and runs `posthold apply` for
+//! everything else. Every step is idempotent: an install that fails before
+//! `posthold.toml` is written can be run again, and one that fails after it
+//! is finished by `posthold apply`.
 
 use crate::{
     apply, backup,
-    config::{Config, Delegation, Email, Fqdn, PublicIpv4, PublicIpv6},
+    config::{Config, ConfigFile, Delegation, Email, Fqdn, PublicIpv4, PublicIpv6},
     dns,
     knot::Knot,
     paths, release,
@@ -42,20 +44,25 @@ pub fn install() -> Result<()> {
     step("Installing Stalwart");
     stalwart_binary_step()?;
     step("Firewall, security updates and services");
-    apply::system_files(&cfg)?;
+    apply::system_files(&cfg, &mut crate::changes::ApplyReport::echoing())?;
     step("Configuring Knot DNS");
-    apply::knot(&cfg)?;
+    apply::knot(&cfg, &mut crate::changes::ApplyReport::echoing())?;
     step("Bootstrapping Stalwart");
     bootstrap(&cfg)?;
-    step("Configuring Stalwart");
-    apply::stalwart(&cfg)?;
-    // Written before the websites: nginx.conf and the panel come from it. Its presence
-    // marks a finished install, so a failed one can be re-run.
+    // Its presence marks the server as installed: from here on, `apply` does the rest.
     cfg.save()?;
-    step("Websites, and port 443");
-    apply::web(&cfg)?;
+    finish(&cfg)?;
     step("Done");
     handoff(&cfg)
+}
+
+/// The end of `install` and `restore`, once `posthold.toml` is written: the
+/// same `apply` as for every later change.
+pub(crate) fn finish(cfg: &Config) -> Result<()> {
+    step("Applying posthold.toml");
+    apply::apply(cfg).map_err(|e| {
+        format!("{e}\n{} is written, so don't start over: fix the cause, run `posthold apply`, then `posthold check`.", paths::CONFIG)
+    })
 }
 
 pub(crate) fn step(what: &str) {
@@ -189,9 +196,7 @@ fn ask() -> Result<Config> {
     }
     let ipv4: PublicIpv4 = ask_typed("Public IPv4 address", ip_default.as_deref())?;
     let ipv6 = ask_ipv6(detect_ipv6())?;
-    let cfg = Config { hostname, ipv4, ipv6, admin_email, domains: vec![domain], backup: Default::default(), records: Vec::new() };
-    cfg.validate()?;
-    Ok(cfg)
+    ConfigFile { hostname, ipv4, ipv6, admin_email, domains: vec![domain], backup: Default::default(), records: Vec::new() }.try_into()
 }
 
 /// The hostname minus its first label, if that is still a domain name:
@@ -298,14 +303,14 @@ fn secrets() -> Result<()> {
 /// Copies the running binary to /usr/local/bin, so `posthold` is on the PATH.
 pub(crate) fn install_self() -> Result<()> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the running binary: {e}"))?;
-    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-    if std::fs::read(paths::POSTHOLD_BIN).ok().as_deref() == Some(bytes.as_slice()) {
+    // A download directly to this path can have mode 0700 under a
+    // restrictive umask. The unprivileged panel also executes this file.
+    if exe == std::path::Path::new(paths::POSTHOLD_BIN) {
+        system::ensure_mode_owner(paths::POSTHOLD_BIN, 0o755, &system::ROOT)?;
         return Ok(());
     }
-    let staged = format!("{}.posthold-new", paths::POSTHOLD_BIN);
-    std::fs::write(&staged, &bytes).map_err(|e| format!("{staged}: {e}"))?;
-    system::run("chmod", &["0755", &staged])?;
-    std::fs::rename(&staged, paths::POSTHOLD_BIN).map_err(|e| format!("{}: {e}", paths::POSTHOLD_BIN))?;
+    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    publish_new(paths::POSTHOLD_BIN, &bytes, 0o755)?;
     println!("posthold: installed at {}", paths::POSTHOLD_BIN);
     Ok(())
 }
@@ -576,7 +581,7 @@ fn bootstrap(cfg: &Config) -> Result<()> {
     system::systemctl(&["daemon-reload"])?;
     system::systemctl(&["enable", units::STALWART])?;
     system::systemctl(&["restart", units::STALWART])?;
-    let setup = Stalwart::new(paths::STALWART_URL, "posthold", &password);
+    let setup = Stalwart::new(&paths::stalwart_url(), "posthold", &password);
     setup.wait_ready(90)?;
 
     let admin = setup.bootstrap(&bootstrap_settings(cfg)?)?;

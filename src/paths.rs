@@ -22,7 +22,9 @@ pub const STALWART_CONF: &str = "/etc/stalwart/config.json";
 pub const STALWART_DATA: &str = "/var/lib/stalwart/data/";
 pub const STALWART_LOGS: &str = "/var/log/stalwart/";
 /// Posthold reaches Stalwart only here; the listener is bound to loopback.
-pub const STALWART_URL: &str = "http://127.0.0.1:8080";
+pub fn stalwart_url() -> String {
+    format!("http://{}", crate::services::Service::Registry.local())
+}
 
 pub const NFTABLES_CONF: &str = "/etc/nftables.conf";
 pub const AUTO_UPGRADES: &str = "/etc/apt/apt.conf.d/20auto-upgrades";
@@ -66,8 +68,6 @@ pub const ACME_ACCOUNT: &str = "/etc/posthold/acme-account.json";
 /// Challenge values Posthold put in its zones and has not removed yet:
 /// what an interrupted order left behind, removed by the next run.
 pub const ACME_CHALLENGES: &str = "/var/lib/posthold/acme-challenges.json";
-/// Stalwart's HTTPS listener, behind nginx's `stream` on port 443. It trusts PROXY headers from loopback.
-pub const STALWART_HTTPS: &str = "127.0.0.1:8443";
 /// The unprivileged user `posthold panel` runs as. Its group reads the
 /// certificates and the panel's files; it owns only the panel's queue.
 pub const PANEL_USER: &str = "posthold-web";

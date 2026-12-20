@@ -127,7 +127,7 @@ struct Want {
 
 impl Want {
     fn new(cfg: &Config, zone: &Fqdn) -> Want {
-        let (ns1, ns2) = (cfg.hostname.child("ns1"), cfg.hostname.child("ns2"));
+        let [ns1, ns2] = &cfg.desired().nameservers;
         let glue = if ns1.is_in(zone) { vec![(ns1.to_string(), cfg.ipv4.addr()), (ns2.to_string(), cfg.ipv4.addr())] } else { Vec::new() };
         Want { ns: vec![ns1.to_string(), ns2.to_string()], glue }
     }

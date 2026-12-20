@@ -2,63 +2,82 @@
 //! (addresses, NS, SOA) and CAA.
 
 use super::*;
+use crate::knot::{Action, Kind, Owned, RrsetKey, Ttl, Value, Zone};
+
+const OWN_TTL: Ttl = Ttl(3600);
+const CAA_TTL: Ttl = Ttl(300);
 
 /// Posthold's own records for one zone: SOA, NS, and A records for names in
 /// the zone, with an AAAA beside each A when `posthold.toml` sets `ipv6`.
 pub fn own_records(cfg: &Config, zone: &Fqdn) -> Vec<Record> {
-    let ns1 = cfg.hostname.child("ns1");
-    let ns2 = cfg.hostname.child("ns2");
-    let rname: Fqdn = format!("hostmaster.{zone}").try_into().expect("valid name");
+    let ns1 = &cfg.desired().nameservers[0];
+    let ns2 = &cfg.desired().nameservers[1];
+    let rname: Fqdn = zone.child(crate::config::HostLabel::HOSTMASTER);
     let mut r = vec![
-        Record { owner: zone.clone(), ttl: 3600, rdata: Rdata::Soa { mname: ns1.clone(), rname } },
-        Record { owner: zone.clone(), ttl: 3600, rdata: Rdata::Ns(ns1.clone()) },
-        Record { owner: zone.clone(), ttl: 3600, rdata: Rdata::Ns(ns2.clone()) },
+        Record { owner: zone.clone(), ttl: OWN_TTL, rdata: Rdata::Soa { mname: ns1.clone(), rname } },
+        Record { owner: zone.clone(), ttl: OWN_TTL, rdata: Rdata::Ns(ns1.clone()) },
+        Record { owner: zone.clone(), ttl: OWN_TTL, rdata: Rdata::Ns(ns2.clone()) },
     ];
     let routes = web::routes(cfg);
-    let mut names: Vec<&Fqdn> = vec![&cfg.hostname, &ns1, &ns2];
+    let mut names: Vec<&Fqdn> = vec![&cfg.hostname, ns1, ns2];
     names.extend(routes.decrypted_names());
     names.sort();
     names.dedup();
     for name in names.into_iter().filter(|n| n.is_in(zone)) {
-        r.push(Record { owner: name.clone(), ttl: 3600, rdata: Rdata::A(cfg.ipv4.addr()) });
+        r.push(Record { owner: name.clone(), ttl: OWN_TTL, rdata: Rdata::A(cfg.ipv4.addr()) });
         if let Some(ip) = cfg.ipv6 {
-            r.push(Record { owner: name.clone(), ttl: 3600, rdata: Rdata::Aaaa(ip.addr()) });
+            r.push(Record { owner: name.clone(), ttl: OWN_TTL, rdata: Rdata::Aaaa(ip.addr()) });
         }
     }
     r
+}
+
+/// The RRsets of [`own_records`] that `apply` keeps and `check` compares: all
+/// but the SOA, which Knot changes with every serial.
+pub(super) fn own_sets(cfg: &Config, zone: &Fqdn) -> Vec<Owned> {
+    let mut sets = Owned::group(&own_records(cfg, zone));
+    sets.retain(|s| s.key.kind != Kind::Soa);
+    sets
 }
 
 pub fn tsig_secret() -> Result<String> {
     std::fs::read_to_string(paths::TSIG_KEY).map(|s| s.trim().to_string()).map_err(|e| format!("{}: {e}", paths::TSIG_KEY))
 }
 
-/// `knot.conf` and Posthold's own records in every zone.
-pub fn knot(cfg: &Config) -> Result<()> {
-    let conf = KnotConf {
+pub fn knot_conf(cfg: &Config) -> Result<KnotConf> {
+    Ok(KnotConf {
         stalwart_key: TsigKey { id: "stalwart", secret: tsig_secret()? },
         zones: cfg.zones().cloned().collect(),
         ipv6: knot::host_has_ipv6(),
-    };
+    })
+}
+
+/// `knot.conf` and Posthold's own records in every zone.
+pub fn knot(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+    let conf = knot_conf(cfg)?;
     if Knot.write_conf(&conf)? {
-        println!("knot: configuration updated");
+        report.changed(Component::Knot, "configuration updated".to_string());
     }
     // Before Posthold's own records, which may take a withdrawn record's place.
-    crate::records::withdraw(cfg)?;
-    let ns1 = cfg.hostname.child("ns1");
+    crate::records::withdraw(cfg, report)?;
+    let ns1 = &cfg.desired().nameservers[0];
+    let glue = |zone: &Fqdn| -> Result<std::collections::BTreeSet<Value>> {
+        Ok(Knot.observe(zone)?.get(&RrsetKey::new(ns1, Kind::Aaaa)).values().cloned().collect())
+    };
     for zone in cfg.zones() {
         // The nameservers' IPv6 glue lives at the registrar, which only the admin can change.
-        let glue_before = if ns1.is_in(zone) && Knot.zone_loaded(zone)? { Some(Knot.rrset(zone, ns1.as_str(), "AAAA")?) } else { None };
+        let glue_before = if ns1.is_in(zone) && Knot.zone_loaded(zone)? { Some(glue(zone)?) } else { None };
         for change in Knot.ensure(zone, &own_records(cfg, zone))? {
-            println!("knot: {zone}: {change}");
+            report.changed(Component::Knot, format!("{zone}: {change}"));
         }
-        withdraw_addresses(cfg, zone)?;
+        withdraw_addresses(cfg, zone, report)?;
         if let Some(before) = glue_before
-            && before != Knot.rrset(zone, ns1.as_str(), "AAAA")?
+            && before != glue(zone)?
         {
-            let ns = format!("{ns1} and {}", cfg.hostname.child("ns2"));
+            let ns = format!("{ns1} and {}", cfg.desired().nameservers[1]);
             match cfg.ipv6 {
-                Some(ip) => println!("knot: {zone}: at your registrar, set the IPv6 glue of {ns} to {ip}"),
-                None => println!("knot: {zone}: at your registrar, remove the IPv6 glue of {ns}"),
+                Some(ip) => report.pending(Component::Knot, format!("{zone}: at your registrar, set the IPv6 glue of {ns} to {ip}")),
+                None => report.pending(Component::Knot, format!("{zone}: at your registrar, remove the IPv6 glue of {ns}")),
             }
         }
     }
@@ -72,11 +91,10 @@ pub fn knot(cfg: &Config) -> Result<()> {
 /// write addresses, so an AAAA no `[[record]]` asks for is Posthold's. The
 /// panel's A is only `ipv4`, as Posthold wrote it. With the reason, for
 /// `apply` to print and `check` to report.
-pub(super) fn stale_addresses(cfg: &Config, zone: &Fqdn) -> Result<Vec<(Fqdn, Rdata, &'static str)>> {
+pub(super) fn stale_addresses(cfg: &Config, zone: &Fqdn, served: &Zone) -> Vec<(Fqdn, Rdata, &'static str)> {
     let ours = own_records(cfg, zone);
     let has = |name: &Fqdn, rtype: &str| ours.iter().any(|r| &r.owner == name && r.rdata.rtype() == rtype);
-    let asked = |name: &Fqdn, value: &str| cfg.records.iter().any(|r| r.name.as_str() == name.as_str() && r.data.rdata().text() == value);
-    let panel = cfg.primary().child(web::PANEL_LABEL);
+    let panel = cfg.primary().child(crate::config::HostLabel::PANEL);
     let mut names: Vec<Fqdn> = ours.iter().filter(|r| matches!(r.rdata, Rdata::A(_))).map(|r| r.owner.clone()).collect();
     if panel.is_in(zone) && !names.contains(&panel) {
         names.push(panel.clone());
@@ -84,30 +102,37 @@ pub(super) fn stale_addresses(cfg: &Config, zone: &Fqdn) -> Result<Vec<(Fqdn, Rd
     let mut stale = Vec::new();
     for name in names {
         let why = if name == panel && !has(&name, "A") { "a [[record]] has the name, not the panel" } else { "posthold.toml sets no ipv6" };
+        let leftover = |kind: Kind| {
+            let key = RrsetKey::new(&name, kind);
+            let asked = crate::records::custom_values(cfg, &key);
+            served.get(&key).values().filter(|v| !asked.contains(v)).cloned().collect::<Vec<Value>>()
+        };
         let mine = Rdata::A(cfg.ipv4.addr());
-        if !has(&name, "A") && !asked(&name, &mine.text()) && Knot.rrset(zone, name.as_str(), "A")?.contains(&mine.text()) {
+        if !has(&name, "A") && leftover(Kind::A).contains(&mine.value()) {
             stale.push((name.clone(), mine, why));
         }
         if !has(&name, "AAAA") {
-            for value in Knot.rrset(zone, name.as_str(), "AAAA")? {
-                if let (false, Ok(ip)) = (asked(&name, &value), value.parse()) {
+            for value in leftover(Kind::Aaaa) {
+                if let Value::Aaaa(ip) = value {
                     stale.push((name.clone(), Rdata::Aaaa(ip), why));
                 }
             }
         }
     }
-    Ok(stale)
+    stale
 }
 
 /// Removes what `stale_addresses` finds, one value at a time.
-pub(super) fn withdraw_addresses(cfg: &Config, zone: &Fqdn) -> Result<()> {
-    let stale = stale_addresses(cfg, zone)?;
+fn withdraw_addresses(cfg: &Config, zone: &Fqdn, report: &mut ApplyReport) -> Result<()> {
+    let stale = stale_addresses(cfg, zone, &Knot.observe(zone)?);
     if stale.is_empty() {
         return Ok(());
     }
-    Knot.edit(zone, |t| stale.iter().try_for_each(|(name, rdata, _)| t.unset_value(name.as_str(), rdata)))?;
-    for (name, rdata, why) in &stale {
-        println!("knot: {zone}: {name} {} {} removed; {why}", rdata.rtype(), rdata.text());
+    let actions: Vec<Action> = stale.iter().map(|(name, rdata, _)| Action::Remove { owner: name.into(), rdata: rdata.clone() }).collect();
+    for ((name, rdata, why), changed) in stale.iter().zip(Knot.edit(zone, &actions)?) {
+        if changed {
+            report.changed(Component::Knot, format!("{zone}: {name} {} {} removed; {why}", rdata.rtype(), rdata.text()));
+        }
     }
     Ok(())
 }
@@ -123,16 +148,14 @@ pub struct AcmeAccount {
 /// Stalwart's ACME accounts: `accountUri` and the CAA issuers it publishes for,
 /// its `caaIdentities` or else the directory's domain. Never the account key.
 pub(super) fn stalwart_acme(s: &Stalwart) -> Result<Vec<AcmeAccount>> {
-    let resp = s.call(json!([["x:AcmeProvider/get", {"properties": ["directory", "accountUri", "caaIdentities"]}, "0"]]))?;
-    let list = resp[0]["list"].as_array().ok_or("x:AcmeProvider/get: no list")?;
-    Ok(list
-        .iter()
+    Ok(s.providers()?
+        .into_iter()
         .map(|p| {
-            let mut issuers: Vec<String> = p["caaIdentities"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+            let mut issuers: Vec<_> = p.caa_identities.into_keys().collect();
             if issuers.is_empty() {
-                issuers.push(acme::caa_issuer(p["directory"].as_str().unwrap_or_default()));
+                issuers.push(acme::caa_issuer(&p.directory));
             }
-            AcmeAccount { uri: p["accountUri"].as_str().unwrap_or_default().to_string(), issuers }
+            AcmeAccount { uri: p.account_uri.unwrap_or_default(), issuers }
         })
         .collect())
 }
@@ -142,7 +165,7 @@ pub(super) fn stalwart_acme(s: &Stalwart) -> Result<Vec<AcmeAccount>> {
 /// `accounturi`. Until every account is registered, `iodef` only: a pin
 /// without one of them would refuse that account's first certificate.
 pub fn caa_records(zone: &Fqdn, accounts: &[AcmeAccount]) -> Vec<Record> {
-    let caa = |tag, value: String| Record { owner: zone.clone(), ttl: 300, rdata: Rdata::Caa { tag, value } };
+    let caa = |tag, value: String| Record { owner: zone.clone(), ttl: CAA_TTL, rdata: Rdata::Caa { tag, value } };
     let mut r = vec![caa("iodef", format!("mailto:postmaster@{zone}"))];
     if accounts.iter().all(|a| !a.uri.is_empty()) {
         for a in accounts {
@@ -169,7 +192,7 @@ pub(super) fn zone_accounts(cfg: &Config, zone: &Fqdn, stalwart: &[AcmeAccount],
 
 /// Writes every zone's CAA RRset, registering Posthold's ACME account first
 /// when a website needs it, so its own pin is in place before an order.
-pub fn caa(cfg: &Config) -> Result<()> {
+pub fn caa(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     let stalwart = stalwart_acme(&Stalwart::local()?)?;
     let needs_posthold = !web::routes(cfg).certs().is_empty();
     let posthold = if needs_posthold { Some(acme::ensure_account()?) } else { None };
@@ -177,17 +200,24 @@ pub fn caa(cfg: &Config) -> Result<()> {
         let accounts = zone_accounts(cfg, zone, &stalwart, posthold.as_ref());
         let records = caa_records(zone, &accounts);
         for change in Knot.ensure(zone, &records)? {
-            println!("knot: {zone}: {change}");
+            report.changed(Component::Knot, format!("{zone}: {change}"));
         }
         if records.len() == 1 {
-            println!("knot: {zone}: CAA pins no ACME account until Stalwart has registered one; retried hourly");
+            report.pending(Component::Knot, format!("{zone}: CAA pins no ACME account until Stalwart has registered one; retried hourly"));
         }
     }
     Ok(())
 }
 
 /// Knot answers on port 53, and its journal holds no removal a restart could undo.
-pub(super) fn check(cfg: &Config, _: &Stalwart, r: &mut Report) -> Result<()> {
+pub(super) fn check(cfg: &Config, r: &mut Report) -> Result<()> {
+    let conf = knot_conf(cfg)?;
+    if !conf.installed() {
+        r.check(false, "dns", "Knot configuration or permissions differ");
+    }
+    for drift in unit_drift(&units::keep_knot(), &[]) {
+        r.check(false, "dns", drift);
+    }
     // Removals Knot may undo when it starts: Knot before 3.5.6 journals a
     // single value's removal in a way its journal merge loses. Posthold no
     // longer removes values that way; older releases did.
@@ -239,7 +269,7 @@ mod tests {
 
     #[test]
     fn ipv6_adds_an_aaaa_beside_each_a() {
-        let mut cfg: Config = toml::from_str(include_str!("../../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
         let zone = cfg.primary().clone();
         let addresses = |cfg: &Config| -> Vec<(String, &'static str)> {
             own_records(cfg, &zone)
@@ -253,7 +283,7 @@ mod tests {
         assert!(!a_only.is_empty() && a_only.iter().all(|(_, t)| *t == "A"));
         assert_eq!(outbound(&cfg), (MtaIpStrategy::V4Only, List::default()));
         // With it: the same names, each with an AAAA too.
-        cfg.ipv6 = Some("2a01:4f8:c17::1".to_string().try_into().unwrap());
+        let cfg = cfg.with(|f| f.ipv6 = Some("2a01:4f8:c17::1".to_string().try_into().unwrap()));
         let both = addresses(&cfg);
         let names = |t: &str| both.iter().filter(|(_, rt)| *rt == t).map(|(n, _)| n.clone()).collect::<Vec<_>>();
         assert_eq!(names("A"), a_only.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
@@ -269,10 +299,44 @@ mod tests {
         assert_eq!(strategy, MtaIpStrategy::V4ThenV6);
         assert_eq!(serde_json::to_value(&ips).unwrap(), json!({ "0": { "localIp": "2a01:4f8:c17::1", "ehloHostname": null } }));
         // A [[record]] may not take an AAAA Posthold now publishes.
-        cfg.records.push(toml::from_str("name = \"www.example.com\"\ntype = \"AAAA\"\nvalue = \"2a01:4f8::2\"").unwrap());
-        assert!(cfg.validate().unwrap_err().contains("Posthold publishes the AAAA records"));
-        cfg.ipv6 = None;
-        cfg.validate().unwrap();
+        let record: crate::records::DnsRecord =
+            toml::from_str("name = \"www.example.com\"\ntype = \"AAAA\"\nvalue = \"2a01:4f8::2\"").unwrap();
+        let refused = cfg.try_with(|f| f.records.push(record.clone())).unwrap_err();
+        assert!(refused.contains("Posthold publishes the AAAA records"));
+        cfg.with(|f| {
+            f.records.push(record);
+            f.ipv6 = None;
+        });
+    }
+
+    #[test]
+    fn leftover_addresses_are_posthold_s_own() {
+        let cfg = Config::example();
+        let zone = cfg.primary().clone();
+        let served = Zone::parse(&format!(
+            "www.example.com. 3600 AAAA 2a01:4f8::1\nadmin.example.com. 3600 A {}\nother.example.com. 3600 AAAA 2a01:4f8::2",
+            cfg.ipv4
+        ))
+        .unwrap();
+        let found = |cfg: &Config| -> Vec<String> {
+            stale_addresses(cfg, &zone, &served).iter().map(|(n, r, _)| format!("{n} {}", r.rtype())).collect()
+        };
+        assert_eq!(found(&cfg), ["www.example.com AAAA"]);
+        // A [[record]] keeps its value, however it is written; one that takes
+        // the panel's name leaves the panel's A behind.
+        let cfg = cfg.with(|f| {
+            f.records.push(toml::from_str("name = \"www.example.com\"\ntype = \"AAAA\"\nvalue = \"2a01:4f8:0::1\"").unwrap());
+            f.records.push(toml::from_str("name = \"admin.example.com\"\ntype = \"A\"\nvalue = \"9.9.9.9\"").unwrap());
+        });
+        assert!(!own_sets(&cfg, &zone).iter().any(|s| s.key == RrsetKey::new(&zone.child(crate::config::HostLabel::PANEL), Kind::A)));
+        assert_eq!(found(&cfg), ["admin.example.com A"]);
+    }
+
+    #[test]
+    fn the_soa_is_never_compared() {
+        let cfg = Config::example();
+        let sets = own_sets(&cfg, cfg.primary());
+        assert!(!sets.is_empty() && sets.iter().all(|s| s.key.kind != Kind::Soa && s.ttl == OWN_TTL));
     }
 
     fn texts(records: &[Record]) -> Vec<String> {
@@ -292,7 +356,7 @@ mod tests {
                 "0 issue \"letsencrypt.org;accounturi=https://acme/acct/2\"",
             ]
         );
-        assert!(records.iter().all(|r| r.owner == zone && r.ttl == 300));
+        assert!(records.iter().all(|r| r.owner == zone && r.ttl == CAA_TTL));
         // An unregistered account: no pins, or its first order would be refused.
         assert_eq!(texts(&caa_records(&zone, &[le("https://acme/acct/1"), le("")])), vec!["0 iodef \"mailto:postmaster@example.com\""]);
     }

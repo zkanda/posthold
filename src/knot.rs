@@ -1,19 +1,27 @@
-//! Knot DNS: typed configuration and typed zone records.
+//! Knot DNS: typed configuration, typed RRsets and typed zone changes.
 //!
 //! Posthold renders `knot.conf` from `KnotConf` and changes its own records through
 //! Knot's control socket (`knotc` transactions). That socket is also the only
 //! way to create a zone that has no zone file: an RFC 2136 update to a zone
 //! that does not exist yet fails with SERVFAIL.
+//!
+//! A zone is read whole into a [`Zone`]: a line that can't be read fails the
+//! read, so a missing record is never a record Posthold failed to parse.
+//! `apply` and `check` compare a `Zone` with what they want through the same
+//! functions, and `apply` turns the difference into [`Action`]s, which only
+//! [`Knot::edit`] carries out.
 
 use crate::{
-    config::{Fqdn, TxtValue},
+    config::{Fqdn, RecordName, TxtValue},
     paths, system, units,
 };
 use std::{
-    collections::BTreeSet,
-    fmt::Write as _,
+    collections::{BTreeMap, BTreeSet},
+    fmt::{self, Write as _},
+    iter::Peekable,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     process::Command,
+    str::Bytes,
     time::Duration,
 };
 
@@ -64,7 +72,16 @@ fn server_section(conf: &str) -> Vec<&str> {
 /// CAA is Posthold's: it pins Stalwart's and Posthold's ACME accounts together.
 pub const STALWART_TYPES: [&str; 5] = ["MX", "TXT", "CNAME", "SRV", "TLSA"];
 
+/// The TTL of the records Stalwart writes: the default of its DNS server
+/// entry, which Posthold leaves alone.
+pub const STALWART_TTL: Ttl = Ttl(300);
+
 impl KnotConf {
+    pub fn installed(&self) -> bool {
+        std::fs::read_to_string(paths::KNOT_CONF).ok().as_deref() == Some(self.render().as_str())
+            && system::has_mode_owner(paths::KNOT_CONF, 0o640, &system::Owner("root", "knot")).unwrap_or(false)
+    }
+
     pub fn render(&self) -> String {
         let mut out = String::new();
         let _ = write!(
@@ -93,7 +110,231 @@ impl KnotConf {
     }
 }
 
-// ---------- records ----------
+// ---------- names, types and values ----------
+
+/// A name as it appears in a zone: lowercase, without the final dot. Unlike
+/// `Fqdn` it takes any label, such as `_dmarc` or `*`, and the root (`.`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DnsName(String);
+
+impl TryFrom<&str> for DnsName {
+    type Error = String;
+    fn try_from(s: &str) -> Result<Self> {
+        let name = s.strip_suffix('.').unwrap_or(s);
+        if (name.is_empty() && s != ".") || name.starts_with('.') || name.contains("..") || name.contains(char::is_whitespace) {
+            return Err(format!("invalid DNS name {s:?}"));
+        }
+        Ok(DnsName(name.to_ascii_lowercase()))
+    }
+}
+
+impl From<&Fqdn> for DnsName {
+    fn from(n: &Fqdn) -> Self {
+        DnsName(n.as_str().to_string())
+    }
+}
+
+impl From<&RecordName> for DnsName {
+    fn from(n: &RecordName) -> Self {
+        DnsName(n.as_str().to_string())
+    }
+}
+
+impl DnsName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `true` if the name is `zone` or below it.
+    pub fn is_in(&self, zone: &Fqdn) -> bool {
+        self.0.strip_suffix(zone.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+    }
+
+    /// With the final dot, as `knotc` takes it.
+    fn absolute(&self) -> String {
+        format!("{}.", self.0)
+    }
+}
+
+impl fmt::Display for DnsName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A record type. `Other` keeps the ones Posthold doesn't interpret, such as
+/// Knot's DNSSEC records, so reading a zone loses nothing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Soa,
+    Ns,
+    A,
+    Aaaa,
+    Cname,
+    Txt,
+    Mx,
+    Srv,
+    Tlsa,
+    Caa,
+    Other(String),
+}
+
+impl From<&str> for Kind {
+    fn from(s: &str) -> Self {
+        match s.to_ascii_uppercase().as_str() {
+            "SOA" => Kind::Soa,
+            "NS" => Kind::Ns,
+            "A" => Kind::A,
+            "AAAA" => Kind::Aaaa,
+            "CNAME" => Kind::Cname,
+            "TXT" => Kind::Txt,
+            "MX" => Kind::Mx,
+            "SRV" => Kind::Srv,
+            "TLSA" => Kind::Tlsa,
+            "CAA" => Kind::Caa,
+            other => Kind::Other(other.to_string()),
+        }
+    }
+}
+
+impl Kind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Kind::Soa => "SOA",
+            Kind::Ns => "NS",
+            Kind::A => "A",
+            Kind::Aaaa => "AAAA",
+            Kind::Cname => "CNAME",
+            Kind::Txt => "TXT",
+            Kind::Mx => "MX",
+            Kind::Srv => "SRV",
+            Kind::Tlsa => "TLSA",
+            Kind::Caa => "CAA",
+            Kind::Other(t) => t,
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A record's time to live, in seconds. All records of an RRset share one:
+/// Knot cannot load a journal in which an RRset has two, so a restart or a
+/// restore would lose the zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ttl(pub u32);
+
+impl fmt::Display for Ttl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Which RRset: an owner and a type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RrsetKey {
+    pub owner: DnsName,
+    pub kind: Kind,
+}
+
+impl RrsetKey {
+    pub fn new(owner: impl Into<DnsName>, kind: Kind) -> Self {
+        RrsetKey { owner: owner.into(), kind }
+    }
+}
+
+impl fmt::Display for RrsetKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.owner, self.kind)
+    }
+}
+
+/// What a record says, whatever way it is written: two texts for the same
+/// data, such as a TXT split into other strings or a TLSA hash in capitals,
+/// are one value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Value {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    /// NS and CNAME.
+    Name(DnsName),
+    /// The strings joined, as receivers read them.
+    Txt(Vec<u8>),
+    Mx {
+        priority: u16,
+        exchange: DnsName,
+    },
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: DnsName,
+    },
+    Tlsa {
+        usage: u8,
+        selector: u8,
+        matching: u8,
+        /// Lowercase hex.
+        data: String,
+    },
+    Caa {
+        flags: u8,
+        tag: String,
+        value: Vec<u8>,
+    },
+    /// The fields of a type Posthold doesn't compare by meaning.
+    Other(Vec<Vec<u8>>),
+}
+
+impl Value {
+    fn parse(kind: &Kind, fields: &[Vec<u8>]) -> Result<Value> {
+        fn text(field: &[u8]) -> Result<&str> {
+            std::str::from_utf8(field).map_err(|_| "a field is not text".to_string())
+        }
+        fn parsed<T: std::str::FromStr>(field: &[u8]) -> Result<T> {
+            let s = text(field)?;
+            s.parse().map_err(|_| format!("unexpected {s:?}"))
+        }
+        fn name(field: &[u8]) -> Result<DnsName> {
+            DnsName::try_from(text(field)?)
+        }
+        Ok(match (kind, fields) {
+            (Kind::A, [ip]) => Value::A(parsed(ip)?),
+            (Kind::Aaaa, [ip]) => Value::Aaaa(parsed(ip)?),
+            (Kind::Ns | Kind::Cname, [target]) => Value::Name(name(target)?),
+            (Kind::Txt, [_, ..]) => Value::Txt(fields.concat()),
+            (Kind::Mx, [priority, exchange]) => Value::Mx { priority: parsed(priority)?, exchange: name(exchange)? },
+            (Kind::Srv, [priority, weight, port, target]) => {
+                Value::Srv { priority: parsed(priority)?, weight: parsed(weight)?, port: parsed(port)?, target: name(target)? }
+            }
+            (Kind::Tlsa, [usage, selector, matching, data @ ..]) => {
+                let data = data.concat().to_ascii_lowercase();
+                if data.is_empty() || data.len() % 2 != 0 || !data.iter().all(u8::is_ascii_hexdigit) {
+                    return Err("the hash is not hex".into());
+                }
+                Value::Tlsa {
+                    usage: parsed(usage)?,
+                    selector: parsed(selector)?,
+                    matching: parsed(matching)?,
+                    data: text(&data)?.to_string(),
+                }
+            }
+            (Kind::Caa, [flags, tag, value]) => {
+                Value::Caa { flags: parsed(flags)?, tag: text(tag)?.to_ascii_lowercase(), value: value.clone() }
+            }
+            (Kind::Soa | Kind::Other(_), [_, ..]) => Value::Other(fields.to_vec()),
+            _ => return Err(format!("{} fields in a {kind} record", fields.len())),
+        })
+    }
+
+    /// An SPF policy, of which a name may have only one.
+    pub fn is_spf(&self) -> bool {
+        matches!(self, Value::Txt(t) if t.get(..6).is_some_and(|start| start.eq_ignore_ascii_case(b"v=spf1")))
+    }
+}
 
 /// Every record type Posthold writes, its own and the `[[record]]` tables'.
 /// The one place rdata becomes `knotc` arguments and Knot's text.
@@ -141,6 +382,10 @@ impl Rdata {
         }
     }
 
+    pub fn kind(&self) -> Kind {
+        Kind::from(self.rtype())
+    }
+
     /// The rdata as `knotc` takes it, one argument per field.
     fn args(&self) -> Vec<String> {
         match self {
@@ -160,123 +405,475 @@ impl Rdata {
         }
     }
 
-    /// The rdata as Knot prints it, to compare with what it serves.
+    /// The rdata as Knot prints it, for messages.
     pub fn text(&self) -> String {
         self.args().join(" ")
+    }
+
+    /// The rdata to compare with what Knot serves.
+    pub fn value(&self) -> Value {
+        match self {
+            Rdata::Soa { .. } => Value::Other(self.args().into_iter().map(String::into_bytes).collect()),
+            Rdata::Ns(n) | Rdata::Cname(n) => Value::Name(n.into()),
+            Rdata::A(ip) => Value::A(*ip),
+            Rdata::Aaaa(ip) => Value::Aaaa(*ip),
+            Rdata::Txt(t) => Value::Txt(t.as_str().into()),
+            Rdata::Mx { priority, exchange } => Value::Mx { priority: *priority, exchange: exchange.into() },
+            Rdata::Srv { priority, weight, port, target } => {
+                Value::Srv { priority: *priority, weight: *weight, port: *port, target: target.into() }
+            }
+            Rdata::Caa { tag, value } => Value::Caa { flags: 0, tag: tag.to_string(), value: value.as_bytes().to_vec() },
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Record {
     pub owner: Fqdn,
-    pub ttl: u32,
+    pub ttl: Ttl,
     pub rdata: Rdata,
 }
 
-// ---------- control socket ----------
+// ---------- RRsets ----------
+
+/// One record as Knot holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Served {
+    ttl: Ttl,
+    value: Value,
+    /// The rdata as Knot prints it, to set it again unchanged.
+    text: String,
+}
+
+/// An RRset as Knot holds it; empty when there is none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rrset {
+    records: Vec<Served>,
+}
+
+impl Rrset {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn contains(&self, value: &Value) -> bool {
+        self.values().any(|v| v == value)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        self.records.iter().map(|r| &r.value)
+    }
+
+    /// The rdata of each record as Knot prints it.
+    pub fn texts(&self) -> BTreeSet<String> {
+        self.texts_where(|_| true)
+    }
+
+    /// The same, for the values `keep` picks.
+    pub fn texts_where(&self, keep: impl Fn(&Value) -> bool) -> BTreeSet<String> {
+        self.records.iter().filter(|r| keep(&r.value)).map(|r| r.text.clone()).collect()
+    }
+
+    /// The TTL its records share: the lowest, should they differ.
+    pub fn ttl(&self) -> Option<Ttl> {
+        self.records.iter().map(|r| r.ttl).min()
+    }
+
+    /// Whether every record has this TTL.
+    pub fn has_ttl(&self, ttl: Ttl) -> bool {
+        self.records.iter().all(|r| r.ttl == ttl)
+    }
+}
+
+/// Every RRset of a zone, as Knot holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Zone {
+    sets: BTreeMap<RrsetKey, Rrset>,
+}
+
+impl Zone {
+    /// Reads `knotc zone-read` or `zone-get` output: all of it, or an error.
+    pub fn parse(text: &str) -> Result<Zone> {
+        let mut zone = Zone::default();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "OK") {
+            let (key, record) = zone_line(line)?;
+            zone.sets.entry(key).or_default().records.push(record);
+        }
+        Ok(zone)
+    }
+
+    pub fn get(&self, key: &RrsetKey) -> &Rrset {
+        static NONE: Rrset = Rrset { records: Vec::new() };
+        self.sets.get(key).unwrap_or(&NONE)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &RrsetKey> {
+        self.sets.keys()
+    }
+}
 
 /// One record as Knot prints it: `[zone.] owner. ttl TYPE rdata...` from
 /// `knotc zone-read` and `zone-get`, or `owner.<tab>ttl<tab>TYPE<tab>rdata`
 /// from `kjournalprint`.
-struct ZoneLine {
-    /// Lowercase, without the trailing dot.
-    owner: String,
-    ttl: u32,
-    rtype: String,
-    /// As Knot prints it; compared with `Rdata::text`.
-    rdata: String,
+fn zone_line(line: &str) -> Result<(RrsetKey, Served)> {
+    let fail = |why: String| format!("could not read a record from Knot ({why}): {line}");
+    let mut rest = line.trim();
+    let mut field = || {
+        let (f, r) = rest.split_once(char::is_whitespace).ok_or_else(|| fail("fields are missing".into()))?;
+        rest = r.trim_start();
+        Ok::<_, String>(f)
+    };
+    let mut owner = field()?;
+    if owner.starts_with('[') {
+        owner = field()?;
+    }
+    let ttl = field()?;
+    let kind = Kind::from(field()?);
+    let owner = DnsName::try_from(owner).map_err(fail)?;
+    let ttl = Ttl(ttl.parse().map_err(|_| fail(format!("{ttl:?} is not a TTL")))?);
+    let records = lex(rest).map_err(fail)?;
+    let [fields] = records.as_slice() else { return Err(fail("no data".into())) };
+    let value = Value::parse(&kind, fields).map_err(fail)?;
+    Ok((RrsetKey { owner, kind }, Served { ttl, value, text: rest.to_string() }))
 }
 
-impl ZoneLine {
-    fn parse(line: &str) -> Option<ZoneLine> {
-        let mut rest = line.trim();
-        let mut field = || {
-            let (f, r) = rest.split_once(char::is_whitespace)?;
-            rest = r.trim_start();
-            Some(f)
-        };
-        let mut owner = field()?;
-        if owner.starts_with('[') {
-            owner = field()?;
+/// The records of master-file text (RFC 1035, 5.1), each as its fields:
+/// quotes, escapes, comments and parentheses resolved.
+fn lex(text: &str) -> Result<Vec<Vec<Vec<u8>>>> {
+    fn escaped(bytes: &mut Peekable<Bytes<'_>>) -> Result<u8> {
+        let first = bytes.next().ok_or("it ends in a backslash")?;
+        if !first.is_ascii_digit() {
+            return Ok(first);
         }
-        let ttl = field()?.parse().ok()?;
-        let rtype = field()?.to_string();
-        let rdata = rest.trim().to_string();
-        (!rdata.is_empty()).then(|| ZoneLine { owner: owner.trim_end_matches('.').to_ascii_lowercase(), ttl, rtype, rdata })
+        let mut code = u16::from(first - b'0');
+        for _ in 0..2 {
+            let digit = bytes.next_if(u8::is_ascii_digit).ok_or("an escape needs three digits")?;
+            code = code * 10 + u16::from(digit - b'0');
+        }
+        u8::try_from(code).map_err(|_| format!("\\{code} is not a byte"))
+    }
+
+    let mut bytes = text.bytes().peekable();
+    let (mut records, mut record, mut depth) = (Vec::new(), Vec::new(), 0usize);
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\n' if depth == 0 => records.push(std::mem::take(&mut record)),
+            b if b.is_ascii_whitespace() => {}
+            b';' => while bytes.next_if(|b| *b != b'\n').is_some() {},
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1).ok_or("a ) has no (")?,
+            b'"' => {
+                let mut field = Vec::new();
+                loop {
+                    match bytes.next() {
+                        Some(b'"') => break,
+                        Some(b'\\') => field.push(escaped(&mut bytes)?),
+                        Some(b) => field.push(b),
+                        None => return Err("a string has no closing quote".into()),
+                    }
+                }
+                record.push(field);
+            }
+            first => {
+                let mut field = vec![if first == b'\\' { escaped(&mut bytes)? } else { first }];
+                while let Some(b) = bytes.next_if(|b| !b.is_ascii_whitespace() && !b"();\"".contains(b)) {
+                    field.push(if b == b'\\' { escaped(&mut bytes)? } else { b });
+                }
+                record.push(field);
+            }
+        }
+    }
+    if depth != 0 {
+        return Err("a ( is never closed".into());
+    }
+    records.push(record);
+    records.retain(|r| !r.is_empty());
+    Ok(records)
+}
+
+/// One record of a zone file: `owner [ttl] IN [ttl] TYPE rdata`.
+pub struct FileRecord {
+    pub key: RrsetKey,
+    fields: Vec<Vec<u8>>,
+}
+
+impl FileRecord {
+    /// Its value, read only when asked for: the file may hold types the
+    /// caller leaves out.
+    pub fn value(&self) -> Result<Value> {
+        Value::parse(&self.key.kind, &self.fields).map_err(|e| format!("{}: {e}", self.key))
     }
 }
 
-/// Types Knot writes itself when it signs.
-const KNOT_OWN_TYPES: [&str; 8] = ["RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CDS", "CDNSKEY", "ZONEMD"];
+/// Every record of a zone file, or an error: nothing is skipped. Names are
+/// absolute, with or without the final dot.
+pub fn zone_file(text: &str) -> Result<Vec<FileRecord>> {
+    let read = |fields: &Vec<Vec<u8>>| -> Option<FileRecord> {
+        let (owner, rest) = fields.split_first()?;
+        let is_ttl = |f: &Vec<u8>| !f.is_empty() && f.iter().all(u8::is_ascii_digit);
+        let rest = if is_ttl(rest.first()?) { &rest[1..] } else { rest };
+        let (class, rest) = rest.split_first()?;
+        if !class.eq_ignore_ascii_case(b"IN") {
+            return None;
+        }
+        let rest = if is_ttl(rest.first()?) { &rest[1..] } else { rest };
+        let (kind, rdata) = rest.split_first()?;
+        let owner = DnsName::try_from(std::str::from_utf8(owner).ok()?).ok()?;
+        Some(FileRecord { key: RrsetKey { owner, kind: Kind::from(std::str::from_utf8(kind).ok()?) }, fields: rdata.to_vec() })
+    };
+    lex(text)?
+        .iter()
+        .map(|fields| read(fields).ok_or_else(|| format!("could not read the record {:?}", String::from_utf8_lossy(&fields.join(&b' ')))))
+        .collect()
+}
 
-/// An open zone transaction; see `Knot::edit`. Owners are names without the
-/// trailing dot, and may have `_` labels.
-pub struct Txn<'a> {
+/// An RRset Posthold owns whole: nobody else writes to it, so Knot must hold
+/// exactly these values at this TTL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    pub key: RrsetKey,
+    pub ttl: Ttl,
+    values: Vec<Rdata>,
+}
+
+/// How an owned RRset differs from what Knot holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drift {
+    Missing,
+    Values,
+    /// The right values at another TTL.
+    Ttl,
+}
+
+impl Owned {
+    /// `records` as RRsets. One RRset has one TTL: its first record's.
+    pub fn group(records: &[Record]) -> Vec<Owned> {
+        let mut sets: BTreeMap<RrsetKey, Owned> = BTreeMap::new();
+        for r in records {
+            let key = RrsetKey::new(&r.owner, r.rdata.kind());
+            let set = sets.entry(key.clone()).or_insert(Owned { key, ttl: r.ttl, values: Vec::new() });
+            if !set.values.contains(&r.rdata) {
+                set.values.push(r.rdata.clone());
+            }
+        }
+        sets.into_values().collect()
+    }
+
+    pub fn texts(&self) -> BTreeSet<String> {
+        self.values.iter().map(Rdata::text).collect()
+    }
+
+    /// What `apply` repairs and `check` reports: `None` when Knot holds
+    /// exactly this RRset.
+    pub fn drift(&self, served: &Rrset) -> Option<Drift> {
+        let want: BTreeSet<Value> = self.values.iter().map(Rdata::value).collect();
+        if served.is_empty() {
+            Some(Drift::Missing)
+        } else if served.values().cloned().collect::<BTreeSet<_>>() != want {
+            Some(Drift::Values)
+        } else if !served.has_ttl(self.ttl) {
+            Some(Drift::Ttl)
+        } else {
+            None
+        }
+    }
+}
+
+// ---------- changes ----------
+
+/// One change to a zone. Each reads the RRset it changes inside the
+/// transaction and does nothing when there is nothing left to do, so what
+/// another writer changed since the plan was made is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Writes an RRset into a zone that holds no data yet.
+    Create(Owned),
+    /// Makes an RRset Posthold owns whole exactly this.
+    Replace(Owned),
+    /// Adds one value. Beside other values it takes their TTL, not `ttl`.
+    Add {
+        owner: DnsName,
+        ttl: Ttl,
+        rdata: Rdata,
+    },
+    /// Removes one value; the others stay.
+    Remove {
+        owner: DnsName,
+        rdata: Rdata,
+    },
+    Retime(Retime),
+}
+
+/// A new TTL for an RRset that holds only the values in `ours`. One that
+/// holds another writer's value too keeps its TTL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retime {
+    pub key: RrsetKey,
+    pub ttl: Ttl,
+    pub ours: BTreeSet<Value>,
+}
+
+impl Retime {
+    pub fn is_due(&self, served: &Rrset) -> bool {
+        !served.is_empty() && !served.has_ttl(self.ttl) && served.values().all(|v| self.ours.contains(v))
+    }
+}
+
+/// An open zone transaction; see `Knot::edit`.
+struct Txn<'a> {
     zone: &'a Fqdn,
 }
 
 impl Txn<'_> {
-    /// Adds one value to the RRset at `owner`.
-    pub fn set(&self, owner: &str, ttl: u32, rdata: &Rdata) -> Result<()> {
-        let (o, ttl) = (format!("{owner}."), ttl.to_string());
-        let mut args = vec!["zone-set", self.zone.as_str(), &o, &ttl, rdata.rtype()];
-        let values = rdata.args();
-        args.extend(values.iter().map(String::as_str));
+    /// Carries out one action: whether it changed anything.
+    fn run(&self, action: &Action) -> Result<bool> {
+        match action {
+            Action::Create(want) => self.write(want)?,
+            Action::Replace(want) => {
+                let served = self.read(&want.key)?;
+                if want.drift(&served).is_none() {
+                    return Ok(false);
+                }
+                if !served.is_empty() {
+                    self.unset(&want.key)?;
+                }
+                self.write(want)?;
+            }
+            Action::Add { owner, ttl, rdata } => {
+                let key = RrsetKey::new(owner.clone(), rdata.kind());
+                let served = self.read(&key)?;
+                if served.contains(&rdata.value()) {
+                    return Ok(false);
+                }
+                self.set(&key, served.ttl().unwrap_or(*ttl), &rdata.args())?;
+            }
+            Action::Remove { owner, rdata } => {
+                let key = RrsetKey::new(owner.clone(), rdata.kind());
+                let (value, served) = (rdata.value(), self.read(&key)?);
+                let Some(ttl) = served.ttl().filter(|_| served.contains(&value)) else { return Ok(false) };
+                self.rewrite(&key, ttl, served.records.iter().filter(|r| r.value != value))?;
+            }
+            Action::Retime(retime) => {
+                let served = self.read(&retime.key)?;
+                if !retime.is_due(&served) {
+                    return Ok(false);
+                }
+                self.rewrite(&retime.key, retime.ttl, served.records.iter())?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The RRset as this transaction holds it.
+    fn read(&self, key: &RrsetKey) -> Result<Rrset> {
+        let out = found(Knot.knotc(&["zone-get", self.zone.as_str(), &key.owner.absolute(), key.kind.as_str()]))?;
+        Ok(Zone::parse(&out)?.sets.remove(key).unwrap_or_default())
+    }
+
+    fn write(&self, want: &Owned) -> Result<()> {
+        want.values.iter().try_for_each(|v| self.set(&want.key, want.ttl, &v.args()))
+    }
+
+    /// Removes the RRset and sets `keep` again, as Knot printed it. Knot
+    /// before 3.5.6 journals a single value's removal with TTL 0, so once it
+    /// merges its journal the removal no longer matches the record, and the
+    /// next start brings the value back. A whole RRset's removal keeps its TTL.
+    fn rewrite<'a>(&self, key: &RrsetKey, ttl: Ttl, mut keep: impl Iterator<Item = &'a Served>) -> Result<()> {
+        self.unset(key)?;
+        keep.try_for_each(|r| self.set(key, ttl, std::slice::from_ref(&r.text)))
+    }
+
+    fn set(&self, key: &RrsetKey, ttl: Ttl, rdata: &[String]) -> Result<()> {
+        let (owner, ttl) = (key.owner.absolute(), ttl.to_string());
+        let mut args = vec!["zone-set", self.zone.as_str(), &owner, &ttl, key.kind.as_str()];
+        args.extend(rdata.iter().map(String::as_str));
         Knot.knotc(&args).map(|_| ())
     }
 
-    /// Removes one value from the RRset at `owner`: the whole RRset goes,
-    /// and its other values are set again, as this transaction holds them.
-    /// Knot before 3.5.6 journals a single value's removal with TTL 0, so
-    /// once it merges its journal the removal no longer matches the record,
-    /// and the next start brings the value back. A whole RRset's removal
-    /// keeps its TTL. Other writers' values at `owner` stay as they were.
-    pub fn unset_value(&self, owner: &str, rdata: &Rdata) -> Result<()> {
-        let (o, rtype, value) = (format!("{owner}."), rdata.rtype(), rdata.text());
-        let lines = self.lines(owner, rtype)?;
-        if !lines.iter().any(|l| l.rdata == value) {
-            return Err(format!("{owner} {rtype} {value}: not in {}", self.zone));
-        }
-        self.unset(owner, rtype)?;
-        for l in lines.iter().filter(|l| l.rdata != value) {
-            Knot.knotc(&["zone-set", self.zone.as_str(), &o, &l.ttl.to_string(), rtype, &l.rdata])?;
-        }
-        Ok(())
+    fn unset(&self, key: &RrsetKey) -> Result<()> {
+        Knot.knotc(&["zone-unset", self.zone.as_str(), &key.owner.absolute(), key.kind.as_str()]).map(|_| ())
     }
+}
 
-    /// Whether the RRset at `owner` holds this value.
-    pub fn has_value(&self, owner: &str, rdata: &Rdata) -> Result<bool> {
-        let value = rdata.text();
-        Ok(self.lines(owner, rdata.rtype())?.iter().any(|l| l.rdata == value))
-    }
+// ---------- control socket ----------
 
-    /// The `rtype` records at `owner`, as this transaction holds them; none
-    /// when there is no such name.
-    fn lines(&self, owner: &str, rtype: &str) -> Result<Vec<ZoneLine>> {
-        let out = match Knot.knotc(&["zone-get", self.zone.as_str(), &format!("{owner}."), rtype]) {
-            Ok(out) => out,
-            Err(e) if no_such_owner(&e) => String::new(),
-            Err(e) => return Err(e),
+/// Types Knot writes itself when it signs.
+const KNOT_OWN_TYPES: [&str; 8] = ["RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CDS", "CDNSKEY", "ZONEMD"];
+
+/// A zone with no serial exists in Knot but has no loaded data. A zone
+/// absent from the map is not configured in the running server.
+fn serials(text: &str) -> Result<BTreeMap<Fqdn, Option<u32>>> {
+    let mut zones = BTreeMap::new();
+    for line in text.lines() {
+        let invalid = || format!("unexpected knotc zone-status response: {line}");
+        let (zone, serial) = line.strip_prefix('[').and_then(|line| line.split_once("] serial: ")).ok_or_else(invalid)?;
+        let zone = Fqdn::try_from(zone.to_string())?;
+        let serial = match serial {
+            "-" => None,
+            n => Some(n.parse().map_err(|_| invalid())?),
         };
-        Ok(out.lines().filter_map(ZoneLine::parse).filter(|l| l.rtype == rtype).collect())
+        if zones.insert(zone, serial).is_some() {
+            return Err(invalid());
+        }
+    }
+    if zones.is_empty() {
+        return Err("knotc zone-status returned no zones".into());
+    }
+    Ok(zones)
+}
+
+/// The exact zone arguments for both halves of a snapshot. Knot treats an
+/// empty argument list as "all zones", so never allow one here.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct SnapshotZones(Vec<Fqdn>);
+
+impl SnapshotZones {
+    pub fn from_snapshot(names: Vec<Fqdn>, desired: &[Fqdn]) -> Result<Self> {
+        if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() || names.iter().any(|z| !desired.contains(z)) {
+            return Err("invalid or inconsistent zone list in the backup".into());
+        }
+        Ok(Self(names))
     }
 
-    /// Removes the whole `rtype` RRset at `owner`.
-    pub fn unset(&self, owner: &str, rtype: &str) -> Result<()> {
-        Knot.knotc(&["zone-unset", self.zone.as_str(), &format!("{owner}."), rtype]).map(|_| ())
+    fn observed(mut conf: KnotConf, status: &str, installed: impl FnOnce(&KnotConf) -> bool) -> Result<Self> {
+        let live = serials(status)?;
+        let mut names = Vec::new();
+        for zone in &conf.zones {
+            match live.get(zone) {
+                Some(Some(_)) => names.push(zone.clone()),
+                Some(None) => return Err(format!("Knot has not loaded {zone}. Check Knot and run `posthold apply` before backing up")),
+                None => {}
+            }
+        }
+        let zones = Self::from_snapshot(names, &conf.zones)?;
+        if zones.0 != conf.zones {
+            // An incomplete observation must never cause us to silently
+            // omit a configured zone and its signing keys.
+            conf.zones.clone_from(&zones.0);
+            if !installed(&conf) {
+                return Err("Knot's live zones disagree with knot.conf. Check Knot and run `posthold apply` before backing up".into());
+            }
+        }
+        Ok(zones)
+    }
+
+    pub fn names(&self) -> &[Fqdn] {
+        &self.0
     }
 }
 
 pub struct Knot;
 
 impl Knot {
+    /// Runs `knotc` and returns what it printed to stdout. An error has both streams.
     fn knotc(&self, args: &[&str]) -> Result<String> {
         let out = Command::new("knotc").arg("-c").arg(paths::KNOT_CONF).args(args).output().map_err(|e| format!("knotc: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-        if out.status.success() && !text.starts_with("error:") {
-            Ok(text)
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if out.status.success() && !stdout.starts_with("error:") && !stderr.starts_with("error:") {
+            Ok(stdout.into_owned())
         } else {
-            Err(format!("knotc {}: {}", args.join(" "), text.trim()))
+            Err(format!("knotc {}: {}", args.join(" "), format!("{stdout}{stderr}").trim()))
         }
     }
 
@@ -295,101 +892,64 @@ impl Knot {
             system::remove_file(&staged)?;
             check.map_err(|e| format!("generated knot.conf rejected: {e}"))?;
         }
-        system::write_file(paths::KNOT_CONF, &new, 0o640, system::Owner("root", "knot"))?;
-        let active = units::is_active(units::KNOT);
-        if !active {
-            system::systemctl(&["enable", "--now", units::KNOT])?;
-        } else if server_changed {
-            system::systemctl(&["restart", units::KNOT])?;
-        } else if changed {
-            self.knotc(&["reload"])?;
+        if changed {
+            units::will_need([if server_changed {
+                units::Activation::Restart(units::KNOT.into())
+            } else {
+                units::reload_of(units::KNOT)
+            }])?;
         }
+        let written = system::write_file(paths::KNOT_CONF, &new, 0o640, system::Owner("root", "knot"))?;
+        let unit = units::keep_knot();
+        let activated = !unit.activate()?.is_empty();
         system::wait_for("Knot's control socket", 30, || self.knotc(&["status"]))?;
-        if !active || server_changed {
+        if activated || server_changed {
             system::wait_for("Knot on port 53", 30, || listening(conf.ipv6))?;
-        } else if let Err(e) = listening(conf.ipv6) {
+        } else if listening(conf.ipv6).is_err() {
             // A Knot only ever reloaded since the package started it.
-            println!("knot: {e}; restarting");
-            system::systemctl(&["restart", units::KNOT])?;
+            units::will_need([units::Activation::Restart(units::KNOT.into())])?;
+            unit.activate()?;
             system::wait_for("Knot on port 53", 30, || listening(conf.ipv6))?;
+            return Ok(true);
         }
-        Ok(changed)
+        Ok(written || activated)
     }
 
     /// `true` once the zone holds data (serial is not `-`). An error when
     /// Knot does not answer: a zone taken for new would get a new SOA.
     pub fn zone_loaded(&self, zone: &Fqdn) -> Result<bool> {
-        self.knotc(&["zone-status", zone.as_str()]).map(|s| !s.contains("serial: -"))
+        let status = serials(&self.knotc(&["zone-status", zone.as_str(), "+serial"])?)?;
+        status.get(zone).map(Option::is_some).ok_or_else(|| format!("knotc zone-status omitted {zone}"))
     }
 
-    /// The rdata texts of one RRset, as Knot serves them.
-    pub fn rrset(&self, zone: &Fqdn, owner: &str, rtype: &str) -> Result<BTreeSet<String>> {
-        Ok(self.read(zone, Some(owner), Some(rtype))?.into_iter().map(|l| l.rdata).collect())
+    /// Everything Knot serves in `zone`; empty when the zone has no data yet.
+    /// An error when Knot can't be read or a record can't be parsed, so
+    /// neither passes for "no records".
+    pub fn observe(&self, zone: &Fqdn) -> Result<Zone> {
+        Zone::parse(&found(self.knotc(&["zone-read", zone.as_str()]))?)
     }
 
     /// Makes Posthold's own RRsets in `zone` exactly `records`, in one transaction.
     /// Returns the RRsets it changed. SOA is only written when the zone is new.
     pub fn ensure(&self, zone: &Fqdn, records: &[Record]) -> Result<Vec<String>> {
-        let fresh = !self.zone_loaded(zone)?;
-        let mut groups: std::collections::BTreeMap<(Fqdn, &str), Vec<&Record>> = Default::default();
-        for r in records {
-            if matches!(r.rdata, Rdata::Soa { .. }) && !fresh {
-                continue;
-            }
-            groups.entry((r.owner.clone(), r.rdata.rtype())).or_default().push(r);
-        }
-        let mut changes = Vec::new();
-        let mut plan = Vec::new();
-        for ((owner, rtype), want) in &groups {
-            let want_set: BTreeSet<String> = want.iter().map(|r| r.rdata.text()).collect();
-            if !fresh && self.rrset(zone, owner.as_str(), rtype)? == want_set {
-                continue;
-            }
-            changes.push(format!("{owner} {rtype} -> {}", want_set.iter().cloned().collect::<Vec<_>>().join(", ")));
-            plan.push((owner.clone(), *rtype, want.clone()));
-        }
-        if plan.is_empty() {
+        let sets = Owned::group(records);
+        if !self.zone_loaded(zone)? {
+            let changes = sets.iter().map(|s| change_line(s, Drift::Missing)).collect();
+            self.edit(zone, &sets.into_iter().map(Action::Create).collect::<Vec<_>>())?;
             return Ok(changes);
         }
-        self.edit(zone, |t| {
-            for (owner, rtype, want) in &plan {
-                if !fresh {
-                    // Fails only when the RRset is not there yet; a Knot that
-                    // stopped answering fails the `set` below.
-                    let _ = t.unset(owner.as_str(), rtype);
-                }
-                for r in want {
-                    t.set(owner.as_str(), r.ttl, &r.rdata)?;
-                }
+        let served = self.observe(zone)?;
+        let (mut changes, mut actions) = (Vec::new(), Vec::new());
+        for set in sets.into_iter().filter(|s| s.key.kind != Kind::Soa) {
+            if let Some(drift) = set.drift(served.get(&set.key)) {
+                changes.push(change_line(&set, drift));
+                actions.push(Action::Replace(set));
             }
-            Ok(())
-        })?;
-        Ok(changes)
-    }
-
-    /// Owners of every `rtype` RRset in `zone`, without the trailing dot.
-    pub fn owners(&self, zone: &Fqdn, rtype: &str) -> Result<BTreeSet<String>> {
-        Ok(self.read(zone, None, Some(rtype))?.into_iter().map(|l| l.owner).collect())
-    }
-
-    /// `zone-read` of a zone, an owner or one RRset, parsed. The one reader of
-    /// Knot's zone text. Empty when the owner has no records; an error when
-    /// Knot cannot be read, so a failed read never passes for "no records".
-    fn read(&self, zone: &Fqdn, owner: Option<&str>, rtype: Option<&str>) -> Result<Vec<ZoneLine>> {
-        // `zone-read` takes a type only after an owner; without one, read the
-        // whole zone and filter.
-        let owner = owner.map(|o| format!("{o}."));
-        let mut args = vec!["zone-read", zone.as_str()];
-        if let Some(o) = &owner {
-            args.push(o);
-            args.extend(rtype);
         }
-        let out = match self.knotc(&args) {
-            Ok(out) => out,
-            Err(e) if no_such_owner(&e) => String::new(),
-            Err(e) => return Err(e),
-        };
-        Ok(out.lines().filter_map(ZoneLine::parse).filter(|l| rtype.is_none_or(|t| l.rtype == t)).collect())
+        if !actions.is_empty() {
+            self.edit(zone, &actions)?;
+        }
+        Ok(changes)
     }
 
     /// Removals Knot may undo at its next start, as `owner TYPE rdata`: the
@@ -403,51 +963,36 @@ impl Knot {
         if !out.lines().any(|l| l.starts_with(";;")) {
             return Err(format!("kjournalprint printed no journal for {zone}"));
         }
-        let risky: BTreeSet<String> = out
-            .lines()
-            .filter(|l| !l.starts_with(';'))
-            .filter_map(ZoneLine::parse)
-            .filter(|l| l.ttl == 0 && !KNOT_OWN_TYPES.contains(&l.rtype.as_str()))
-            .map(|l| format!("{} {} {}", l.owner, l.rtype, l.rdata))
-            .collect();
-        Ok(risky.into_iter().collect())
+        risky_in(&out)
     }
 
     /// Adds one TXT value at `owner`, in its own transaction; other values
-    /// there, such as Stalwart's own challenges, stay. Takes owners `Fqdn`
-    /// rejects, such as `_acme-challenge.` names. Beside other values it takes
-    /// their TTL, not `ttl`: Knot cannot load a journal in which one RRset
-    /// has two TTLs, so a restart or a restore would lose the zone.
+    /// there, such as Stalwart's own challenges, stay, and it takes their
+    /// TTL. Takes owners `Fqdn` rejects, such as `_acme-challenge.` names.
     pub fn add_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
-        self.edit(zone, |t| {
-            let ttl = t.lines(owner, "TXT")?.first().map_or(ttl, |l| l.ttl);
-            t.set(owner, ttl, &rdata)
-        })
+        self.edit(zone, &[Action::Add { owner: DnsName::try_from(owner)?, ttl: Ttl(ttl), rdata }]).map(|_| ())
     }
 
     /// Removes the one TXT value `add_txt` added, in its own transaction.
     /// A value already gone is not an error: `Ok(false)`.
     pub fn remove_txt(&self, zone: &Fqdn, owner: &str, value: &str) -> Result<bool> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
-        let mut removed = false;
-        self.edit(zone, |t| {
-            removed = t.has_value(owner, &rdata)?;
-            if removed { t.unset_value(owner, &rdata) } else { Ok(()) }
-        })?;
-        Ok(removed)
+        let changed = self.edit(zone, &[Action::Remove { owner: DnsName::try_from(owner)?, rdata }])?;
+        Ok(changed.contains(&true))
     }
 
-    /// Deletes one RRset, in its own transaction.
-    pub fn remove(&self, zone: &Fqdn, owner: &str, rtype: &str) -> Result<()> {
-        self.edit(zone, |t| t.unset(owner, rtype))
-    }
-
-    /// One transaction on `zone`: committed when `f` succeeds, aborted when it
-    /// fails. Every change Posthold makes to a zone goes through here.
-    pub fn edit(&self, zone: &Fqdn, f: impl FnOnce(&Txn) -> Result<()>) -> Result<()> {
+    /// Carries out `actions` on `zone` in one transaction: committed when all
+    /// succeed, aborted when one fails. Returns which of them changed
+    /// something. Every change Posthold makes to a zone goes through here.
+    pub fn edit(&self, zone: &Fqdn, actions: &[Action]) -> Result<Vec<bool>> {
         self.knotc(&["zone-begin", zone.as_str()])?;
-        let result = f(&Txn { zone }).and_then(|_| self.knotc(&["zone-commit", zone.as_str()]).map(|_| ()));
+        let txn = Txn { zone };
+        let result = actions
+            .iter()
+            .map(|a| txn.run(a))
+            .collect::<Result<Vec<bool>>>()
+            .and_then(|changed| self.knotc(&["zone-commit", zone.as_str()]).map(|_| changed));
         if result.is_err() {
             // The error worth reporting is the one that made us abort.
             let _ = self.knotc(&["zone-abort", zone.as_str()]);
@@ -458,33 +1003,63 @@ impl Knot {
     /// The DS record the registrar needs, derived from Knot's CDS record;
     /// `None` until Knot publishes one.
     pub fn ds(&self, zone: &Fqdn) -> Result<Option<String>> {
-        Ok(self.rrset(zone, zone.as_str(), "CDS")?.into_iter().next())
+        let out = found(self.knotc(&["zone-read", zone.as_str(), &format!("{zone}."), "CDS"]))?;
+        Ok(ds_in(zone, &Zone::parse(&out)?))
     }
 
-    /// Full backup of one zone: zone contents (journal), signing keys and timers.
+    /// Full backup of the loaded zones: zone contents (journal), signing keys and timers.
     /// `+journal` is required: without a zone file, the default backup omits the records.
     /// `-b` waits for the backup to finish; `dir` must not exist yet.
-    pub fn backup(&self, zones: &[Fqdn], dir: &str) -> Result<()> {
+    pub fn backup(&self, conf: KnotConf, dir: &str) -> Result<SnapshotZones> {
+        let zones = SnapshotZones::observed(conf, &self.knotc(&["zone-status", "--", "+serial"])?, KnotConf::installed)?;
         let mut args = vec!["-b", "zone-backup"];
-        args.extend(zones.iter().map(Fqdn::as_str));
+        args.extend(zones.names().iter().map(Fqdn::as_str));
         args.extend(["+backupdir", dir, "+journal"]);
-        self.knotc(&args).map(|_| ())
+        self.knotc(&args).map(|_| zones)
     }
 
     /// Restores zones written by `backup`: records, DNSSEC keys and timers.
-    pub fn restore(&self, zones: &[Fqdn], dir: &str) -> Result<()> {
+    pub fn restore(&self, zones: &SnapshotZones, dir: &str) -> Result<()> {
         let mut args = vec!["-b", "zone-restore"];
-        args.extend(zones.iter().map(Fqdn::as_str));
+        args.extend(zones.names().iter().map(Fqdn::as_str));
         args.extend(["+backupdir", dir, "+journal"]);
         self.knotc(&args).map(|_| ())
     }
 }
 
-/// Whether a failed `zone-read` only means the owner has no records. Knot
-/// answers an owner with none (or a zone with no data yet) with this error;
-/// an owner with records but none of the type read is an empty success.
-fn no_such_owner(err: &str) -> bool {
-    err.contains("error: (no such node in zone found)")
+/// [`Knot::ds`] from a zone already read.
+pub fn ds_in(zone: &Fqdn, served: &Zone) -> Option<String> {
+    served.get(&RrsetKey::new(zone, Kind::from("CDS"))).texts().into_iter().next()
+}
+
+/// What `apply` prints for an RRset it wrote.
+fn change_line(set: &Owned, drift: Drift) -> String {
+    match drift {
+        Drift::Ttl => format!("{} TTL -> {}", set.key, set.ttl),
+        Drift::Missing | Drift::Values => format!("{} -> {}", set.key, set.texts().into_iter().collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// The TTL-0 records in `kjournalprint`'s text, without Knot's own.
+fn risky_in(journal: &str) -> Result<Vec<String>> {
+    let mut risky = BTreeSet::new();
+    for line in journal.lines().filter(|l| !l.trim().is_empty() && !l.starts_with(';')) {
+        let (key, record) = zone_line(line)?;
+        if record.ttl == Ttl(0) && !KNOT_OWN_TYPES.contains(&key.kind.as_str()) {
+            risky.insert(format!("{key} {}", record.text));
+        }
+    }
+    Ok(risky.into_iter().collect())
+}
+
+/// A read's output, empty when it failed only because there are no records.
+/// Knot answers an owner with none (or a zone with no data yet) with this
+/// error; an owner with records but none of the type read is an empty success.
+fn found(read: Result<String>) -> Result<String> {
+    match read {
+        Err(e) if e.contains("error: (no such node in zone found)") => Ok(String::new()),
+        other => other,
+    }
 }
 
 /// Whether Knot accepts TCP on port 53 at each local address, where Stalwart sends its updates.
@@ -499,27 +1074,168 @@ fn listening(ipv6: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn key(owner: &str, kind: &str) -> RrsetKey {
+        RrsetKey { owner: DnsName::try_from(owner).unwrap(), kind: Kind::from(kind) }
+    }
+
+    fn fqdn(s: &str) -> Fqdn {
+        s.to_string().try_into().unwrap()
+    }
+
+    #[test]
+    fn only_a_confirmed_pending_zone_can_be_omitted() {
+        let conf = || KnotConf {
+            stalwart_key: TsigKey { id: "stalwart", secret: "x".into() },
+            zones: vec![fqdn("example.org"), fqdn("pending.test")],
+            ipv6: false,
+        };
+        let live = "[example.org.] serial: 42\n";
+        let snapshot = SnapshotZones::observed(conf(), live, |installed| installed.zones == [fqdn("example.org")]).unwrap();
+        assert_eq!(snapshot.names(), &[fqdn("example.org")]);
+        assert!(SnapshotZones::observed(conf(), live, |_| false).is_err());
+        for bad in [
+            "",
+            "garbage",
+            "[example.org.] serial: -",
+            "[example.org.] serial: invalid",
+            "[example.org.] serial: 1\n[example.org.] serial: 2",
+            "[example.org.] serial: 42\n[pending.test.] serial: -",
+        ] {
+            assert!(SnapshotZones::observed(conf(), bad, |_| true).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn zone_lines() {
-        let l = ZoneLine::parse("[example.org.] Example.org. 3600 TXT \"v=spf1 mx -all\" \"two words\"").unwrap();
-        assert_eq!((l.owner.as_str(), l.rtype.as_str()), ("example.org", "TXT"));
-        assert_eq!(l.rdata, "\"v=spf1 mx -all\" \"two words\"");
-        assert!(ZoneLine::parse("OK").is_none());
+        let (k, r) = zone_line("[example.org.] Example.org. 3600 TXT \"v=spf1 mx -all\" \"two words\"").unwrap();
+        assert_eq!(k, key("example.org", "TXT"));
+        assert_eq!(r.text, "\"v=spf1 mx -all\" \"two words\"");
+        assert_eq!(r.value, Value::Txt(b"v=spf1 mx -alltwo words".to_vec()));
         // kjournalprint: tabs and padding, no zone prefix.
-        let l = ZoneLine::parse("www.example.test.   \t3600\tAAAA\t2001:db8::99").unwrap();
-        assert_eq!((l.owner.as_str(), l.ttl, l.rtype.as_str(), l.rdata.as_str()), ("www.example.test", 3600, "AAAA", "2001:db8::99"));
-        assert!(ZoneLine::parse(";; Changes between zone versions: 1 -> 2").is_none());
+        let (k, r) = zone_line("www.example.test.   \t3600\tAAAA\t2001:db8::99").unwrap();
+        assert_eq!((k, r.ttl, r.text.as_str()), (key("www.example.test", "AAAA"), Ttl(3600), "2001:db8::99"));
+        for bad in [";; Changes between zone versions: 1 -> 2", "example.org. 3600 A", "example.org. 3600 A nonsense", "x. y A 1.2.3.4"] {
+            assert!(zone_line(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_zone_is_read_whole_or_not_at_all() {
+        let text = "[example.org.] example.org. 3600 NS ns1.example.org.\n\
+                    [example.org.] example.org. 3600 NS ns2.example.org.\n\
+                    [example.org.] example.org. 3600 RRSIG NS 13 2 3600 20270101000000 20261218000000 23131 example.org. abc==\n\
+                    [example.org.] _25._tcp.mail.example.org. 300 TLSA 3 1 1 ABCD\n\n";
+        let zone = Zone::parse(text).unwrap();
+        assert_eq!(zone.get(&key("example.org", "NS")).texts().len(), 2);
+        assert_eq!(zone.keys().count(), 3);
+        assert!(zone.get(&key("example.org", "A")).is_empty());
+        assert!(Zone::parse(&format!("{text}something else\n")).is_err());
+        assert_eq!(Zone::parse("OK\n").unwrap(), Zone::default());
+    }
+
+    #[test]
+    fn one_value_however_it_is_written() {
+        let value = |kind: &str, text: &str| Value::parse(&Kind::from(kind), &lex(text).unwrap()[0]).unwrap();
+        assert_eq!(value("TXT", "\"v=DKIM1; \" \"p=abc\""), value("TXT", "(\n  \"v=DKIM1; p=\"\n  \"abc\" )"));
+        assert_eq!(value("TXT", r#""a\"b\\c\059""#), Value::Txt(br#"a"b\c;"#.to_vec()));
+        assert_eq!(value("TLSA", "3 1 1 ABCD EF01"), value("TLSA", "3 1 1 abcdef01"));
+        assert_eq!(value("MX", "10 Mail.Example.org."), value("MX", "10 mail.example.org"));
+        assert_ne!(value("MX", "10 mail.example.org."), value("MX", "20 mail.example.org."));
+        assert_eq!(value("AAAA", "2001:DB8:0::1"), value("AAAA", "2001:db8::1"));
+        // SRV for a service not offered (RFC 2782).
+        assert!(matches!(value("SRV", "0 0 0 ."), Value::Srv { target, .. } if target.as_str().is_empty()));
+        assert!(value("TXT", "\"V=SPF1 -all\"").is_spf() && !value("TXT", "\"x\"").is_spf());
+        for bad in ["\"open", "( a", "a )", r"\25", r"\999", "\\"] {
+            assert!(lex(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rdata_reads_back_as_its_value() {
+        let name = fqdn("mail.example.org");
+        let txt = |s: String| Rdata::Txt(TxtValue::try_from(s).unwrap());
+        for rdata in [
+            Rdata::Soa { mname: name.clone(), rname: name.clone() },
+            Rdata::Ns(name.clone()),
+            Rdata::Cname(name.clone()),
+            Rdata::A(Ipv4Addr::new(5, 6, 7, 8)),
+            Rdata::Aaaa("2a01:4f8::1".parse().unwrap()),
+            txt(format!("{}\"; \\x", "a".repeat(300))),
+            Rdata::Mx { priority: 10, exchange: name.clone() },
+            Rdata::Srv { priority: 1, weight: 2, port: 3, target: name.clone() },
+            Rdata::Caa { tag: "issue", value: "letsencrypt.org;accounturi=https://acme/1".into() },
+        ] {
+            let zone = Zone::parse(&format!("x.example.org. 60 {} {}", rdata.rtype(), rdata.text())).unwrap();
+            assert!(
+                zone.get(&RrsetKey { owner: DnsName("x.example.org".into()), kind: rdata.kind() }).contains(&rdata.value()),
+                "{rdata:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zone_files_are_read_whole_or_not_at_all() {
+        let text = "; computed\nexample.org. IN MX 10 mail.example.org. ; the server\n\
+                    example.org. 300 IN TXT \"v=spf1 mx -all; x\"\n\
+                    example.org IN 300 TXT (\n  \"a\"\n  \"b\" )\n";
+        let records = zone_file(text).unwrap();
+        assert_eq!(records.iter().map(|r| r.key.to_string()).collect::<Vec<_>>(), ["example.org MX", "example.org TXT", "example.org TXT"]);
+        assert_eq!(records[2].value().unwrap(), Value::Txt(b"ab".to_vec()));
+        for bad in ["example.org. MX 10 x.", "example.org. CH TXT \"x\"", "$ORIGIN example.org.", "example.org. IN"] {
+            assert!(zone_file(bad).is_err(), "{bad}");
+        }
+        assert!(zone_file("example.org. IN MX mail.example.org.").unwrap()[0].value().is_err());
+    }
+
+    #[test]
+    fn owned_rrsets_drift_by_value_or_ttl() {
+        let a = |ip: [u8; 4], ttl| Record { owner: fqdn("example.org"), ttl: Ttl(ttl), rdata: Rdata::A(ip.into()) };
+        let sets = Owned::group(&[a([5, 6, 7, 8], 3600), a([5, 6, 7, 9], 3600), a([5, 6, 7, 8], 3600)]);
+        let [want] = sets.as_slice() else { panic!("{sets:?}") };
+        let drift = |text: &str| want.drift(Zone::parse(text).unwrap().get(&want.key));
+        assert_eq!(drift(""), Some(Drift::Missing));
+        assert_eq!(drift("example.org. 3600 A 5.6.7.9\nexample.org. 3600 A 5.6.7.8"), None);
+        assert_eq!(drift("example.org. 3600 A 5.6.7.8"), Some(Drift::Values));
+        assert_eq!(drift("example.org. 300 A 5.6.7.9\nexample.org. 300 A 5.6.7.8"), Some(Drift::Ttl));
+        assert_eq!(drift("example.org. 300 A 5.6.7.9\nexample.org. 3600 A 5.6.7.8"), Some(Drift::Ttl));
+        assert_eq!(change_line(want, Drift::Ttl), "example.org A TTL -> 3600");
+        assert_eq!(change_line(want, Drift::Values), "example.org A -> 5.6.7.8, 5.6.7.9");
+    }
+
+    #[test]
+    fn a_shared_rrset_keeps_its_ttl() {
+        let retime = Retime { key: key("example.org", "TXT"), ttl: Ttl(600), ours: [Value::Txt(b"mine".to_vec())].into() };
+        let due = |text: &str| retime.is_due(Zone::parse(text).unwrap().get(&retime.key));
+        assert!(due("example.org. 300 TXT \"mine\""));
+        assert!(!due("example.org. 600 TXT \"mine\""));
+        assert!(!due("example.org. 300 TXT \"mine\"\nexample.org. 300 TXT \"v=spf1 mx -all\""));
+        assert!(!due(""));
+    }
+
+    #[test]
+    fn risky_removals_are_ttl_0_and_not_knots_own() {
+        let journal = ";; Changes between zone versions: 1 -> 2\n;; Removed\n\
+                       a.example.org.\t0\tTXT\t\"x\"\nb.example.org.\t300\tTXT\t\"y\"\nexample.org.\t0\tCDS\t1 13 2 AB\n";
+        assert_eq!(risky_in(journal).unwrap(), ["a.example.org TXT \"x\""]);
+        assert!(risky_in("a.example.org.\t0\n").is_err());
+    }
+
+    #[test]
+    fn stalwart_writes_with_its_default_ttl() {
+        let default = registry::schema::structs::DnsServerTsig::default().ttl;
+        assert_eq!(default.into_inner().as_secs(), u64::from(STALWART_TTL.0));
     }
 
     #[test]
     fn only_a_missing_owner_reads_as_empty() {
         // As knotc 3.4.6 prints them, behind `Knot::knotc`'s prefix.
-        assert!(no_such_owner(
+        let empty = |e: &str| found(Err(e.to_string())).is_ok();
+        assert!(empty(
             "knotc zone-read example.org nope.example.org. TXT: error: (no such node in zone found) [example.org] nope.example.org. TXT"
         ));
-        assert!(!no_such_owner("knotc zone-read missing.org: error: (no such zone found) [missing.org]"));
-        assert!(!no_such_owner("knotc zone-read example.org: error: failed to connect to socket '/run/knot/knot.sock' (not exists)"));
-        assert!(!no_such_owner("knotc: No such file or directory (os error 2)"));
+        assert!(!empty("knotc zone-read missing.org: error: (no such zone found) [missing.org]"));
+        assert!(!empty("knotc zone-read example.org: error: failed to connect to socket '/run/knot/knot.sock' (not exists)"));
+        assert!(!empty("knotc: No such file or directory (os error 2)"));
     }
 
     #[test]

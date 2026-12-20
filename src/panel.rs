@@ -13,10 +13,11 @@ pub use http::run;
 
 use crate::{
     apply,
-    config::{Config, Fqdn},
+    config::{Config, ConfigEdit, Fqdn},
     findings::Report,
     paths,
     records::DnsRecord,
+    stalwart::Stalwart,
     system, units, web,
 };
 use serde::{Deserialize, Serialize};
@@ -74,16 +75,22 @@ impl Request {
     }
 
     /// The change to `posthold.toml` this request makes, if it makes one.
-    fn edit(&self, cfg: &mut Config) -> Option<Result<()>> {
+    fn edit(&self) -> Option<ConfigEdit> {
         Some(match self {
-            Request::AddRecord { record } => add_record(cfg, record),
-            Request::RemoveRecord { record } => match cfg.records.iter().position(|r| r == record) {
-                Some(at) => {
-                    cfg.records.remove(at);
-                    Ok(())
-                }
-                None => Err(format!("{record} is not in posthold.toml")),
-            },
+            Request::AddRecord { record } => ConfigEdit::AddRecord(record.clone()),
+            Request::RemoveRecord { record } => ConfigEdit::RemoveRecord(record.clone()),
+            Request::SetLocalBackup { on } => ConfigEdit::LocalBackup(*on),
+            Request::AddDomain { domain } => ConfigEdit::AddDomain(domain.clone()),
+            Request::Check | Request::Renew | Request::Backup => return None,
+        })
+    }
+
+    /// What the panel refuses although `posthold.toml` may say it: what would
+    /// take the panel or the backups away, or move a zone, with one click.
+    fn guard(&self, cfg: &Config) -> Result<()> {
+        match self {
+            Request::AddRecord { record } => guard_record(cfg, record),
+            Request::AddDomain { domain } => guard_domain(cfg, domain),
             // With no bucket, the copy on this server is the only one:
             // turning it off stops backups. A deliberate choice, made in posthold.toml.
             Request::SetLocalBackup { on: false } if cfg.backup.s3.is_none() => {
@@ -91,31 +98,28 @@ impl Request {
                  Run `posthold backup setup` for an off-site copy first."
                     .into())
             }
-            Request::SetLocalBackup { on } => {
-                cfg.backup.local = *on;
-                Ok(())
-            }
-            Request::AddDomain { domain } => add_domain(cfg, domain),
-            Request::Check | Request::Renew | Request::Backup => return None,
-        })
+            _ => Ok(()),
+        }
     }
 
-    /// Why root would refuse this change to `cfg` before applying it: the
-    /// same edit and validation, on a copy. The panel's forms ask first, so
-    /// a refusal shows in the form instead of after a trip through the queue.
+    /// `cfg` as this request changes it, or why not; `None` when it changes nothing in it.
+    fn edited(&self, cfg: &Config) -> Option<Result<Config>> {
+        let edit = self.edit()?;
+        Some(self.guard(cfg).and_then(|()| cfg.edited(&edit)))
+    }
+
+    /// Why root would refuse this change to `cfg` before saving it: the same
+    /// guard, edit and validation. The panel's forms ask first, so a refusal
+    /// shows in the form instead of after a trip through the queue.
     pub fn refused(&self, cfg: &Config) -> Option<String> {
         if *self == Request::Backup && cfg.backup.is_off() {
             return Some("both copies are off (local = false under [backup], and no bucket), so there is nothing to back up into".into());
         }
-        let mut copy = cfg.clone();
-        match self.edit(&mut copy)? {
-            Ok(()) => copy.validate().err(),
-            Err(e) => Some(e),
-        }
+        self.edited(cfg)?.err()
     }
 
     /// Runs one request other than a check; `Ok` when it did what it says.
-    fn run(&self) -> Result<()> {
+    fn run(&self, applied: &mut Option<crate::changes::ApplyReport>) -> Result<()> {
         match self {
             // The timers' own services: one code path, one journal, and a
             // run the timer started meanwhile is joined, not doubled.
@@ -124,28 +128,39 @@ impl Request {
                 Some(why) => Err(why),
                 None => system::systemctl(&["start", units::BACKUP_SERVICE]),
             }),
-            _ => change_config(|cfg| self.edit(cfg).unwrap_or(Ok(()))),
+            _ => self.change_config(applied),
         }
+    }
+
+    /// Changes `posthold.toml` and applies it. What can be refused is refused
+    /// before the file is saved. Once saved, the change stays, also when
+    /// `apply` fails: part of it may be on the server already, and undoing
+    /// that would take the same `apply` that just failed.
+    fn change_config(&self, applied: &mut Option<crate::changes::ApplyReport>) -> Result<()> {
+        let _lock = system::lock()?;
+        let Some(edited) = self.edited(&Config::load()?) else { return Ok(()) };
+        let cfg = edited?;
+        if matches!(self, Request::AddRecord { .. }) {
+            apply::validate_records(&cfg, &Stalwart::local()?)?;
+        }
+        cfg.save()?;
+        let report = applied.insert(crate::changes::ApplyReport::echoing());
+        apply::execute(&cfg, report).map_err(|e| {
+            // `apply` may have stopped before the panel's part: its pages show the saved change.
+            if let Err(e) = apply::restart_panel_if_stale(report) {
+                println!("queue: {e}");
+            }
+            pending(&e)
+        })
     }
 }
 
-/// Changes `posthold.toml` and applies it. When `apply` fails, the previous
-/// settings are saved and applied again, so the file never describes a
-/// server that `apply` could not make.
-fn change_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
-    let _lock = system::lock()?;
-    let before = Config::load()?;
-    let mut cfg = before.clone();
-    change(&mut cfg)?;
-    cfg.save()?;
-    if let Err(e) = apply::apply(&cfg) {
-        let undo = before.save().and_then(|()| apply::apply(&before));
-        return Err(match undo {
-            Ok(()) => format!("{e}; posthold.toml is back as it was"),
-            Err(u) => format!("{e}; putting the previous posthold.toml back also failed: {u}"),
-        });
-    }
-    Ok(())
+/// What the panel says of a change that is saved but not fully applied.
+fn pending(e: &str) -> String {
+    format!(
+        "the change is saved in posthold.toml, but applying it stopped, so the server may have only part of it: {e}. \
+         It stays pending until an apply succeeds: fix the cause, then run `posthold apply` as root."
+    )
 }
 
 /// A request in the queue: who asked, and what.
@@ -165,6 +180,10 @@ pub struct Outcome {
     pub at: u64,
     pub user: String,
     pub request: Request,
+    /// Only present once the configuration was saved. Keep counts, since
+    /// individual events can describe unrelated changes on the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<crate::changes::Summary>,
     /// Why it failed; `None` when it did what it says.
     pub error: Option<String>,
 }
@@ -330,9 +349,11 @@ pub fn run_queue() -> Result<()> {
     let (taken, requests) = take(queue);
     let mut outcomes = Vec::new();
     for q in requests.iter().filter(|q| q.request != Request::Check) {
-        let error = q.request.run().err();
+        let mut report = None;
+        let error = q.request.run(&mut report).err();
+        let applied = report.map(|r| r.summary());
         println!("queue: {} for {}: {}", q.request.doing(), q.user, error.as_deref().unwrap_or("done"));
-        outcomes.push(Outcome { at: now(), user: q.user.clone(), request: q.request.clone(), error });
+        outcomes.push(Outcome { at: now(), user: q.user.clone(), request: q.request.clone(), applied, error });
     }
     let saved = if outcomes.is_empty() { Ok(()) } else { save_outcomes(outcomes) };
     // Several "Run check now" clicks are one check; a change is followed by one,
@@ -362,32 +383,29 @@ pub fn run_queue() -> Result<()> {
     saved.and(checked)
 }
 
-/// The panel's add-record change. It refuses the panel's own name: `apply`
-/// would succeed and take the panel away mid-session, and only SSH could undo
-/// it. A record there stays possible by editing posthold.toml.
-fn add_record(cfg: &mut Config, record: &DnsRecord) -> Result<()> {
-    if let Some(panel) = hostname(cfg).filter(|p| p.as_str() == record.name.as_str()) {
-        return Err(format!(
+/// Refuses a record at the panel's own name: `apply` would succeed and take
+/// the panel away mid-session, and only SSH could undo it. A record there
+/// stays possible by editing posthold.toml.
+fn guard_record(cfg: &Config, record: &DnsRecord) -> Result<()> {
+    match hostname(cfg).filter(|p| p.as_str() == record.name.as_str()) {
+        Some(panel) => Err(format!(
             "{panel} is this panel's address: a record there would take the panel away. \
              To add it anyway, edit posthold.toml over SSH and run posthold apply."
-        ));
+        )),
+        None => Ok(()),
     }
-    if cfg.records.contains(record) {
-        return Err(format!("{record} is already in posthold.toml"));
-    }
-    cfg.records.push(record.clone());
-    Ok(())
 }
 
-/// The panel's add-domain change. It refuses the names Posthold already
-/// answers for this server, and a parent of a hosted domain, whose zone would
-/// then move into the new one. Removing a domain stays in posthold.toml.
-fn add_domain(cfg: &mut Config, domain: &Fqdn) -> Result<()> {
+/// Refuses the names Posthold already answers for this server, and a parent
+/// of a hosted domain, whose zone would then move into the new one. Removing
+/// a domain stays in posthold.toml.
+fn guard_domain(cfg: &Config, domain: &Fqdn) -> Result<()> {
     if domain.as_str().rsplit('.').next().is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())) {
         return Err(format!("{domain} is not a domain name"));
     }
+    // The edit itself refuses a domain already listed.
     if cfg.domains.contains(domain) {
-        return Err(format!("{domain} is already a hosted domain"));
+        return Ok(());
     }
     let routes = web::routes(cfg);
     let ns = cfg.delegation(cfg.primary()).nameservers;
@@ -412,7 +430,6 @@ fn add_domain(cfg: &mut Config, domain: &Fqdn) -> Result<()> {
              To add it anyway, edit posthold.toml over SSH and run posthold apply."
         ));
     }
-    cfg.domains.push(domain.clone());
     Ok(())
 }
 
@@ -532,25 +549,26 @@ mod tests {
 
     #[test]
     fn add_record_refuses_the_panels_own_name() {
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
+        let add = |cfg: &Config, record: &DnsRecord| Request::AddRecord { record: record.clone() }.edited(cfg).unwrap();
         let panel = hostname(&cfg).unwrap();
         let at_panel: DnsRecord =
             serde_json::from_value(serde_json::json!({"name": panel.as_str(), "type": "A", "value": "203.0.113.9"})).unwrap();
-        let err = add_record(&mut cfg, &at_panel).unwrap_err();
+        let err = add(&cfg, &at_panel).unwrap_err();
         assert!(err.contains("this panel's address"), "{err}");
-        assert!(!cfg.records.contains(&at_panel));
-        assert_eq!(hostname(&cfg), Some(panel));
+        // Only the panel refuses it: posthold.toml may say it.
+        assert_eq!(hostname(&cfg.edited(&ConfigEdit::AddRecord(at_panel)).unwrap()), None);
 
         let elsewhere: DnsRecord =
             serde_json::from_value(serde_json::json!({"name": format!("home.{}", cfg.primary()), "type": "A", "value": "203.0.113.9"}))
                 .unwrap();
-        add_record(&mut cfg, &elsewhere).unwrap();
-        assert!(add_record(&mut cfg, &elsewhere).unwrap_err().contains("already"));
+        let cfg = add(&cfg, &elsewhere).unwrap();
+        assert!(add(&cfg, &elsewhere).unwrap_err().contains("already"));
     }
 
     #[test]
     fn add_domain_refuses_names_posthold_uses() {
-        let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
         let add = |d: &str| Request::AddDomain { domain: Fqdn::try_from(d.to_string()).unwrap() }.refused(&cfg);
         assert_eq!(add("example.dev"), None);
         // A subdomain joins its parent's zone.
@@ -564,7 +582,7 @@ mod tests {
             ("autoconfig.example.com", "Stalwart answers"),
             ("com", "invalid"),
             ("10.0.0.1", "not a domain name"),
-            // admin_email is postmaster@example.net: Config::validate refuses it.
+            // admin_email is postmaster@example.net: Config refuses it.
             ("example.net", "forward to itself"),
         ] {
             let err = match Fqdn::try_from(name.to_string()) {
@@ -574,14 +592,14 @@ mod tests {
             assert!(err.contains(why), "{name}: {err}");
         }
         // A parent of a hosted zone would take that zone over.
-        let mut sub = cfg.clone();
-        sub.domains.push(Fqdn::try_from("shop.example.net".to_string()).unwrap());
-        sub.admin_email = crate::config::Email::try_from("me@elsewhere.test".to_string()).unwrap();
+        let sub = cfg.with(|f| {
+            f.domains.push(Fqdn::try_from("shop.example.net".to_string()).unwrap());
+            f.admin_email = "me@elsewhere.test".to_string().try_into().unwrap();
+        });
         let err = Request::AddDomain { domain: Fqdn::try_from("example.net".to_string()).unwrap() }.refused(&sub).unwrap();
         assert!(err.contains("shop.example.net is hosted already"), "{err}");
 
-        let mut added = cfg.clone();
-        add_domain(&mut added, &Fqdn::try_from("example.dev".to_string()).unwrap()).unwrap();
+        let added = Request::AddDomain { domain: Fqdn::try_from("example.dev".to_string()).unwrap() }.edited(&cfg).unwrap().unwrap();
         assert_eq!(added.domains.last().unwrap().as_str(), "example.dev");
         assert_eq!(added.primary(), cfg.primary());
         let q: Queued = serde_json::from_str(r#"{"user":"a","action":"add_domain","domain":"Example.DEV."}"#).unwrap();
@@ -592,15 +610,24 @@ mod tests {
 
     #[test]
     fn the_only_backup_copy_stays_on() {
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
         let off = Request::SetLocalBackup { on: false };
         assert_eq!(off.refused(&cfg), None);
-        cfg.backup.s3 = None;
+        let cfg = cfg.with(|f| f.backup.s3 = None);
         assert!(off.refused(&cfg).unwrap().contains("only one"));
         assert_eq!(Request::SetLocalBackup { on: true }.refused(&cfg), None);
         assert_eq!(Request::Backup.refused(&cfg), None);
-        cfg.backup.local = false;
+        // By hand it is allowed, and then there is nothing to back up into.
+        let cfg = cfg.edited(&ConfigEdit::LocalBackup(false)).unwrap();
         assert!(Request::Backup.refused(&cfg).unwrap().contains("both copies are off"));
+    }
+
+    #[test]
+    fn a_failed_apply_reads_as_pending() {
+        let text = pending("stalwart: no answer");
+        for part in ["saved in posthold.toml", "stalwart: no answer", "stays pending", "`posthold apply`"] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     #[test]

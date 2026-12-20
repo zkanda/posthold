@@ -11,6 +11,7 @@
 
 use crate::{
     acme, backup,
+    changes::{ApplyReport, Component},
     config::{Config, Fqdn},
     dns::{self, Transport},
     findings::{Fix, Keeper, Level, Managed, Report},
@@ -32,6 +33,7 @@ use registry::schema::{
     },
 };
 use registry::types::{list::List, map::Map};
+#[cfg(test)]
 use serde_json::json;
 use std::net::SocketAddr;
 
@@ -46,38 +48,65 @@ mod zone;
 
 use self::{dns_records::*, host::*, mail::*, sites::*, zone::*};
 pub use self::{
-    dns_records::{Rrset, dns_status},
+    dns_records::{Rrset, dns_status, validate_records},
     host::system_files,
     mail::{dkim_unsigned, stalwart},
     sites::{renew, restart_panel_if_stale, web},
-    zone::{knot, own_records, tsig_secret},
+    zone::{knot, knot_conf, own_records, tsig_secret},
 };
 
-/// One thing `apply` keeps as `posthold.toml` says, and `check` reports on.
-/// Each lives in its own file, its apply and check side by side.
-struct Part {
-    /// Makes it match. `None` when another command keeps it, as `backup setup`
-    /// keeps the backups.
-    apply: Option<fn(&Config) -> Result<()>>,
-    /// Reports where it differs. An `Err` stops the check, and the report
-    /// records why.
-    check: fn(&Config, &Stalwart, &mut Report) -> Result<()>,
+/// Each phase observes its dependencies after the preceding writes have
+/// taken effect. The compiler requires both commands to handle every phase.
+#[derive(Clone, Copy)]
+enum Phase {
+    Host,
+    Zones,
+    Mail,
+    Records,
+    Web,
+    Backups,
 }
 
-/// In the order `apply` runs them: Knot before Stalwart, which publishes
-/// through it; the `[[record]]` tables after Stalwart's records, which they
-/// may not collide with; the websites last, since their certificates come
-/// by DNS.
-const PARTS: [Part; 6] = [
-    Part { apply: Some(system_files), check: host::check },
-    Part { apply: Some(knot), check: zone::check },
-    Part { apply: Some(stalwart), check: mail::check },
-    Part { apply: Some(custom_records), check: dns_records::check },
-    Part { apply: Some(web), check: sites::check },
-    Part { apply: None, check: backups::check },
-];
+impl Phase {
+    const ORDER: [Self; 6] = [Self::Host, Self::Zones, Self::Mail, Self::Records, Self::Web, Self::Backups];
+
+    fn execute(self, cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+        match self {
+            Self::Host => system_files(cfg, report),
+            Self::Zones => knot(cfg, report),
+            Self::Mail => stalwart(cfg, report),
+            Self::Records => custom_records(cfg, report),
+            Self::Web => web(cfg, report),
+            // Backup runs and S3 setup are explicit workflows.
+            Self::Backups => Ok(()),
+        }
+    }
+
+    fn check(self, cfg: &Config, client: &Result<Stalwart>, r: &mut Report) -> Result<()> {
+        let mail = || client.as_ref().map_err(Clone::clone);
+        match self {
+            Self::Host => host::check(cfg, r),
+            Self::Zones => zone::check(cfg, r),
+            Self::Mail => mail::check(cfg, mail()?, r),
+            Self::Records => dns_records::check(cfg, mail()?, r),
+            Self::Web => {
+                sites::check_web(cfg, r);
+                sites::check_panel(cfg, mail()?, r);
+                Ok(())
+            }
+            Self::Backups => backups::check(cfg, r),
+        }
+    }
+}
 
 pub fn apply(cfg: &Config) -> Result<()> {
+    execute(cfg, &mut ApplyReport::echoing())?;
+    println!("apply: done");
+    Ok(())
+}
+
+/// Also used by the root queue, which keeps changes even if a later phase fails.
+pub fn execute(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     // On a server still running `posthold serve`, nginx takes over first. That
     // unit restarts the daemon whenever it stops, and this binary has no `serve`:
     // if a later step failed with the unit still there, the next restart or
@@ -85,14 +114,13 @@ pub fn apply(cfg: &Config) -> Result<()> {
     // already listens behind a PROXY header on its loopback port, where nginx
     // connects.
     if std::path::Path::new(&units::file(units::OLD_SERVE)).exists() {
-        take_over_from_serve(cfg)?;
+        take_over_from_serve(cfg, report)?;
     }
     // The Stalwart this release pins; an upgrade may bring a new one.
     install::stalwart_binary()?;
-    for apply in PARTS.iter().filter_map(|p| p.apply) {
-        apply(cfg)?;
+    for phase in Phase::ORDER {
+        phase.execute(cfg, report)?;
     }
-    println!("apply: done");
     Ok(())
 }
 
@@ -109,7 +137,7 @@ pub fn check(cfg: &Config) -> Result<()> {
 }
 
 /// Every check, into `r`. When one cannot run at all, such as when Stalwart
-/// does not answer, the report keeps what it found and records why it stopped.
+/// does not answer, the report keeps the errors and continues independent checks.
 /// The disk and how the outside sees this server need no Stalwart, so they
 /// run either way: a full disk is a common reason Stalwart stops.
 pub fn check_report(cfg: &Config, mut r: Report) -> Report {
@@ -123,11 +151,16 @@ pub fn check_report(cfg: &Config, mut r: Report) -> Report {
 }
 
 fn run_checks(cfg: &Config, r: &mut Report) -> Result<()> {
-    let s = Stalwart::local()?;
-    for part in &PARTS {
-        (part.check)(cfg, &s, r)?;
+    let client = Stalwart::local();
+    let mut errors = Vec::new();
+    for phase in Phase::ORDER {
+        if let Err(e) = phase.check(cfg, &client, r)
+            && !errors.contains(&e)
+        {
+            errors.push(e);
+        }
     }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 fn join(values: &std::collections::BTreeSet<String>) -> String {

@@ -11,7 +11,7 @@
 use crate::{
     config::Config,
     paths, s3,
-    stalwart::{Stalwart, id, id_str},
+    stalwart::{DomainPatch, Id, Keyword, Mail, Mailbox, MailboxId, NewMessage, Role, Stalwart, StoredMessage},
     system,
 };
 use registry::{
@@ -20,7 +20,6 @@ use registry::{
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -108,9 +107,9 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
     if !missing.is_empty() {
         return Err(format!("add these domains to posthold.toml and run `posthold apply` first: {missing:?}"));
     }
-    let domains = s.get::<Domain>("Domain")?;
-    let domain_id = |d: &str| -> Result<String> {
-        domains.iter().find(|o| o.value.name == d).map(|o| o.id.clone()).ok_or(format!("domain {d} not in Stalwart"))
+    let domains = s.get::<Domain>()?;
+    let domain_id = |d: &str| -> Result<Id<Domain>> {
+        domains.iter().find(|o| o.value.name == d).map(|o| o.id).ok_or(format!("domain {d} not in Stalwart"))
     };
 
     // Plan aliases before users, so alias addresses are created with their user.
@@ -127,8 +126,8 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
     }
 
     // Users.
-    let existing = s.get::<Account>("Account")?;
-    let mut account_ids: BTreeMap<String, String> = BTreeMap::new();
+    let existing = s.get::<Account>()?;
+    let mut account_ids: BTreeMap<String, Id<Account>> = BTreeMap::new();
     // Users this run created: their aliases came with them.
     let mut created: Vec<&str> = Vec::new();
     let mut report = Report::default();
@@ -136,7 +135,7 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
     let is_here = |u: &MiabUser| {
         let (name, dom) = split(&u.email);
         domain_id(dom)
-            .is_ok_and(|did| existing.iter().any(|o| matches!(&o.value, Account::User(a) if a.name == name && id_str(&a.domain_id) == did)))
+            .is_ok_and(|did| existing.iter().any(|o| matches!(&o.value, Account::User(a) if a.name == name && a.domain_id == did.raw())))
     };
     if !users.iter().any(is_here) {
         *done = Migrated::default();
@@ -144,8 +143,8 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
     for u in &users {
         let (name, dom) = split(&u.email);
         let did = domain_id(dom)?;
-        if let Some(o) = existing.iter().find(|o| matches!(&o.value, Account::User(a) if a.name == name && id_str(&a.domain_id) == did)) {
-            account_ids.insert(u.email.clone(), o.id.clone());
+        if let Some(o) = existing.iter().find(|o| matches!(&o.value, Account::User(a) if a.name == name && a.domain_id == did.raw())) {
+            account_ids.insert(u.email.clone(), o.id);
             report.skipped.push(format!("user {} exists", u.email));
             continue;
         }
@@ -165,23 +164,19 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
                 && user == &u.email
             {
                 let (an, ad) = split(src);
-                alias_list.push(EmailAlias { enable: true, name: an.to_string(), domain_id: id(&domain_id(ad)?)?, ..Default::default() });
+                alias_list.push(EmailAlias { enable: true, name: an.to_string(), domain_id: domain_id(ad)?.raw(), ..Default::default() });
             }
         }
         let account = Account::User(UserAccount {
             name: name.to_string(),
-            domain_id: id(&did)?,
+            domain_id: did.raw(),
             credentials,
             aliases: alias_list,
             roles: if u.admin { UserRoles::Admin } else { UserRoles::User },
-            quotas: serde_json::from_value(match u.quota_bytes {
-                Some(b) => json!({ "maxDiskQuota": b }),
-                None => json!({}),
-            })
-            .map_err(|e| e.to_string())?,
+            quotas: u.quota_bytes.into_iter().map(|bytes| (registry::schema::enums::StorageQuota::MaxDiskQuota, bytes)).collect(),
             ..Default::default()
         });
-        let aid = s.create("Account", &account)?;
+        let aid = s.create(&account)?;
         account_ids.insert(u.email.clone(), aid);
         // A new, empty account: an earlier one's record doesn't count.
         done.users.remove(&u.email);
@@ -190,7 +185,7 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
     }
 
     // Aliases that are not plain addresses on a user.
-    let lists = s.get::<MailingList>("MailingList")?;
+    let lists = s.get::<MailingList>()?;
     for (src, plan, senders) in &plans {
         if senders.is_some() {
             report.manual.push(format!("{src}: permitted senders are not migrated"));
@@ -206,7 +201,7 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
                 match domain.and_then(|d| d.value.catch_all_address.as_deref()).filter(|a| !a.is_empty()) {
                     Some(set) => report.skipped.push(format!("{src}: the domain's catch-all is already {set}")),
                     None => {
-                        s.update("Domain", &domain_id(domain_of(src))?, json!({ "catchAllAddress": user }))?;
+                        s.update(domain_id(domain_of(src))?, &DomainPatch::CatchAllAddress(user))?;
                         report.aliases += 1;
                     }
                 }
@@ -215,18 +210,18 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
             AliasPlan::List { recipients } => {
                 let (name, dom) = split(src);
                 let did = domain_id(dom)?;
-                if lists.iter().any(|l| l.value.name == name && id_str(&l.value.domain_id) == did) {
+                if lists.iter().any(|l| l.value.name == name && l.value.domain_id == did.raw()) {
                     report.skipped.push(format!("list {src} exists"));
                     done.aliases.insert(src.clone());
                     continue;
                 }
                 let list = MailingList {
                     name: name.to_string(),
-                    domain_id: id(&did)?,
+                    domain_id: did.raw(),
                     recipients: Map::new(recipients.clone()),
                     ..Default::default()
                 };
-                match s.create("MailingList", &list) {
+                match s.create(&list) {
                     Ok(_) => {
                         report.aliases += 1;
                         done.aliases.insert(src.clone());
@@ -244,8 +239,8 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
         let (name, dom) = split(&u.email);
         let dir = root.join("mail/mailboxes").join(dom).join(name);
         if dir.is_dir() {
-            report.messages +=
-                import_maildir(s, &account_ids[&u.email], &dir, done.users.entry(u.email.clone()).or_default(), &mut report)?;
+            let mail = s.mail(account_ids[&u.email]);
+            report.messages += import_maildir(&mail, &dir, done.users.entry(u.email.clone()).or_default(), &mut report)?;
         }
     }
     let mail_secs = t_mail.elapsed().as_secs_f64();
@@ -389,8 +384,8 @@ fn filters(root: &Path, users: &[&str]) -> Vec<String> {
     out
 }
 
-fn import_maildir(s: &Stalwart, account: &str, dir: &Path, done: &mut UserDone, report: &mut Report) -> Result<usize> {
-    let mut mailboxes = MailboxMap::load(s, account)?;
+fn import_maildir(mail: &Mail, dir: &Path, done: &mut UserDone, report: &mut Report) -> Result<usize> {
+    let mut mailboxes = MailboxMap::load(mail)?;
     // Inbox is the Maildir root; folders are `.A`, `.A.B`, ...
     let mut folders = vec![(dir.to_path_buf(), Vec::<String>::new())];
     for e in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
@@ -411,14 +406,14 @@ fn import_maildir(s: &Stalwart, account: &str, dir: &Path, done: &mut UserDone, 
         // for new mail.
         let mut mailbox = match mailboxes.by_path.get(&parts) {
             None if done.messages.contains_key(&folder) => None,
-            _ => Some(mailboxes.ensure(s, account, &parts)?),
+            _ => Some(mailboxes.ensure(mail, &parts)?),
         };
         let done = done.messages.entry(folder).or_default();
         // What an earlier run imported: a repeat run, after the cutover, adds only
         // mail that reached the old server in between. The mailbox counts too,
         // for a run that was cut off before it kept its record.
         if let Some(mailbox) = &mailbox {
-            done.extend(imported(s, account, mailbox)?);
+            done.extend(mail.messages(mailbox)?.into_iter().map(Seen::from));
         }
         let have = done.clone();
         let mut batch = Vec::new();
@@ -429,36 +424,41 @@ fn import_maildir(s: &Stalwart, account: &str, dir: &Path, done: &mut UserDone, 
                 let bytes = fs::read(&file).map_err(|e| e.to_string())?;
                 let name = e.file_name().to_string_lossy().to_string();
                 let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
-                let seen = Seen::of(&bytes, &rfc3339(mtime));
+                let received_at = rfc3339(mtime);
+                let seen = Seen::of(&bytes, &received_at);
                 if have.contains(&seen) {
                     report.already += 1;
                     continue;
                 }
                 let mailbox = match &mailbox {
                     Some(id) => id,
-                    None => mailbox.insert(mailboxes.ensure(s, account, &parts)?),
+                    None => mailbox.insert(mailboxes.ensure(mail, &parts)?),
                 };
-                let blob = s.upload(account, "message/rfc822", &bytes)?;
-                let mut keywords = serde_json::Map::new();
-                if let Some((_, flags)) = name.rsplit_once(":2,") {
-                    for (c, k) in [('S', "$seen"), ('F', "$flagged"), ('R', "$answered"), ('D', "$draft")] {
-                        if flags.contains(c) {
-                            keywords.insert(k.into(), Value::Bool(true));
-                        }
-                    }
-                }
-                batch.push((
-                    seen,
-                    json!({ "blobId": blob, "mailboxIds": { mailbox: true }, "keywords": keywords, "receivedAt": rfc3339(mtime) }),
-                ));
+                let message = NewMessage {
+                    blob: mail.upload(&bytes)?,
+                    mailbox: mailbox.clone(),
+                    keywords: keywords(&name),
+                    received_at: Some(received_at),
+                };
+                batch.push((seen, message));
                 if batch.len() == 50 {
-                    count += flush(s, account, &mut batch, done, report)?;
+                    count += flush(mail, &mut batch, done, report)?;
                 }
             }
         }
-        count += flush(s, account, &mut batch, done, report)?;
+        count += flush(mail, &mut batch, done, report)?;
     }
     Ok(count)
+}
+
+/// The flags in a Maildir file name, after `:2,`.
+fn keywords(file: &str) -> BTreeSet<Keyword> {
+    let flags = file.rsplit_once(":2,").map_or("", |(_, flags)| flags);
+    [('S', Keyword::Seen), ('F', Keyword::Flagged), ('R', Keyword::Answered), ('D', Keyword::Draft)]
+        .into_iter()
+        .filter(|(flag, _)| flags.contains(*flag))
+        .map(|(_, keyword)| keyword)
+        .collect()
 }
 
 /// How a repeat run recognizes a message it imported before: its
@@ -474,6 +474,15 @@ impl Seen {
         match message_id(message) {
             Some(id) => Seen::MessageId(id),
             None => Seen::Arrival(received_at.to_string(), message.len() as u64),
+        }
+    }
+}
+
+impl From<StoredMessage> for Seen {
+    fn from(m: StoredMessage) -> Seen {
+        match m.message_id.and_then(|ids| ids.into_iter().next()) {
+            Some(id) => Seen::MessageId(id),
+            None => Seen::Arrival(m.received_at, m.size),
         }
     }
 }
@@ -509,75 +518,43 @@ fn message_id(message: &[u8]) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-/// What `mailbox` already holds, as [`Seen`] keys, a page at a time.
-fn imported(s: &Stalwart, account: &str, mailbox: &str) -> Result<BTreeSet<Seen>> {
-    const PAGE: usize = 500;
-    let mut out = BTreeSet::new();
-    for position in (0..).step_by(PAGE) {
-        let resp = s.call(json!([
-            ["Email/query", { "accountId": account, "filter": { "inMailbox": mailbox }, "position": position, "limit": PAGE }, "q"],
-            ["Email/get", {
-                "accountId": account,
-                "#ids": { "resultOf": "q", "name": "Email/query", "path": "/ids" },
-                "properties": ["messageId", "receivedAt", "size"]
-            }, "g"]
-        ]))?;
-        let list = resp.get(1).and_then(|g| g["list"].as_array()).cloned().unwrap_or_default();
-        for e in &list {
-            out.insert(match e["messageId"][0].as_str() {
-                Some(id) => Seen::MessageId(id.to_string()),
-                None => Seen::Arrival(e["receivedAt"].as_str().unwrap_or_default().to_string(), e["size"].as_u64().unwrap_or_default()),
-            });
-        }
-        if list.len() < PAGE {
-            break;
-        }
-    }
-    Ok(out)
-}
-
 /// Imports `batch` and adds what Stalwart took to `done`.
-fn flush(s: &Stalwart, account: &str, batch: &mut Vec<(Seen, Value)>, done: &mut BTreeSet<Seen>, report: &mut Report) -> Result<usize> {
+fn flush(mail: &Mail, batch: &mut Vec<(Seen, NewMessage)>, done: &mut BTreeSet<Seen>, report: &mut Report) -> Result<usize> {
     if batch.is_empty() {
         return Ok(0);
     }
-    let (seen, emails): (Vec<Seen>, Vec<Value>) = std::mem::take(batch).into_iter().unzip();
-    let emails: serde_json::Map<String, Value> = emails.into_iter().enumerate().map(|(i, e)| (format!("m{i}"), e)).collect();
-    let resp = s.call(json!([["Email/import", { "accountId": account, "emails": emails }, "0"]]))?;
-    if let Some(failed) = resp[0]["notCreated"].as_object() {
-        for (k, v) in failed {
-            report.manual.push(format!("message {k} not imported: {v}"));
+    let (seen, messages): (Vec<Seen>, Vec<NewMessage>) = std::mem::take(batch).into_iter().unzip();
+    let mut count = 0;
+    for (i, (seen, outcome)) in seen.into_iter().zip(mail.import(&messages)?).enumerate() {
+        match outcome {
+            Ok(_) => {
+                count += 1;
+                done.insert(seen);
+            }
+            Err(e) => report.manual.push(format!("message m{i} not imported: {e}")),
         }
     }
-    let created = resp[0]["created"].as_object();
-    let count = created.map_or(0, |c| c.len());
-    done.extend(seen.into_iter().enumerate().filter(|(i, _)| created.is_some_and(|c| c.contains_key(&format!("m{i}")))).map(|(_, s)| s));
     Ok(count)
 }
 
 /// Maps Maildir folder paths to Stalwart mailbox ids, creating missing ones.
 struct MailboxMap {
-    by_path: BTreeMap<Vec<String>, String>,
+    by_path: BTreeMap<Vec<String>, MailboxId>,
 }
 
 impl MailboxMap {
-    fn load(s: &Stalwart, account: &str) -> Result<Self> {
-        let resp = s.call(json!([["Mailbox/get", { "accountId": account, "properties": ["name", "role", "parentId"] }, "0"]]))?;
-        let by_path = mailbox_paths(resp[0]["list"].as_array().map_or(&[], Vec::as_slice));
-        Ok(MailboxMap { by_path })
+    fn load(mail: &Mail) -> Result<Self> {
+        Ok(MailboxMap { by_path: mailbox_paths(&mail.mailboxes()?) })
     }
 
-    fn ensure(&mut self, s: &Stalwart, account: &str, parts: &[String]) -> Result<String> {
+    fn ensure(&mut self, mail: &Mail, parts: &[String]) -> Result<MailboxId> {
         if let Some(id) = self.by_path.get(parts) {
             return Ok(id.clone());
         }
-        let parent = if parts.len() > 1 { Some(self.ensure(s, account, &parts[..parts.len() - 1])?) } else { None };
-        let mut create = json!({ "name": parts.last().cloned().unwrap_or_default(), "parentId": parent });
-        if parts == ["Archive"] {
-            create["role"] = json!("archive");
-        }
-        let resp = s.call(json!([["Mailbox/set", { "accountId": account, "create": { "m": create } }, "0"]]))?;
-        let id = resp[0]["created"]["m"]["id"].as_str().ok_or_else(|| format!("mailbox {parts:?}: {}", resp[0]["notCreated"]))?.to_string();
+        let Some((name, above)) = parts.split_last() else { return Err("the account has no inbox".into()) };
+        let parent = if above.is_empty() { None } else { Some(self.ensure(mail, above)?) };
+        let role = (parts == ["Archive"]).then_some(Role::Archive);
+        let id = mail.create_mailbox(name, parent.as_ref(), role).map_err(|e| format!("mailbox {parts:?}: {e}"))?;
         self.by_path.insert(parts.to_vec(), id.clone());
         Ok(id)
     }
@@ -585,31 +562,31 @@ impl MailboxMap {
 
 /// Every mailbox's id by its Maildir path, nested ones included: a repeat
 /// run must find the folders the first one created.
-fn mailbox_paths(list: &[Value]) -> BTreeMap<Vec<String>, String> {
-    fn path(m: &Value, by_id: &BTreeMap<&str, &Value>) -> Option<Vec<String>> {
+fn mailbox_paths(list: &[Mailbox]) -> BTreeMap<Vec<String>, MailboxId> {
+    fn path(m: &Mailbox, by_id: &BTreeMap<&MailboxId, &Mailbox>) -> Option<Vec<String>> {
         // Dovecot's special folders map to Stalwart's roles, not to new names.
-        let special = match m["role"].as_str() {
-            Some("inbox") => return Some(vec![]),
-            Some("sent") => Some("Sent"),
-            Some("drafts") => Some("Drafts"),
-            Some("trash") => Some("Trash"),
-            Some("junk") => Some("Spam"),
-            Some("archive") => Some("Archive"),
-            _ => None,
+        let special = match m.role {
+            Some(Role::Inbox) => return Some(vec![]),
+            Some(Role::Sent) => Some("Sent"),
+            Some(Role::Drafts) => Some("Drafts"),
+            Some(Role::Trash) => Some("Trash"),
+            Some(Role::Junk) => Some("Spam"),
+            Some(Role::Archive) => Some("Archive"),
+            Some(Role::Other) | None => None,
         };
         if let Some(name) = special {
             return Some(vec![name.into()]);
         }
-        let mut parts = match m["parentId"].as_str() {
+        let mut parts = match &m.parent_id {
             None => vec![],
             // A folder inside the inbox has no Maildir path: `.A` is a top-level `A`.
             Some(parent) => path(by_id.get(parent)?, by_id).filter(|p| !p.is_empty())?,
         };
-        parts.push(m["name"].as_str()?.to_string());
+        parts.push(m.name.clone());
         Some(parts)
     }
-    let by_id: BTreeMap<&str, &Value> = list.iter().filter_map(|m| Some((m["id"].as_str()?, m))).collect();
-    by_id.iter().filter_map(|(id, m)| Some((path(m, &by_id)?, id.to_string()))).collect()
+    let by_id: BTreeMap<&MailboxId, &Mailbox> = list.iter().map(|m| (&m.id, m)).collect();
+    by_id.iter().filter_map(|(id, m)| Some((path(m, &by_id)?, (*id).clone()))).collect()
 }
 
 /// A contact or an event in Nextcloud.
@@ -754,7 +731,7 @@ fn import_dav(s: &Stalwart, oc: &Path, done: &mut Migrated, report: &mut Report)
     let tomorrow = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
     let (quiet, login) = s.without_invitations(&rfc3339(Some(tomorrow)))?;
     let result = put_dav(&quiet, &items, done, report);
-    let removed = s.destroy("AppPassword", &login);
+    let removed = s.destroy(login);
     result.and(removed)
 }
 
@@ -838,23 +815,46 @@ mod tests {
 
     #[test]
     fn finds_nested_mailboxes() {
-        let list = [
-            json!({ "id": "a", "name": "Inbox", "role": "inbox", "parentId": null }),
-            json!({ "id": "b", "name": "Sent Items", "role": "sent", "parentId": null }),
-            json!({ "id": "e", "name": "2026", "role": null, "parentId": "f" }),
-            json!({ "id": "f", "name": "Projects", "role": null, "parentId": null }),
-            json!({ "id": "g", "name": "Old", "role": null, "parentId": "b" }),
-            json!({ "id": "h", "name": "Projects", "role": null, "parentId": "a" }),
-        ];
+        let list: Vec<Mailbox> = serde_json::from_str(
+            r#"[
+                { "id": "a", "name": "Inbox", "role": "inbox", "parentId": null },
+                { "id": "b", "name": "Sent Items", "role": "sent", "parentId": null },
+                { "id": "e", "name": "2026", "role": null, "parentId": "f" },
+                { "id": "f", "name": "Projects", "role": null, "parentId": null },
+                { "id": "g", "name": "Old", "role": null, "parentId": "b" },
+                { "id": "h", "name": "Projects", "role": null, "parentId": "a" }
+            ]"#,
+        )
+        .unwrap();
         let paths = mailbox_paths(&list);
-        let id = |p: &[&str]| paths.get(&p.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(String::as_str);
-        assert_eq!(id(&[]), Some("a"));
-        assert_eq!(id(&["Sent"]), Some("b"));
-        assert_eq!(id(&["Projects", "2026"]), Some("e"));
-        assert_eq!(id(&["Sent", "Old"]), Some("g"));
+        let is = |p: &[&str], id: &str| {
+            let path: Vec<String> = p.iter().map(|s| s.to_string()).collect();
+            assert_eq!(paths.get(&path), Some(&MailboxId::try_from(id.to_string()).unwrap()), "{p:?}");
+        };
+        is(&[], "a");
+        is(&["Sent"], "b");
+        is(&["Projects", "2026"], "e");
+        is(&["Sent", "Old"], "g");
         // Not the one inside the inbox.
-        assert_eq!(id(&["Projects"]), Some("f"));
+        is(&["Projects"], "f");
         assert_eq!(paths.len(), 5);
+    }
+
+    #[test]
+    fn flags_become_keywords() {
+        assert_eq!(keywords("1700000000.M1P1.box:2,FS"), [Keyword::Seen, Keyword::Flagged].into());
+        assert_eq!(keywords("1700000000.M1P1.box:2,DRT"), [Keyword::Answered, Keyword::Draft].into());
+        assert!(keywords("1700000000.SFRD.box").is_empty());
+    }
+
+    #[test]
+    fn a_stored_message_is_recognized() {
+        let seen = |wire: &str| Seen::from(serde_json::from_str::<StoredMessage>(wire).unwrap());
+        let at = "2026-12-05T01:38:10Z";
+        let with_id = seen(r#"{ "id": "m", "messageId": ["a@b"], "receivedAt": "2026-12-05T01:38:10Z", "size": 20 }"#);
+        assert_eq!(with_id, Seen::of(b"Message-ID: <a@b>\n\nx", at));
+        let without = seen(r#"{ "id": "m", "messageId": null, "receivedAt": "2026-12-05T01:38:10Z", "size": 13 }"#);
+        assert_eq!(without, Seen::of(b"Subject: s\n\nx", at));
     }
 
     #[test]

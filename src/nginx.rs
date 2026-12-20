@@ -118,11 +118,11 @@ impl NginxConf {
              # Per client address: enough for a household or an office behind one address.\n    \
              limit_conn_zone $binary_remote_addr zone=posthold_stream:10m;\n\n    \
              server {{\n",
-            stalwart = paths::STALWART_HTTPS,
+            stalwart = crate::services::Service::MailHttps.local(),
             logs = paths::NGINX_LOG_DIR,
         );
         // Dead peers are found by TCP keepalive: silent after 60 s, then probed every 15 s.
-        listen(&mut o, 443, " so_keepalive=60s:15s:4");
+        listen(&mut o, crate::services::Service::Https.port(), " so_keepalive=60s:15s:4");
         let _ = write!(
             o,
             "        ssl_preread on;\n        \
@@ -248,9 +248,9 @@ impl NginxConf {
             }
         }
         o.push_str("\n    # Port 80: names this server answers move to https; others get 404.\n    server {\n");
-        listen(&mut o, 80, " default_server");
+        listen(&mut o, crate::services::Service::Http.port(), " default_server");
         o.push_str("        return 404;\n    }\n\n    server {\n");
-        listen(&mut o, 80, "");
+        listen(&mut o, crate::services::Service::Http.port(), "");
         let names: Vec<&str> = self.known.iter().map(Fqdn::as_str).collect();
         let _ = write!(o, "        server_name {};\n        return 308 https://$host$request_uri;\n    }}\n}}\n", names.join(" "));
         o
@@ -273,11 +273,7 @@ mod tests {
     use crate::config::{Config, Fqdn};
 
     fn cfg(hostname: &str, domains: &[&str]) -> Config {
-        let mut c: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
-        c.hostname = Fqdn::try_from(hostname.to_string()).unwrap();
-        c.domains = domains.iter().map(|d| Fqdn::try_from(d.to_string()).unwrap()).collect();
-        c.ipv6 = None;
-        c
+        Config::hosting(hostname, domains).with(|f| f.ipv6 = None)
     }
 
     /// The lines of the `server` block whose `server_name` is `name`.
@@ -354,11 +350,11 @@ mod tests {
 
     #[test]
     fn ipv6_listens_on_both_families() {
-        let mut c = cfg("mail.example.org", &["example.org"]);
+        let c = cfg("mail.example.org", &["example.org"]);
         let v4 = NginxConf::new(&c).render();
         assert!(v4.contains("listen 443 so_keepalive=60s:15s:4;") && v4.contains("listen 80 default_server;"));
         assert!(!v4.contains("[::]"));
-        c.ipv6 = Some(crate::config::PublicIpv6::try_from("2a01:4f8::1".to_string()).unwrap());
+        let c = c.with(|f| f.ipv6 = Some(crate::config::PublicIpv6::try_from("2a01:4f8::1".to_string()).unwrap()));
         let v6 = NginxConf::new(&c).render();
         for want in ["listen [::]:443 so_keepalive=60s:15s:4;", "listen [::]:80 default_server;", "listen [::]:80;"] {
             assert!(v6.lines().any(|l| l.trim() == want), "{want}");

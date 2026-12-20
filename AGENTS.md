@@ -32,7 +32,7 @@ guide in the same PR as the behavior it describes.
   - `NginxConf::render`: `nginx.conf`, the whole file
   - `KnotConf::render`: `knot.conf`
   - `units::Unit::render`: the systemd units Posthold writes
-  - `Knot::read`: Knot's zone text
+  - `Knot::observe` and `Zone::parse`: Knot's zone text
   - `stalwart::id` and `id_str`: Stalwart's registry ids
   - `apply::own_records` (`src/apply/zone.rs`): the records Posthold publishes for itself
   - `stalwart_intended` (`src/apply/dns_records.rs`): the records Stalwart publishes
@@ -46,7 +46,7 @@ guide in the same PR as the behavior it describes.
 
 - **One code path per action.**
   - Every zone change goes through one `Knot::edit` transaction.
-  - Every Stalwart call goes through `stalwart.rs`.
+  - Every Stalwart call goes through `stalwart.rs` and its submodules.
   - Every certificate order goes through `acme.rs`.
   - Everything the panel changes on the server goes through the queue
     (`panel.rs`), which root runs; `posthold panel` itself runs as the
@@ -91,6 +91,9 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/apply.rs`: `apply` and `check`, as loops over the parts in `src/apply/`:
   `host`, `zone` (Knot), `mail` (Stalwart), `dns_records`, `sites`, `backups`
 - `src/config.rs`: `Config`, the typed `posthold.toml`
+- `src/desired.rs`: the zones, nameservers and routes compiled from a validated configuration
+- `src/services.rs`: network endpoints shared by listeners, probes and firewall rules
+- `src/changes.rs`: typed apply events for the CLI and root queue
 - `src/findings.rs`: `check`'s typed results, for the CLI, the nightly mail and the panel
 - `src/report.rs`: `posthold report`, the nightly status mail
 - `src/stalwart.rs`: JMAP registry client over Stalwart's own `registry` crate (tag v1.3.1)

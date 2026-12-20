@@ -1,96 +1,506 @@
 //! Stalwart: listeners, domains, DKIM, outbound routes, the panel's
 //! OAuth client and the mail certificate.
+//!
+//! Each thing has one pure comparison of `posthold.toml` with what the
+//! registry holds. `apply` carries out the changes it returns, and `check`
+//! reports the same ones.
 
 use super::*;
+use crate::{
+    services::Service,
+    stalwart::{
+        ApplicationPatch, BackupTarget, DomainPatch, Id, MailingListPatch, MtaConnectionStrategyPatch, MtaRoutePatch, NetworkListenerPatch,
+        OAuthClientPatch, Obj, Object, differs, wire_name,
+    },
+};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr},
+};
+
+// ---------- domains ----------
+
+/// The TSIG key Stalwart signs its updates to Knot with, by name.
+const KNOT_KEY: &str = "stalwart";
+
+/// Knot, as a DNS server in Stalwart's registry. Bootstrap creates it.
+fn knot_server(servers: &[Obj<DnsServer>]) -> Option<Id<DnsServer>> {
+    servers.iter().find(|o| matches!(&o.value, DnsServer::Tsig(t) if t.key_name == KNOT_KEY)).map(|o| o.id)
+}
+
+/// The records Stalwart publishes for a domain: its own default set without
+/// CAA, which Posthold writes (see [`caa_records`]). `origin` is the zone
+/// they go into when the domain is inside another hosted domain; Stalwart
+/// otherwise uses the domain itself.
+fn wanted_dns(server: Id<DnsServer>, origin: Option<&Fqdn>) -> DnsManagementProperties {
+    let mut p = DnsManagementProperties { dns_server_id: server.raw(), origin: origin.map(|z| z.to_string()), ..Default::default() };
+    p.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Caa);
+    p
+}
+
+/// One way a domain's DNS publication differs from [`wanted_dns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DnsDrift {
+    NotAutomatic,
+    /// Sent to another DNS server than Knot.
+    Server,
+    /// Written into another zone; `None` is the domain's own.
+    Origin(Option<String>),
+    /// Record types Posthold has Stalwart publish, and it does not.
+    Unpublished(Vec<String>),
+    /// Record types that are not Stalwart's to publish.
+    Extra(Vec<String>),
+}
+
+impl fmt::Display for DnsDrift {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DnsDrift::NotAutomatic => f.write_str("its DNS records are not published automatically"),
+            DnsDrift::Server => f.write_str("its DNS records go to another server than Knot"),
+            DnsDrift::Origin(Some(zone)) => write!(f, "its DNS records go into the {zone} zone"),
+            DnsDrift::Origin(None) => f.write_str("its DNS records go into a zone of its own"),
+            DnsDrift::Unpublished(types) => write!(f, "record types not published: {}", types.join(", ")),
+            DnsDrift::Extra(types) => write!(f, "record types published that should not be: {}", types.join(", ")),
+        }
+    }
+}
+
+fn dns_drift(have: &DnsManagement, want: &DnsManagementProperties) -> Vec<DnsDrift> {
+    let DnsManagement::Automatic(have) = have else { return vec![DnsDrift::NotAutomatic] };
+    let mut drift = Vec::new();
+    if have.dns_server_id != want.dns_server_id {
+        drift.push(DnsDrift::Server);
+    }
+    if have.origin != want.origin {
+        drift.push(DnsDrift::Origin(have.origin.clone()));
+    }
+    let only_in = |a: &DnsManagementProperties, b: &DnsManagementProperties| -> Vec<String> {
+        a.publish_records.iter().filter(|r| !b.publish_records.contains(r)).map(wire_name).collect()
+    };
+    let (unpublished, extra) = (only_in(want, have), only_in(have, want));
+    if !unpublished.is_empty() {
+        drift.push(DnsDrift::Unpublished(unpublished));
+    }
+    if !extra.is_empty() {
+        drift.push(DnsDrift::Extra(extra));
+    }
+    drift
+}
+
+/// What a hosted domain still needs in Stalwart.
+#[derive(Debug, PartialEq, Eq)]
+enum DomainChange {
+    Create,
+    Publish(Id<Domain>, Vec<DnsDrift>),
+}
+
+/// A domain in `posthold.toml`, and how Stalwart should keep it.
+struct DomainPlan<'a> {
+    name: &'a Fqdn,
+    /// The hosted zone its records go into, when that is not its own.
+    origin: Option<&'a Fqdn>,
+    dns: DnsManagementProperties,
+    change: Option<DomainChange>,
+}
+
+/// Every domain in `posthold.toml`, in its order.
+fn domain_plans<'a>(cfg: &'a Config, server: Id<DnsServer>, domains: &[Obj<Domain>]) -> Vec<DomainPlan<'a>> {
+    cfg.domains
+        .iter()
+        .map(|name| {
+            let origin = cfg.zone_of(name).filter(|z| *z != name);
+            let dns = wanted_dns(server, origin);
+            let change = match find_domain(domains, name) {
+                None => Some(DomainChange::Create),
+                Some(d) => match dns_drift(&d.value.dns_management, &dns) {
+                    drift if drift.is_empty() => None,
+                    drift => Some(DomainChange::Publish(d.id, drift)),
+                },
+            };
+            DomainPlan { name, origin, dns, change }
+        })
+        .collect()
+}
+
+fn find_domain<'a>(domains: &'a [Obj<Domain>], name: &Fqdn) -> Option<&'a Obj<Domain>> {
+    domains.iter().find(|d| d.value.name == name.as_str())
+}
+
+/// Domains Stalwart has that `posthold.toml` does not list. Posthold never
+/// removes one: its accounts and their mail would go with it.
+fn retained_domains<'a>(cfg: &Config, domains: &'a [Obj<Domain>]) -> Vec<&'a str> {
+    domains.iter().map(|d| d.value.name.as_str()).filter(|n| !cfg.domains.iter().any(|c| c.as_str() == *n)).collect()
+}
+
+fn apply_domain(s: &Stalwart, plan: DomainPlan, report: &mut ApplyReport) -> Result<()> {
+    let DomainPlan { name, origin, dns, change } = plan;
+    let dns_management = DnsManagement::Automatic(dns);
+    match change {
+        None => {}
+        Some(DomainChange::Create) => {
+            let id = s.create(&Domain { name: name.to_string(), dns_management, ..Default::default() })?;
+            report.changed(Component::Stalwart, format!("created domain {name} ({id})"));
+        }
+        Some(DomainChange::Publish(id, _)) => {
+            s.update(id, &DomainPatch::DnsManagement(&dns_management))?;
+            match origin {
+                Some(zone) => report
+                    .changed(Component::Stalwart, format!("{name}: DNS records published in the {zone} zone via Knot; CAA is Posthold's")),
+                None => {
+                    report.changed(Component::Stalwart, format!("{name}: DNS records published automatically via Knot; CAA is Posthold's"))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_domains(cfg: &Config, o: &Observed, r: &mut Report) {
+    match knot_server(&o.servers) {
+        None => {
+            r.check(false, "stalwart", "no DNS server entry for Knot, so no mail records are published").help(
+                "Stalwart does not know the nameserver",
+                "It can't publish or update any domain's mail records. Install creates the entry; `posthold apply` stops until it is there.",
+            );
+        }
+        Some(server) => {
+            for plan in domain_plans(cfg, server, &o.domains) {
+                let name = plan.name;
+                match plan.change {
+                    None => {
+                        r.check(
+                            true,
+                            "stalwart",
+                            format!("{name}: DNS records published in the {} zone via Knot", plan.origin.unwrap_or(name)),
+                        );
+                    }
+                    Some(DomainChange::Create) => {
+                        r.check(false, "stalwart", format!("{name} is in posthold.toml but not in Stalwart; `posthold apply` adds it"))
+                            .help(format!("{name} gets no mail"), "Stalwart does not know the domain, so it refuses mail for it.")
+                            .fix(Fix::run("posthold apply"));
+                    }
+                    Some(DomainChange::Publish(_, drift)) => {
+                        let drift: Vec<String> = drift.iter().map(DnsDrift::to_string).collect();
+                        r.check(false, "stalwart", format!("{name}: {}; `posthold apply` corrects it", drift.join("; ")))
+                            .help(
+                                format!("{name}'s mail records are not kept as Posthold sets them"),
+                                "Stalwart updates them in DNS when they change, such as a new signing key. Until this is corrected, they may be missing or go out of date.",
+                            )
+                            .fix(Fix::run("posthold apply"));
+                    }
+                }
+            }
+        }
+    }
+    for name in retained_domains(cfg, &o.domains) {
+        r.push(Level::Info, "stalwart", format!("{name} is not in posthold.toml; Stalwart keeps the domain, its accounts and their mail"));
+    }
+}
+
+// ---------- DKIM ----------
+
+/// A DKIM key: (selector, stage).
+type DkimKey = (String, DkimRotationStage);
+
+/// Each hosted domain's DKIM keys: none for a domain Stalwart does not have.
+fn dkim_keys(cfg: &Config, domains: &[Obj<Domain>], keys: &[Obj<DkimSignature>]) -> Vec<(Fqdn, Vec<DkimKey>)> {
+    let keys_of = |domain: &Obj<Domain>| -> Vec<DkimKey> {
+        let domain_id = domain.id.to_string();
+        keys.iter()
+            .filter_map(|key| {
+                let (id, selector, stage) = match &key.value {
+                    DkimSignature::Dkim1Ed25519Sha256(k) | DkimSignature::Dkim1RsaSha256(k) => (&k.domain_id, &k.selector, k.stage),
+                    DkimSignature::Dkim2Ed25519Sha256(k) | DkimSignature::Dkim2RsaSha256(k) | DkimSignature::Dkim2MlDsa44(k) => {
+                        (&k.domain_id, &k.selector, k.stage)
+                    }
+                };
+                (wire_name(id) == domain_id).then(|| (selector.clone(), stage))
+            })
+            .collect()
+    };
+    cfg.domains.iter().map(|zone| (zone.clone(), find_domain(domains, zone).map(keys_of).unwrap_or_default())).collect()
+}
+
+/// Whether a domain's outbound mail is signed.
+#[derive(Debug, PartialEq, Eq)]
+enum Signing {
+    Active,
+    /// Not yet: Stalwart activates a key once it sees its record in DNS.
+    Pending,
+    /// No key that is or will be in use.
+    Missing,
+}
+
+fn signing(keys: &[DkimKey]) -> Signing {
+    let any = |stage: DkimRotationStage| keys.iter().any(|(_, s)| *s == stage);
+    if any(DkimRotationStage::Active) {
+        Signing::Active
+    } else if any(DkimRotationStage::Pending) {
+        Signing::Pending
+    } else {
+        Signing::Missing
+    }
+}
+
+/// `true` while some hosted domain has no active DKIM key: its mail goes out unsigned.
+pub fn dkim_unsigned(cfg: &Config, s: &Stalwart) -> Result<bool> {
+    let keys = dkim_keys(cfg, &s.get::<Domain>()?, &s.get::<DkimSignature>()?);
+    Ok(keys.iter().any(|(_, keys)| signing(keys) != Signing::Active))
+}
+
+/// Until a key is active, outbound mail is unsigned. Stalwart makes the keys
+/// and activates each once it sees its DNS record through its resolver.
+fn check_dkim(cfg: &Config, o: &Observed, r: &mut Report) {
+    for (zone, keys) in dkim_keys(cfg, &o.domains, &o.dkim) {
+        // A domain that is not there is a finding of its own.
+        if find_domain(&o.domains, &zone).is_none() {
+            continue;
+        }
+        for (selector, stage) in &keys {
+            match stage {
+                DkimRotationStage::Active => {
+                    r.check(true, "dkim", format!("{zone}: key {selector} active"));
+                }
+                DkimRotationStage::Pending => {
+                    r.push(
+                        Level::Wait,
+                        "dkim",
+                        format!("{zone}: key {selector} pending; mail from {zone} is unsigned until a key is active"),
+                    )
+                    .help(
+                        format!("{zone}'s signing key is pending"),
+                        format!("Mail from {zone} goes out unsigned until Stalwart sees the key in DNS and turns it on."),
+                    );
+                }
+                DkimRotationStage::Retiring | DkimRotationStage::Retired => {}
+            }
+        }
+        if signing(&keys) == Signing::Missing {
+            r.check(false, "dkim", format!("{zone} has no active or pending key; see `journalctl -u stalwart`"))
+                .help(
+                    format!("{zone} has no signing key"),
+                    format!("Mail from {zone} goes out unsigned and is more likely to land in spam. Stalwart makes the keys itself; its log may say why there is none."),
+                )
+                .fix(Fix::run("journalctl -u stalwart"));
+        }
+    }
+}
+
+// ---------- postmaster@ ----------
+
+const POSTMASTER: &str = "postmaster";
+
+fn postmaster_recipients(cfg: &Config) -> Map<String> {
+    Map::new(vec![cfg.admin_email.to_string()])
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PostmasterChange {
+    Create(Id<Domain>),
+    Forward(Id<MailingList>),
+}
+
+/// postmaster@ each hosted domain Stalwart has, with what it still needs:
+/// required by RFC 5321, and where DMARC, TLS-RPT and CAA reports go. A list
+/// forwarding to admin_email, and to no one else. Stalwart 1.3.1 does not
+/// rewrite the envelope sender (no SRS), so forwarded mail fails SPF at the
+/// admin's mailbox and arrives only if its sender signed it with DKIM.
+fn postmasters<'a>(cfg: &'a Config, domains: &[Obj<Domain>], lists: &[Obj<MailingList>]) -> Vec<(&'a Fqdn, Option<PostmasterChange>)> {
+    let want = postmaster_recipients(cfg);
+    cfg.domains
+        .iter()
+        .filter_map(|zone| {
+            let domain = find_domain(domains, zone)?.id;
+            let change = match lists.iter().find(|l| l.value.name == POSTMASTER && l.value.domain_id == domain.raw()) {
+                None => Some(PostmasterChange::Create(domain)),
+                Some(l) if differs(&l.value, &MailingListPatch::Recipients(&want)) => Some(PostmasterChange::Forward(l.id)),
+                Some(_) => None,
+            };
+            Some((zone, change))
+        })
+        .collect()
+}
+
+fn apply_postmasters(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], report: &mut ApplyReport) -> Result<()> {
+    for (zone, change) in postmasters(cfg, domains, &s.get::<MailingList>()?) {
+        let recipients = postmaster_recipients(cfg);
+        match change {
+            None => continue,
+            Some(PostmasterChange::Create(domain)) => {
+                s.create(&MailingList { name: POSTMASTER.into(), domain_id: domain.raw(), recipients, ..Default::default() })?;
+            }
+            Some(PostmasterChange::Forward(list)) => s.update(list, &MailingListPatch::Recipients(&recipients))?,
+        }
+        report.changed(Component::Stalwart, format!("postmaster@{zone} forwards to {}", cfg.admin_email));
+    }
+    Ok(())
+}
+
+fn check_postmasters(cfg: &Config, o: &Observed, r: &mut Report) {
+    for (zone, change) in postmasters(cfg, &o.domains, &o.lists) {
+        let to = &cfg.admin_email;
+        let line = match change {
+            None => format!("postmaster@{zone} forwards to {to}"),
+            Some(_) => format!("postmaster@{zone} does not forward to {to} alone; `posthold apply` sets it"),
+        };
+        r.check(change.is_none(), "stalwart", line)
+            .help(
+                format!("postmaster@{zone} is not forwarded as Posthold sets it"),
+                format!("Reports about {zone}'s mail are sent there; they should reach {to}, and no one else."),
+            )
+            .fix(Fix::run("posthold apply"));
+    }
+}
+
+// ---------- listeners ----------
 
 /// One Stalwart listener Posthold keeps.
-pub(super) struct Listener {
+#[derive(Debug, PartialEq)]
+struct Listener {
     name: &'static str,
     protocol: NetworkListenerProtocol,
-    bind: &'static str,
+    bind: SocketAddr,
     /// Where PROXY headers are accepted from: nginx, on loopback.
-    proxy_from: Option<&'static str>,
+    proxy_from: Option<IpAddr>,
+}
+
+impl Listener {
+    /// What `apply` writes to it: its protocol, bind and the networks it
+    /// takes PROXY headers from.
+    fn patch(&self) -> NetworkListenerPatch {
+        NetworkListenerPatch::new(self.protocol, self.bind, self.proxy_from)
+    }
 }
 
 /// The listeners Posthold allows, by name. All others are removed.
 /// Posthold itself talks to Stalwart over the loopback-only HTTP listener.
 /// HTTPS is behind nginx, which owns port 443.
-pub(super) const LISTENERS: [Listener; 5] = [
-    Listener { name: "smtp", protocol: NetworkListenerProtocol::Smtp, bind: "[::]:25", proxy_from: None },
-    Listener { name: "submissions", protocol: NetworkListenerProtocol::Smtp, bind: "[::]:465", proxy_from: None },
-    Listener { name: "imaps", protocol: NetworkListenerProtocol::Imap, bind: "[::]:993", proxy_from: None },
-    Listener { name: "https", protocol: NetworkListenerProtocol::Http, bind: paths::STALWART_HTTPS, proxy_from: Some("127.0.0.1") },
-    Listener { name: "http", protocol: NetworkListenerProtocol::Http, bind: "127.0.0.1:8080", proxy_from: None },
+static LISTENERS: [Listener; 5] = [
+    Listener { name: "smtp", protocol: NetworkListenerProtocol::Smtp, bind: Service::Smtp.mail_bind(), proxy_from: None },
+    Listener { name: "submissions", protocol: NetworkListenerProtocol::Smtp, bind: Service::Submission.mail_bind(), proxy_from: None },
+    Listener { name: "imaps", protocol: NetworkListenerProtocol::Imap, bind: Service::Imaps.mail_bind(), proxy_from: None },
+    Listener {
+        name: "https",
+        protocol: NetworkListenerProtocol::Http,
+        bind: Service::MailHttps.mail_bind(),
+        proxy_from: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    },
+    Listener { name: "http", protocol: NetworkListenerProtocol::Http, bind: Service::Registry.mail_bind(), proxy_from: None },
 ];
 
-/// Fields behind Stalwart's `enterprise` feature (Stalwart Enterprise License).
-/// The release binary has them; Posthold builds without that feature, so it
-/// leaves them at their defaults and never writes them.
-pub(super) const ENTERPRISE_FIELDS: [&str; 3] = ["memberTenantId", "directoryId", "allowScimProvisioning"];
-
-/// What `apply` writes to a listener Posthold keeps: its protocol, bind and
-/// the networks it takes PROXY headers from.
-pub(super) fn listener_patch(want: &Listener) -> serde_json::Value {
-    let addr: SocketAddr = want.bind.parse().expect("valid address");
-    let proxy = want.proxy_from.map_or(json!({}), |ip| json!({ ip: true }));
-    json!({ "protocol": want.protocol, "bind": { addr.to_string(): true }, "overrideProxyTrustedNetworks": proxy })
+#[derive(Debug, PartialEq)]
+enum ListenerChange<'a> {
+    /// Not Posthold's.
+    Remove { id: Id<NetworkListener>, name: &'a str, protocol: NetworkListenerProtocol },
+    /// Posthold's, bound or set up otherwise.
+    Set { id: Id<NetworkListener>, want: &'static Listener, protocol: bool, bind: bool },
 }
 
-/// Whether a listener is as Posthold keeps it: [`listener_patch`] would change nothing.
-pub(super) fn listener_matches(want: &Listener, have: &NetworkListener) -> bool {
-    let (Ok(have), serde_json::Value::Object(patch)) = (serde_json::to_value(have), listener_patch(want)) else { return false };
-    patch.iter().all(|(k, v)| have.get(k) == Some(v))
-}
-
-/// How Stalwart's listeners differ from [`LISTENERS`], by name.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct ListenerDrift {
-    /// Not Posthold's: `apply` removes them.
-    extra: Vec<String>,
-    /// Posthold's, bound or set up otherwise: `apply` rebinds them.
-    changed: Vec<String>,
+/// How Stalwart's listeners differ from [`LISTENERS`].
+#[derive(Debug, Default, PartialEq)]
+struct ListenerDrift<'a> {
+    changes: Vec<ListenerChange<'a>>,
     /// Posthold's, but gone: `apply` does not create listeners.
     missing: Vec<&'static str>,
 }
 
-impl ListenerDrift {
-    fn is_empty(&self) -> bool {
-        *self == ListenerDrift::default()
-    }
+fn listener_drift(have: &[Obj<NetworkListener>]) -> ListenerDrift<'_> {
+    let changes = have
+        .iter()
+        .filter_map(|l| match LISTENERS.iter().find(|want| want.name == l.value.name) {
+            None => Some(ListenerChange::Remove { id: l.id, name: &l.value.name, protocol: l.value.protocol }),
+            Some(want) => {
+                let protocol = l.value.protocol != want.protocol;
+                let bind = differs(&NetworkListener { protocol: want.protocol, ..l.value.clone() }, &want.patch());
+                (protocol || bind).then_some(ListenerChange::Set { id: l.id, want, protocol, bind })
+            }
+        })
+        .collect();
+    let missing = LISTENERS.iter().map(|w| w.name).filter(|n| !have.iter().any(|l| l.value.name == *n)).collect();
+    ListenerDrift { changes, missing }
 }
 
-pub(super) fn listener_drift(have: &[NetworkListener]) -> ListenerDrift {
-    let mut drift = ListenerDrift::default();
-    for l in have {
-        match LISTENERS.iter().find(|want| want.name == l.name) {
-            None => drift.extra.push(l.name.clone()),
-            Some(want) if !listener_matches(want, l) => drift.changed.push(l.name.clone()),
-            Some(_) => {}
+/// Exactly the five Posthold allows.
+fn apply_listeners(s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
+    let have = s.get::<NetworkListener>()?;
+    for change in listener_drift(&have).changes {
+        needs_restart()?;
+        match change {
+            ListenerChange::Remove { id, name, protocol } => {
+                s.destroy(id)?;
+                report.changed(Component::Stalwart, format!("removed listener {name} ({protocol:?})"));
+            }
+            ListenerChange::Set { id, want, protocol, bind } => {
+                s.update(id, &want.patch())?;
+                let Listener { name, bind: addr, .. } = want;
+                if protocol {
+                    report.changed(Component::Stalwart, format!("listener {name} speaks {} again", wire_name(&want.protocol)));
+                }
+                // Bind or PROXY networks changed too, not only the protocol.
+                match want.proxy_from {
+                    _ if !bind => {}
+                    Some(ip) => report
+                        .changed(Component::Stalwart, format!("listener {name} bound to {addr}, behind nginx (PROXY headers from {ip})")),
+                    None => report.changed(Component::Stalwart, format!("listener {name} bound to {addr}")),
+                }
+            }
         }
     }
-    drift.missing = LISTENERS.iter().map(|w| w.name).filter(|n| !have.iter().any(|l| l.name == *n)).collect();
-    drift
+    Ok(())
 }
 
-/// The MX routes that try other address families than `want`.
-pub(super) fn routes_off(routes: &[MtaRoute], want: MtaIpStrategy) -> Vec<&str> {
-    routes
-        .iter()
-        .filter_map(|r| match r {
-            MtaRoute::Mx(mx) if mx.ip_lookup_strategy != want => Some(mx.name.as_str()),
-            _ => None,
-        })
-        .collect()
+fn check_listeners(o: &Observed, r: &mut Report) {
+    let drift = listener_drift(&o.listeners);
+    let (mut extra, mut rebound) = (Vec::new(), Vec::new());
+    for change in &drift.changes {
+        match change {
+            ListenerChange::Remove { name, .. } => extra.push(*name),
+            ListenerChange::Set { want, .. } => rebound.push(want.name),
+        }
+    }
+    let off: Vec<String> = [("extra", &extra), ("rebound", &rebound), ("missing", &drift.missing)]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(what, names)| format!("{what}: {}", names.join(", ")))
+        .collect();
+    let line = if off.is_empty() {
+        format!("listens only on {}, as Posthold binds them", LISTENERS.iter().map(|l| l.name).collect::<Vec<_>>().join(", "))
+    } else {
+        format!("listeners differ ({})", off.join("; "))
+    };
+    let added = r.check(off.is_empty(), "stalwart", line);
+    if drift.missing.is_empty() {
+        added
+            .help(
+                "Stalwart listens other than Posthold sets",
+                "A listener was added or rebound outside Posthold. `posthold apply` removes or rebinds it and restarts Stalwart.",
+            )
+            .fix(Fix::run("posthold apply"));
+    } else {
+        added.help(
+            "One of Stalwart's listeners is gone",
+            "Mail clients or other servers can't reach that service. `posthold apply` does not create listeners: add it back in Stalwart's web UI, with the name shown.",
+        );
+    }
 }
 
-pub(super) const WEBMAIL_PREFIX: &str = "/webmail";
+/// Records that Stalwart must restart for the change about to be made: it
+/// reads listeners, routes and advertised services only when it starts. On
+/// record first, so a run that stops in between leaves the restart to the next.
+fn needs_restart() -> Result<()> {
+    units::will_need([units::Activation::Restart(units::STALWART.into())])
+}
+
+// ---------- outbound mail ----------
 
 /// The connection strategy Stalwart's outbound strategy names by default.
-pub(super) const CONNECTION_STRATEGY: &str = "default";
+const CONNECTION_STRATEGY: &str = "default";
 
 /// How Stalwart sends: which address families its MX route tries, and the
 /// source addresses of its connection strategy. With `ipv6`, IPv4 first, then
 /// IPv6 from that address, whose PTR and AAAA records match the hostname.
+/// Without it, IPv4 only: Posthold then publishes no AAAA record, and Gmail
+/// refuses IPv6 mail from an address without one.
 /// IPv4 is never bound: `ipv4` may be a provider's NAT address, not on the host.
 pub(super) fn outbound(cfg: &Config) -> (MtaIpStrategy, List<MtaConnectionIpHost>) {
     match cfg.ipv6 {
@@ -102,137 +512,201 @@ pub(super) fn outbound(cfg: &Config) -> (MtaIpStrategy, List<MtaConnectionIpHost
     }
 }
 
-/// Whether an Application is the webmail: the one served at [`WEBMAIL_PREFIX`].
-pub(super) fn is_webmail(app: &Application) -> bool {
-    serde_json::to_value(&app.url_prefix).ok().is_some_and(|p| p.get(WEBMAIL_PREFIX).is_some())
-}
-
-/// Whether the webmail is on, from the checked copy of the pinned release.
-pub(super) fn webmail_current(app: &Application) -> bool {
-    app.enable && app.resource_url == release::bulwark_resource()
-}
-
-/// Where Stalwart's own backup task writes, from `DataRetention`.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum OwnBackup {
-    /// As `apply` leaves it.
-    Off,
-    /// Posthold's staging directory: set while `posthold backup` runs.
-    Staging,
-    /// Anywhere else.
-    Other,
+enum OutboundChange<'a> {
+    /// An MX route, by name, tries other address families.
+    Route(Id<MtaRoute>, &'a str),
+    /// Mail leaves from other addresses.
+    Source(Id<MtaConnectionStrategy>),
 }
 
-pub(super) fn own_backup(retention: &serde_json::Value) -> OwnBackup {
-    let target = &retention["backupTarget"];
-    match target["@type"].as_str() {
-        Some("Disabled") => OwnBackup::Off,
-        Some("FileSystem") if target["path"] == paths::STAGED_STALWART => OwnBackup::Staging,
-        _ => OwnBackup::Other,
-    }
+fn outbound_changes<'a>(cfg: &Config, routes: &'a [Obj<MtaRoute>], strategies: &[Obj<MtaConnectionStrategy>]) -> Vec<OutboundChange<'a>> {
+    let (families, local_ips) = outbound(cfg);
+    let routes = routes.iter().filter_map(|r| match &r.value {
+        MtaRoute::Mx(mx) if differs(&r.value, &MtaRoutePatch::IpLookupStrategy(&families)) => {
+            Some(OutboundChange::Route(r.id, mx.name.as_str()))
+        }
+        _ => None,
+    });
+    let sources = strategies
+        .iter()
+        .filter(|c| c.value.name == CONNECTION_STRATEGY && differs(&c.value, &MtaConnectionStrategyPatch::LocalIps(&local_ips)))
+        .map(|c| OutboundChange::Source(c.id));
+    routes.chain(sources).collect()
 }
 
-pub(super) const POSTMASTER: &str = "postmaster";
-
-/// Services Stalwart advertises (SRV records, autoconfig) that Posthold does not
-/// serve: their listeners are removed and the firewall drops their ports.
-pub(super) const UNSERVED: [ServiceProtocol; 2] = [ServiceProtocol::Pop3, ServiceProtocol::Managesieve];
-
-/// A listener protocol as Stalwart names it, such as `smtp`.
-pub(super) fn listener_protocol(p: NetworkListenerProtocol) -> String {
-    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
-}
-
-pub(super) fn service_name(p: ServiceProtocol) -> String {
-    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
-}
-
-/// Advertised services Posthold does not serve.
-pub(super) fn unserved_services(s: &Stalwart) -> Result<Vec<String>> {
-    let settings = s.singleton("SystemSettings", &["services"])?;
-    Ok(UNSERVED.iter().map(|p| service_name(*p)).filter(|n| settings["services"].get(n).is_some()).collect())
-}
-
-/// A DKIM key: (selector, stage).
-pub(super) type DkimKey = (String, DkimRotationStage);
-
-/// Each hosted domain's DKIM keys.
-pub(super) fn dkim_keys(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<DkimKey>)>> {
-    let domains = s.get::<Domain>("Domain")?;
-    let keys = s.get::<DkimSignature>("DkimSignature")?;
-    let mut out = Vec::new();
-    for zone in &cfg.domains {
-        let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
-        let domain_id = json!(domain.id);
-        let mut mine = Vec::new();
-        for key in &keys {
-            let (id, selector, stage) = match &key.value {
-                DkimSignature::Dkim1Ed25519Sha256(k) | DkimSignature::Dkim1RsaSha256(k) => (&k.domain_id, &k.selector, k.stage),
-                DkimSignature::Dkim2Ed25519Sha256(k) | DkimSignature::Dkim2RsaSha256(k) | DkimSignature::Dkim2MlDsa44(k) => {
-                    (&k.domain_id, &k.selector, k.stage)
+fn apply_outbound(cfg: &Config, s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
+    let (families, local_ips) = outbound(cfg);
+    let (routes, strategies) = (s.get::<MtaRoute>()?, s.get::<MtaConnectionStrategy>()?);
+    for change in outbound_changes(cfg, &routes, &strategies) {
+        needs_restart()?;
+        match change {
+            OutboundChange::Route(id, name) => {
+                s.update(id, &MtaRoutePatch::IpLookupStrategy(&families))?;
+                match cfg.ipv6 {
+                    Some(_) => report.changed(Component::Stalwart, format!("route {name} delivers over IPv4, then IPv6")),
+                    None => report.changed(Component::Stalwart, format!("route {name} delivers over IPv4 only")),
                 }
-            };
-            if serde_json::to_value(id).ok() == Some(domain_id.clone()) {
-                mine.push((selector.clone(), stage));
+            }
+            OutboundChange::Source(id) => {
+                s.update(id, &MtaConnectionStrategyPatch::LocalIps(&local_ips))?;
+                match cfg.ipv6 {
+                    Some(ip) => report.changed(Component::Stalwart, format!("mail over IPv6 leaves from {ip}")),
+                    None => report.changed(Component::Stalwart, "mail leaves from the addresses the system picks".to_string()),
+                }
             }
         }
-        out.push((zone.clone(), mine));
     }
-    Ok(out)
+    Ok(())
 }
 
-/// `true` while some hosted domain has no active DKIM key: its mail goes out unsigned.
-pub fn dkim_unsigned(cfg: &Config, s: &Stalwart) -> Result<bool> {
-    Ok(dkim_keys(cfg, s)?.iter().any(|(_, keys)| !keys.iter().any(|(_, st)| *st == DkimRotationStage::Active)))
-}
-
-/// The records Stalwart publishes for a domain: its own default set without
-/// CAA, which Posthold writes (see [`caa_records`]). `origin` is the zone
-/// they go into when the domain is inside another hosted domain; Stalwart
-/// otherwise uses the domain itself.
-pub(super) fn wanted_dns(dns_server_id: registry::schema::prelude::Id, origin: Option<&Fqdn>) -> DnsManagement {
-    let mut p = DnsManagementProperties { dns_server_id, origin: origin.map(|z| z.to_string()), ..Default::default() };
-    p.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Caa);
-    DnsManagement::Automatic(p)
-}
-
-pub(super) fn same_dns(have: &DnsManagement, want: &DnsManagement) -> bool {
-    match (have, want) {
-        (DnsManagement::Automatic(h), DnsManagement::Automatic(w)) => {
-            h.dns_server_id == w.dns_server_id
-                && h.origin == w.origin
-                && h.publish_records.len() == w.publish_records.len()
-                && w.publish_records.iter().all(|r| h.publish_records.contains(r))
+/// How Stalwart sends: the route and source address `outbound` implies and,
+/// with `ipv6`, that the address is on this host and its PTR names the
+/// hostname. Gmail refuses IPv6 mail from an address without one.
+fn check_outbound(cfg: &Config, o: &Observed, r: &mut Report) {
+    let ok = outbound_changes(cfg, &o.routes, &o.strategies).is_empty();
+    let what = match cfg.ipv6 {
+        Some(ip) => format!("mail goes out over IPv4, then IPv6 from {ip}"),
+        None => "mail goes out over IPv4 only".to_string(),
+    };
+    r.check(ok, "stalwart", format!("{what}{}", if ok { "" } else { "; `posthold apply` sets it" }))
+        .help(
+            "Stalwart sends mail another way than posthold.toml says",
+            "Mail sent over an address without matching DNS records is refused by Gmail and others.",
+        )
+        .fix(Fix::run("posthold apply"));
+    let Some(ip) = cfg.ipv6 else { return };
+    let host = &cfg.hostname;
+    let on_host = std::net::UdpSocket::bind((ip.addr(), 0)).is_ok();
+    let where_ = if on_host { "is on this host" } else { "is on no network interface here; correct ipv6 in posthold.toml" };
+    r.check(on_host, "system", format!("{ip} {where_}"))
+        .help(
+            format!("{ip} is not on this server"),
+            "posthold.toml sets it as the IPv6 address, but no network interface has it, so mail and DNS over IPv6 fail. Correct ipv6 in posthold.toml, or remove it, then run `posthold apply`.",
+        );
+    let fix = format!("Ask your hosting provider to set the reverse DNS of {ip} to {host}.");
+    match dns::ptr(IpAddr::V6(ip.addr())) {
+        Ok(names) if names.iter().any(|n| n == host.as_str()) => {
+            r.check(true, "dns", format!("reverse DNS of {ip} is {host}"));
         }
-        _ => false,
+        Ok(names) => {
+            let found = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            r.check(false, "dns", format!("reverse DNS of {ip} is {found}, not {host}; set it at your hosting provider")).help(
+                format!("{ip} has no reverse DNS for {host}"),
+                format!("Gmail refuses mail sent over IPv6 from an address without it. {fix}"),
+            );
+        }
+        Err(e) => {
+            r.push(Level::Warn, "dns", format!("could not look up the reverse DNS of {ip}: {e}")).help(
+                format!("The reverse DNS of {ip} is unknown"),
+                format!("It should be {host}: Gmail refuses mail sent over IPv6 without it."),
+            );
+        }
     }
 }
+
+// ---------- webmail ----------
+
+const WEBMAIL_PREFIX: &str = "/webmail";
+
+#[derive(Debug, PartialEq, Eq)]
+enum WebmailDrift {
+    Missing,
+    Off(Id<Application>),
+    /// Not the checked copy of the pinned release.
+    NotPinned(Id<Application>),
+}
+
+/// Whether the Application served at [`WEBMAIL_PREFIX`] is on, from the
+/// checked copy of the pinned release.
+fn webmail_drift(apps: &[Obj<Application>]) -> Option<WebmailDrift> {
+    match apps.iter().find(|a| stalwart::set_contains(&a.value.url_prefix, WEBMAIL_PREFIX)) {
+        None => Some(WebmailDrift::Missing),
+        Some(a) if !a.value.enable => Some(WebmailDrift::Off(a.id)),
+        Some(a) if a.value.resource_url != release::bulwark_resource() => Some(WebmailDrift::NotPinned(a.id)),
+        Some(_) => None,
+    }
+}
+
+/// Webmail: Bulwark Lite at the pinned version, from the checked copy.
+/// Here rather than in `apply`, so `install` and `restore` get it too.
+fn apply_webmail(s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
+    // A new copy of the same file: Stalwart loads it again only when told.
+    let reload = install::webmail_bundle()?;
+    let drift = webmail_drift(&s.get::<Application>()?);
+    if drift.is_none() && !reload {
+        return Ok(());
+    }
+    // Owed from here until `webmail_loaded`, should this run stop in between.
+    system::write_file(release::BULWARK_RELOAD, "", 0o600, system::ROOT)?;
+    let done = match drift {
+        None => "webmail reloaded".to_string(),
+        Some(WebmailDrift::Missing) => {
+            s.create(&Application {
+                description: "Bulwark Webmail".into(),
+                resource_url: release::bulwark_resource(),
+                url_prefix: stalwart::set_of(WEBMAIL_PREFIX)?,
+                ..Default::default()
+            })?;
+            format!("webmail installed at {WEBMAIL_PREFIX}")
+        }
+        Some(WebmailDrift::Off(id) | WebmailDrift::NotPinned(id)) => {
+            s.update(id, &ApplicationPatch { resource_url: release::bulwark_resource(), enable: true })?;
+            "webmail updated".to_string()
+        }
+    };
+    s.update_apps()?;
+    install::webmail_loaded()?;
+    report.changed(Component::Stalwart, done.to_string());
+    Ok(())
+}
+
+fn check_webmail(o: &Observed, r: &mut Report) {
+    let line = match webmail_drift(&o.apps) {
+        Some(WebmailDrift::Missing) => Err(format!("no webmail at {WEBMAIL_PREFIX}")),
+        Some(WebmailDrift::Off(_)) => Err(format!("webmail at {WEBMAIL_PREFIX} is turned off")),
+        Some(WebmailDrift::NotPinned(_)) => Err(format!("webmail at {WEBMAIL_PREFIX} is not the pinned Bulwark release")),
+        None if !install::webmail_bundle_matches() => {
+            Err(format!("webmail bundle {} does not match the pinned SHA-256", release::BULWARK_FILE))
+        }
+        None => match install::webmail_access().into_iter().next() {
+            Some((_, what)) => Err(format!("webmail: {what}")),
+            None if std::path::Path::new(release::BULWARK_RELOAD).exists() => {
+                Err(format!("webmail at {WEBMAIL_PREFIX}: a new copy is saved but Stalwart has not loaded it"))
+            }
+            None => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release, checked")),
+        },
+    };
+    r.check(line.is_ok(), "stalwart", line.unwrap_or_else(|e| e))
+        .help("The webmail is not as Posthold sets it", format!("Users may find no webmail at {WEBMAIL_PREFIX}, or an older one."))
+        .fix(Fix::run("posthold apply"));
+}
+
+// ---------- the panel's sign-in ----------
 
 /// The panel's OAuth client in Stalwart: public (PKCE, no secret), allowed
 /// full access, and sending browsers back only to the panel.
-pub(super) fn panel_client(cfg: &Config, s: &Stalwart) -> Result<()> {
-    let existing = s.get::<OAuthClient>("OAuthClient")?.into_iter().find(|c| c.value.client_id == panel::CLIENT_ID);
+fn panel_client(cfg: &Config, s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
+    let existing = s.get::<OAuthClient>()?.into_iter().find(|c| c.value.client_id == panel::CLIENT_ID);
     let Some(name) = panel::hostname(cfg) else {
         if let Some(c) = existing {
-            s.destroy("OAuthClient", &c.id)?;
-            println!("stalwart: panel sign-in removed; admin.{} is taken by a [[record]] or the hostname", cfg.primary());
+            s.destroy(c.id)?;
+            report.changed(
+                Component::Stalwart,
+                format!("panel sign-in removed; admin.{} is taken by a [[record]] or the hostname", cfg.primary()),
+            );
         }
         return Ok(());
     };
     let want = panel_client_value(&name);
     match existing {
         None => {
-            s.create("OAuthClient", &want)?;
-            println!("stalwart: panel sign-in registered for https://{name}");
+            s.create(&want)?;
+            report.changed(Component::Stalwart, format!("panel sign-in registered for https://{name}"));
         }
         Some(c) if !same_panel_client(&c.value, &want) => {
-            s.update(
-                "OAuthClient",
-                &c.id,
-                // A public client: a secret would make Stalwart demand it.
-                json!({ "description": want.description, "redirectUris": want.redirect_uris, "scopes": want.scopes, "grantTypes": want.grant_types, "secret": null }),
-            )?;
-            println!("stalwart: panel sign-in updated for https://{name}");
+            s.update(c.id, &OAuthClientPatch::public(&want))?;
+            report.changed(Component::Stalwart, format!("panel sign-in updated for https://{name}"));
         }
         Some(_) => {}
     }
@@ -258,247 +732,57 @@ pub(super) fn same_panel_client(a: &OAuthClient, b: &OAuthClient) -> bool {
         && a.secret.is_none()
 }
 
+// ---------- Stalwart's own certificate ----------
+
+/// The hostname's domain, when Stalwart does not order its certificates automatically.
+fn manual_certificates<'a>(cfg: &'a Config, domains: &[Obj<Domain>]) -> Option<(&'a Fqdn, Id<Domain>)> {
+    let zone = cfg.domains.iter().find(|d| cfg.hostname.is_in(d))?;
+    let domain = find_domain(domains, zone)?;
+    (!matches!(domain.value.certificate_management, CertificateManagement::Automatic(_))).then_some((zone, domain.id))
+}
+
 /// Stalwart's own certificate, for the hostname's domain: an ACME provider
 /// (DNS-01 through Knot), and that domain on automatic certificates. Bootstrap
 /// sets up both, but only when its account registration succeeds; this
 /// repairs an install where it did not. Stalwart registers the account when
 /// the provider is created, and orders as soon as the domain points at it.
-pub(super) fn stalwart_certificate(cfg: &Config, s: &Stalwart) -> Result<()> {
+fn stalwart_certificate(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], report: &mut ApplyReport) -> Result<()> {
     let host = &cfg.hostname;
-    let Some(zone) = cfg.domains.iter().find(|d| host.is_in(d)) else { return Ok(()) };
-    let domains = s.get::<Domain>("Domain")?;
-    let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { return Ok(()) };
-    if matches!(domain.value.certificate_management, CertificateManagement::Automatic(_)) {
-        return Ok(());
-    }
-
+    let Some((zone, domain)) = manual_certificates(cfg, domains) else { return Ok(()) };
     // Ids only: the provider's account key stays in Stalwart.
-    let resp = s.call(json!([["x:AcmeProvider/get", {"properties": ["directory"]}, "0"]]))?;
-    let existing = resp[0]["list"][0]["id"].as_str().map(str::to_string);
-    let provider_id = match existing {
-        Some(id) => id,
+    let provider = match s.ids::<AcmeProvider>()?.first() {
+        Some(id) => *id,
         None => {
             let directory = acme::directory();
             let provider = AcmeProvider {
                 challenge_type: AcmeChallengeType::Dns01,
-                contact: registry::schema::prelude::Map::new(vec![format!("postmaster@{zone}")]),
+                contact: Map::new(vec![format!("postmaster@{zone}")]),
                 description: format!("Posthold: {}", acme::caa_issuer(&directory)),
                 directory,
                 ..Default::default()
             };
-            // Stalwart fills these when it registers the account; sending them is refused.
-            let mut provider = serde_json::to_value(&provider).map_err(|e| e.to_string())?;
-            if let Some(m) = provider.as_object_mut() {
-                for k in ["accountKey", "accountUri", "accountHashPrefix", "caaIdentities", "issuerDomainNames"] {
-                    m.remove(k);
-                }
-            }
-            match s.create("AcmeProvider", &provider) {
+            match s.create(&provider) {
                 Ok(id) => {
-                    println!("stalwart: registered an ACME account for its own certificate");
+                    report.changed(Component::Stalwart, "registered an ACME account for its own certificate".to_string());
                     id
                 }
                 Err(e) => {
                     // Not fatal: the rest of apply still runs, check reports it, and the next apply retries.
-                    println!("stalwart: could not register an ACME account, so {host} has no certificate yet: {e}");
+                    report
+                        .pending(Component::Stalwart, format!("could not register an ACME account, so {host} has no certificate yet: {e}"));
                     return Ok(());
                 }
             }
         }
     };
     // The pin for the new account first, so the first order is not refused by CAA.
-    caa(cfg)?;
-    let acme_provider_id = stalwart::id(&provider_id)?;
+    caa(cfg, report)?;
     let automatic = CertificateManagement::Automatic(CertificateManagementProperties {
-        acme_provider_id,
+        acme_provider_id: provider.raw(),
         subject_alternative_names: Default::default(),
     });
-    s.update("Domain", &domain.id, json!({ "certificateManagement": automatic }))?;
-    println!("stalwart: {zone}: certificates ordered automatically; {host}'s follows within minutes");
-    Ok(())
-}
-
-/// Domains, webmail and listeners. Restarts Stalwart when listeners change:
-/// a reload does not apply them.
-pub fn stalwart(cfg: &Config) -> Result<()> {
-    let s = Stalwart::local()?;
-    s.wait_ready(60)?;
-
-    // Domains: every one on automatic DNS through Knot.
-    let servers = s.get::<DnsServer>("DnsServer")?;
-    let dns_id = servers
-        .iter()
-        .find(|o| matches!(&o.value, DnsServer::Tsig(t) if t.key_name == "stalwart"))
-        .map(|o| o.id.clone())
-        .ok_or("stalwart: no TSIG DnsServer for Knot (bootstrap did not complete)")?;
-    let dns_id_typed = stalwart::id(&dns_id)?;
-    let domains = s.get::<Domain>("Domain")?;
-    for want in &cfg.domains {
-        let origin = cfg.zone_of(want).filter(|z| *z != want);
-        let automatic = wanted_dns(dns_id_typed, origin);
-        match domains.iter().find(|d| d.value.name == want.as_str()) {
-            None => {
-                let d = Domain { name: want.to_string(), dns_management: automatic, ..Default::default() };
-                let id = s.create("Domain", &d)?;
-                println!("stalwart: created domain {want} ({id})");
-            }
-            Some(d) if !same_dns(&d.value.dns_management, &automatic) => {
-                s.update("Domain", &d.id, json!({ "dnsManagement": automatic }))?;
-                match origin {
-                    Some(zone) => println!("stalwart: {want}: DNS records published in the {zone} zone via Knot; CAA is Posthold's"),
-                    None => println!("stalwart: {want}: DNS records published automatically via Knot; CAA is Posthold's"),
-                }
-            }
-            Some(_) => {}
-        }
-    }
-
-    stalwart_certificate(cfg, &s)?;
-    panel_client(cfg, &s)?;
-
-    // postmaster@ each domain: required by RFC 5321, and where DMARC, TLS-RPT
-    // and CAA reports go. A list forwarding to admin_email. Stalwart 1.3.1 does
-    // not rewrite the envelope sender (no SRS), so forwarded mail fails SPF at
-    // the admin's mailbox and arrives only if its sender signed it with DKIM.
-    let domains = s.get::<Domain>("Domain")?;
-    let lists = s.get::<MailingList>("MailingList")?;
-    for zone in &cfg.domains {
-        let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
-        let domain_id = stalwart::id(&domain.id)?;
-        let want: registry::schema::prelude::Map<String> = registry::schema::prelude::Map::new(vec![cfg.admin_email.to_string()]);
-        match lists.iter().find(|l| l.value.name == POSTMASTER && l.value.domain_id == domain_id) {
-            None => {
-                let list = MailingList { name: POSTMASTER.into(), domain_id, recipients: want, ..Default::default() };
-                s.create("MailingList", &list)?;
-                println!("stalwart: postmaster@{zone} forwards to {}", cfg.admin_email);
-            }
-            Some(l) if l.value.recipients != want => {
-                s.update("MailingList", &l.id, json!({ "recipients": { cfg.admin_email.to_string(): true } }))?;
-                println!("stalwart: postmaster@{zone} forwards to {}", cfg.admin_email);
-            }
-            Some(_) => {}
-        }
-    }
-
-    // Stalwart's own backup target: set only while `posthold backup` runs.
-    // Left set (a restored database has it), Stalwart's scheduled backup
-    // would write copies of every mailbox that nobody uploads.
-    let retention = s.singleton("DataRetention", &["backupTarget"])?;
-    if own_backup(&retention) != OwnBackup::Off {
-        s.update("DataRetention", "singleton", json!({ "backupTarget": { "@type": "Disabled" } }))?;
-        println!("stalwart: own backup target disabled (Posthold's backup sets it while it runs)");
-    }
-
-    // Outbound mail: over IPv4 only unless posthold.toml sets `ipv6`, since
-    // without it Posthold publishes no AAAA record and Gmail refuses IPv6 mail
-    // from an address without them. Stalwart reads both at start.
-    let (strategy, local_ips) = outbound(cfg);
-    let mut restart = false;
-    for route in s.get::<MtaRoute>("MtaRoute")? {
-        if let MtaRoute::Mx(mx) = &route.value
-            && mx.ip_lookup_strategy != strategy
-        {
-            s.update("MtaRoute", &route.id, json!({ "ipLookupStrategy": strategy }))?;
-            match cfg.ipv6 {
-                Some(_) => println!("stalwart: route {} delivers over IPv4, then IPv6", mx.name),
-                None => println!("stalwart: route {} delivers over IPv4 only", mx.name),
-            }
-            restart = true;
-        }
-    }
-    for c in s.get::<MtaConnectionStrategy>("MtaConnectionStrategy")? {
-        if c.value.name == CONNECTION_STRATEGY && c.value.local_ips != local_ips {
-            s.update("MtaConnectionStrategy", &c.id, json!({ "localIps": local_ips }))?;
-            match cfg.ipv6 {
-                Some(ip) => println!("stalwart: mail over IPv6 leaves from {ip}"),
-                None => println!("stalwart: mail leaves from the addresses the system picks"),
-            }
-            restart = true;
-        }
-    }
-
-    // Webmail: Bulwark Lite at the pinned version, from the checked copy.
-    // Here rather than in `apply`, so `install` and `restore` get it too.
-    let reload = install::webmail_bundle()?;
-    let apps = s.get::<Application>("Application")?;
-    let webmail = apps.iter().find(|a| is_webmail(&a.value));
-    match webmail {
-        None => {
-            let app = Application {
-                description: "Bulwark Webmail".into(),
-                resource_url: release::bulwark_resource(),
-                url_prefix: serde_json::from_value(json!({ WEBMAIL_PREFIX: true })).map_err(|e| e.to_string())?,
-                ..Default::default()
-            };
-            s.create("Application", &app)?;
-            s.action("UpdateApps")?;
-            install::webmail_loaded()?;
-            println!("stalwart: webmail installed at {WEBMAIL_PREFIX}");
-        }
-        Some(a) if !webmail_current(&a.value) => {
-            s.update("Application", &a.id, json!({ "resourceUrl": release::bulwark_resource(), "enable": true }))?;
-            s.action("UpdateApps")?;
-            install::webmail_loaded()?;
-            println!("stalwart: webmail updated");
-        }
-        // A new copy of the same file: Stalwart loads it again only when told.
-        Some(_) if reload => {
-            s.action("UpdateApps")?;
-            install::webmail_loaded()?;
-            println!("stalwart: webmail reloaded");
-        }
-        Some(_) => {}
-    }
-
-    // Advertised services: only those Posthold serves. Stalwart reads this
-    // list at start, so a change needs the restart below.
-    let unserved = unserved_services(&s)?;
-    if !unserved.is_empty() {
-        let patch: serde_json::Map<String, serde_json::Value> =
-            unserved.iter().map(|n| (format!("services/{n}"), serde_json::Value::Null)).collect();
-        s.update("SystemSettings", "singleton", serde_json::Value::Object(patch))?;
-        println!("stalwart: stopped advertising {}", unserved.join(", "));
-        restart = true;
-    }
-
-    // Listeners: exactly the five Posthold allows.
-    for l in s.get::<NetworkListener>("NetworkListener")? {
-        match LISTENERS.iter().find(|want| want.name == l.value.name) {
-            None => {
-                s.destroy("NetworkListener", &l.id)?;
-                println!("stalwart: removed listener {} ({:?})", l.value.name, l.value.protocol);
-                restart = true;
-            }
-            Some(want) => {
-                if !listener_matches(want, &l.value) {
-                    let addr: SocketAddr = want.bind.parse().expect("valid address");
-                    s.update("NetworkListener", &l.id, listener_patch(want))?;
-                    if l.value.protocol != want.protocol {
-                        println!("stalwart: listener {} speaks {} again", l.value.name, listener_protocol(want.protocol));
-                    }
-                    // Bind or PROXY networks changed too, not only the protocol.
-                    if !listener_matches(want, &NetworkListener { protocol: want.protocol, ..l.value.clone() }) {
-                        match want.proxy_from {
-                            Some(ip) => {
-                                println!("stalwart: listener {} bound to {addr}, behind nginx (PROXY headers from {ip})", l.value.name)
-                            }
-                            None => println!("stalwart: listener {} bound to {addr}", l.value.name),
-                        }
-                    }
-                    restart = true;
-                }
-            }
-        }
-    }
-    if restart {
-        system::systemctl(&["restart", units::STALWART])?;
-        s.wait_ready(60)?;
-        println!("stalwart: restarted to apply the changes above");
-    }
-    for (zone, owner) in stale_srv(cfg, &s)? {
-        Knot.remove(&zone, &owner, "SRV")?;
-        println!("knot: removed {owner} SRV, which Stalwart no longer advertises");
-    }
+    s.update(domain, &DomainPatch::CertificateManagement(&automatic))?;
+    report.changed(Component::Stalwart, format!("{zone}: certificates ordered automatically; {host}'s follows within minutes"));
     Ok(())
 }
 
@@ -506,9 +790,10 @@ pub fn stalwart(cfg: &Config) -> Result<()> {
 /// trusted by this system's roots, and not near expiry. Stalwart orders and
 /// renews it itself, so a missing one waits while the domain is not yet
 /// delegated here, and fails after.
-pub(super) fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, r: &mut Report) {
+fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, o: &Observed, r: &mut Report) {
     let host = &cfg.hostname;
-    let why = match probe::tls_chain(STALWART_IMAPS, host.as_str()) {
+    let manual = manual_certificates(cfg, &o.domains);
+    let why = match probe::tls_chain(&Service::Imaps.local().to_string(), host.as_str()) {
         Ok((chain, Ok(()))) => match acme::parse_der(&chain[0]) {
             Ok(info) => {
                 let now = acme::now();
@@ -520,26 +805,35 @@ pub(super) fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, r: &mut Rep
                         format!("It has {} days left. Mail clients warn, then refuse to connect, once it expires.", info.days_left(now)),
                     )
                     .fix(Fix::run("journalctl -u stalwart"));
+                if let Some((zone, _)) = manual {
+                    r.check(false, "stalwart", format!("{zone}: certificates are not ordered automatically; `posthold apply` turns it on"))
+                        .help(
+                            format!("The mail certificate for {host} will not renew"),
+                            "Automatic certificates were turned off in Stalwart. Mail clients refuse to connect once this one expires.",
+                        )
+                        .fix(Fix::run("posthold apply"));
+                }
                 return;
             }
             Err(e) => e,
         },
         Ok((_, Err(e))) | Err(e) => e,
     };
-    let no_provider = stalwart_acme(s).is_ok_and(|a| a.is_empty());
+    let no_provider = s.ids::<AcmeProvider>().is_ok_and(|a| a.is_empty());
     let zone = cfg.zone_of(host).unwrap_or(host);
     let delegated = acme::delegated(cfg, host);
-    if no_provider {
-        r.check(
-            false,
-            "stalwart",
-            format!("{host} has no trusted certificate ({why}): Stalwart has no ACME provider; `posthold apply` registers one"),
-        )
-        .help(
-            format!("Mail on {host} has no trusted certificate"),
-            "Mail clients warn or refuse to connect. Stalwart has no way to order one yet.",
-        )
-        .fix(Fix::run("posthold apply"));
+    if no_provider || manual.is_some() {
+        let cause = if no_provider {
+            "Stalwart has no ACME provider; `posthold apply` registers one"
+        } else {
+            "Stalwart does not order certificates automatically; `posthold apply` turns it on"
+        };
+        r.check(false, "stalwart", format!("{host} has no trusted certificate ({why}): {cause}"))
+            .help(
+                format!("Mail on {host} has no trusted certificate"),
+                "Mail clients warn or refuse to connect. Stalwart is not set up to order one yet.",
+            )
+            .fix(Fix::run("posthold apply"));
     } else if !delegated {
         r.push(Level::Wait, "stalwart", format!("{host}: the certificate waits until resolvers see this server's nameservers"))
             .help(format!("The mail certificate for {host} waits for its nameservers"), format!("Resolvers don't see this server as {zone}'s nameserver yet. That can take up to a day after changing nameservers at the registrar."));
@@ -553,75 +847,126 @@ pub(super) fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, r: &mut Rep
     }
 }
 
-/// Where Stalwart answers IMAP with implicit TLS; check reads its certificate here.
-pub(super) const STALWART_IMAPS: &str = "127.0.0.1:993";
+// ---------- the rest, apply and check ----------
 
-/// What `apply` sets in Stalwart outside the domains: listeners, the webmail
-/// and Stalwart's own backup target. The outbound route is `check_outbound`'s. Changed in Stalwart's
-/// web UI, they stay changed until `apply` runs.
-pub(super) fn check_stalwart_settings(s: &Stalwart, r: &mut Report) -> Result<()> {
-    let listeners: Vec<NetworkListener> = s.get::<NetworkListener>("NetworkListener")?.into_iter().map(|o| o.value).collect();
-    let drift = listener_drift(&listeners);
-    let names = LISTENERS.iter().map(|l| l.name).collect::<Vec<_>>().join(", ");
-    let mut off = Vec::new();
-    for (what, list) in [("extra", &drift.extra), ("rebound", &drift.changed)] {
-        if !list.is_empty() {
-            off.push(format!("{what}: {}", list.join(", ")));
-        }
+/// Services Stalwart advertises (SRV records, autoconfig) that Posthold does not
+/// serve: their listeners are removed and the firewall drops their ports.
+const UNSERVED: [ServiceProtocol; 2] = [ServiceProtocol::Pop3, ServiceProtocol::Managesieve];
+
+fn names(services: &[ServiceProtocol]) -> String {
+    services.iter().map(wire_name).collect::<Vec<_>>().join(", ")
+}
+
+/// Domains, webmail and listeners. Restarts Stalwart when listeners change:
+/// a reload does not apply them.
+pub fn stalwart(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+    let s = Stalwart::local()?;
+    s.wait_ready(60)?;
+
+    // Domains: every one on automatic DNS through Knot.
+    let server = knot_server(&s.get::<DnsServer>()?).ok_or("stalwart: no TSIG DnsServer for Knot (bootstrap did not complete)")?;
+    for plan in domain_plans(cfg, server, &s.get::<Domain>()?) {
+        apply_domain(&s, plan, report)?;
     }
-    if !drift.missing.is_empty() {
-        off.push(format!("missing: {}", drift.missing.join(", ")));
-    }
-    let added = r.check(
-        drift.is_empty(),
-        "stalwart",
-        if drift.is_empty() {
-            format!("listens only on {names}, as Posthold binds them")
-        } else {
-            format!("listeners differ ({})", off.join("; "))
-        },
-    );
-    if drift.missing.is_empty() {
-        added
-            .help(
-                "Stalwart listens other than Posthold sets",
-                "A listener was added or rebound outside Posthold. `posthold apply` removes or rebinds it and restarts Stalwart.",
-            )
-            .fix(Fix::run("posthold apply"));
-    } else {
-        added.help(
-            "One of Stalwart's listeners is gone",
-            "Mail clients or other servers can't reach that service. `posthold apply` does not create listeners: add it back in Stalwart's web UI, with the name shown.",
-        );
+    // Again, with the ones just created.
+    let domains = s.get::<Domain>()?;
+    stalwart_certificate(cfg, &s, &domains, report)?;
+    panel_client(cfg, &s, report)?;
+    apply_postmasters(cfg, &s, &domains, report)?;
+
+    // Stalwart's own backup target: set only while `posthold backup` runs.
+    // Left set (a restored database has it), Stalwart's scheduled backup
+    // would write copies of every mailbox that nobody uploads.
+    if s.backup_target()? != BackupTarget::Disabled {
+        s.set_backup_target(None)?;
+        report.changed(Component::Stalwart, "own backup target disabled (Posthold's backup sets it while it runs)".to_string());
     }
 
-    let apps = s.get::<Application>("Application")?;
-    let line = match apps.iter().find(|a| is_webmail(&a.value)).map(|a| &a.value) {
-        None => Err(format!("no webmail at {WEBMAIL_PREFIX}")),
-        Some(a) if !a.enable => Err(format!("webmail at {WEBMAIL_PREFIX} is turned off")),
-        Some(a) if !webmail_current(a) => Err(format!("webmail at {WEBMAIL_PREFIX} is not the pinned Bulwark release")),
-        Some(_) if !install::webmail_bundle_matches() => {
-            Err(format!("webmail bundle {} does not match the pinned SHA-256", release::BULWARK_FILE))
-        }
-        Some(_) if let Some((_, what)) = install::webmail_access().into_iter().next() => Err(format!("webmail: {what}")),
-        Some(_) if std::path::Path::new(release::BULWARK_RELOAD).exists() => {
-            Err(format!("webmail at {WEBMAIL_PREFIX}: a new copy is saved but Stalwart has not loaded it"))
-        }
-        Some(_) => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release, checked")),
-    };
-    r.check(line.is_ok(), "stalwart", line.unwrap_or_else(|e| e))
-        .help("The webmail is not as Posthold sets it", format!("Users may find no webmail at {WEBMAIL_PREFIX}, or an older one."))
-        .fix(Fix::run("posthold apply"));
+    apply_webmail(&s, report)?;
 
-    let retention = s.singleton("DataRetention", &["backupTarget"])?;
-    match own_backup(&retention) {
-        OwnBackup::Off => {
+    // What Stalwart reads only at start, then the restart.
+    apply_outbound(cfg, &s, report)?;
+    let unserved = s.advertised(&UNSERVED)?;
+    if !unserved.is_empty() {
+        needs_restart()?;
+        s.stop_advertising(&unserved)?;
+        report.changed(Component::Stalwart, format!("stopped advertising {}", names(&unserved)));
+    }
+    apply_listeners(&s, report)?;
+    if units::keep_stalwart(cfg).activate()?.contains(&units::Difference::NeedsRestart) {
+        s.wait_ready(60)?;
+        report.changed(Component::Stalwart, "restarted to apply its changed settings".to_string());
+    }
+
+    Ok(())
+}
+
+/// What the registry holds of the things Posthold keeps, for `check`. Read
+/// whole before anything is reported: a failed read is an error, never an
+/// empty list.
+struct Observed {
+    domains: Vec<Obj<Domain>>,
+    servers: Vec<Obj<DnsServer>>,
+    listeners: Vec<Obj<NetworkListener>>,
+    apps: Vec<Obj<Application>>,
+    routes: Vec<Obj<MtaRoute>>,
+    strategies: Vec<Obj<MtaConnectionStrategy>>,
+    dkim: Vec<Obj<DkimSignature>>,
+    lists: Vec<Obj<MailingList>>,
+    unserved: Vec<ServiceProtocol>,
+    backup: BackupTarget,
+}
+
+impl Observed {
+    fn read(s: &Stalwart) -> Result<Self> {
+        Ok(Observed {
+            domains: s.get()?,
+            servers: s.get()?,
+            listeners: s.get()?,
+            apps: s.get()?,
+            routes: s.get()?,
+            strategies: s.get()?,
+            dkim: s.get()?,
+            lists: s.get()?,
+            unserved: s.advertised(&UNSERVED)?,
+            backup: s.backup_target()?,
+        })
+    }
+}
+
+/// Fields behind Stalwart's `enterprise` feature (Stalwart Enterprise License).
+/// The release binary has them; Posthold builds without that feature, so it
+/// leaves them at their defaults and never writes them.
+const ENTERPRISE_FIELDS: [&str; 3] = ["memberTenantId", "directoryId", "allowScimProvisioning"];
+/// Computed by Stalwart and read-only, so not in the pinned types.
+const COMPUTED_FIELDS: [&str; 3] = ["dnsZoneFile", "publicKey", "emailAddress"];
+
+/// Type drift: properties the server sends that the pinned types do not know.
+fn check_types<T: Object>(objects: &[Obj<T>], r: &mut Report) {
+    let object = T::NAME;
+    let mut unknown: Vec<&str> =
+        objects.iter().flat_map(|o| &o.unknown).map(String::as_str).filter(|k| !COMPUTED_FIELDS.contains(k)).collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    let (enterprise, unknown): (Vec<&str>, Vec<&str>) = unknown.into_iter().partition(|k| ENTERPRISE_FIELDS.contains(k));
+    if !enterprise.is_empty() {
+        r.push(Level::Info, "types", format!("x:{object}: enterprise-only fields ignored: {}", enterprise.join(", ")));
+    }
+    let note = if unknown.is_empty() { String::new() } else { format!("(unknown: {})", unknown.join(", ")) };
+    r.check(unknown.is_empty(), "types", format!("x:{object} matches the pinned registry crate {note}"));
+}
+
+/// Stalwart's own backup target. Changed in Stalwart's web UI, it stays
+/// changed until `apply` runs.
+fn check_backup_target(o: &Observed, r: &mut Report) {
+    match &o.backup {
+        BackupTarget::Disabled => {
             r.check(true, "stalwart", "own scheduled backup off");
         }
-        OwnBackup::Staging if units::is_active(units::BACKUP_SERVICE) => {
+        BackupTarget::Directory(d) if d == paths::STAGED_STALWART && units::is_active(units::BACKUP_SERVICE) => {
             r.push(Level::Wait, "stalwart", "own backup target set while the nightly backup runs");
         }
-        OwnBackup::Staging | OwnBackup::Other => {
+        BackupTarget::Directory(_) | BackupTarget::Other => {
             r.check(false, "stalwart", "own scheduled backup is on")
                 .help(
                     "Stalwart's own backup is on",
@@ -630,159 +975,35 @@ pub(super) fn check_stalwart_settings(s: &Stalwart, r: &mut Report) -> Result<()
                 .fix(Fix::run("posthold apply"));
         }
     }
-    Ok(())
-}
-
-/// How Stalwart sends: the route and source address `outbound` implies and,
-/// with `ipv6`, that the address is on this host and its PTR names the
-/// hostname. Gmail refuses IPv6 mail from an address without one.
-pub(super) fn check_outbound(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
-    let (strategy, local_ips) = outbound(cfg);
-    let routes: Vec<MtaRoute> = s.get::<MtaRoute>("MtaRoute")?.into_iter().map(|o| o.value).collect();
-    let route_ok = routes_off(&routes, strategy).is_empty();
-    let strategies = s.get::<MtaConnectionStrategy>("MtaConnectionStrategy")?;
-    let source_ok = strategies.iter().filter(|c| c.value.name == CONNECTION_STRATEGY).all(|c| c.value.local_ips == local_ips);
-    let what = match cfg.ipv6 {
-        Some(ip) => format!("mail goes out over IPv4, then IPv6 from {ip}"),
-        None => "mail goes out over IPv4 only".to_string(),
-    };
-    r.check(route_ok && source_ok, "stalwart", format!("{what}{}", if route_ok && source_ok { "" } else { "; `posthold apply` sets it" }))
-        .help(
-            "Stalwart sends mail another way than posthold.toml says",
-            "Mail sent over an address without matching DNS records is refused by Gmail and others.",
-        )
-        .fix(Fix::run("posthold apply"));
-    let Some(ip) = cfg.ipv6 else { return Ok(()) };
-    let host = &cfg.hostname;
-    let on_host = std::net::UdpSocket::bind((ip.addr(), 0)).is_ok();
-    let where_ = if on_host { "is on this host" } else { "is on no network interface here; correct ipv6 in posthold.toml" };
-    r.check(on_host, "system", format!("{ip} {where_}"))
-        .help(
-            format!("{ip} is not on this server"),
-            "posthold.toml sets it as the IPv6 address, but no network interface has it, so mail and DNS over IPv6 fail. Correct ipv6 in posthold.toml, or remove it, then run `posthold apply`.",
-        );
-    let fix = format!("Ask your hosting provider to set the reverse DNS of {ip} to {host}.");
-    match dns::ptr(std::net::IpAddr::V6(ip.addr())) {
-        Ok(names) if names.iter().any(|n| n == host.as_str()) => {
-            r.check(true, "dns", format!("reverse DNS of {ip} is {host}"));
-        }
-        Ok(names) => {
-            let found = if names.is_empty() { "none".to_string() } else { names.join(", ") };
-            r.check(false, "dns", format!("reverse DNS of {ip} is {found}, not {host}; set it at your hosting provider")).help(
-                format!("{ip} has no reverse DNS for {host}"),
-                format!("Gmail refuses mail sent over IPv6 from an address without it. {fix}"),
-            );
-        }
-        Err(e) => {
-            r.push(Level::Warn, "dns", format!("could not look up the reverse DNS of {ip}: {e}")).help(
-                format!("The reverse DNS of {ip} is unknown"),
-                format!("It should be {host}: Gmail refuses mail sent over IPv6 without it."),
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Stalwart's settings, postmaster@, DKIM, outbound mail, its certificate,
 /// and the blocklists.
 pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
-    // Type drift: properties the server sends that the pinned types do not know.
-    for (object, unknown) in [
-        ("Domain", s.get::<Domain>("Domain")?.into_iter().flat_map(|o| o.unknown).collect::<Vec<_>>()),
-        ("DnsServer", s.get::<DnsServer>("DnsServer")?.into_iter().flat_map(|o| o.unknown).collect()),
-        ("NetworkListener", s.get::<NetworkListener>("NetworkListener")?.into_iter().flat_map(|o| o.unknown).collect()),
-        ("Application", s.get::<Application>("Application")?.into_iter().flat_map(|o| o.unknown).collect()),
-        ("MtaRoute", s.get::<MtaRoute>("MtaRoute")?.into_iter().flat_map(|o| o.unknown).collect()),
-        ("MtaConnectionStrategy", s.get::<MtaConnectionStrategy>("MtaConnectionStrategy")?.into_iter().flat_map(|o| o.unknown).collect()),
-        ("DkimSignature", s.get::<DkimSignature>("DkimSignature")?.into_iter().flat_map(|o| o.unknown).collect()),
-        ("MailingList", s.get::<MailingList>("MailingList")?.into_iter().flat_map(|o| o.unknown).collect()),
-    ] {
-        let mut u = unknown;
-        u.sort();
-        u.dedup();
-        u.retain(|k| !["dnsZoneFile", "publicKey", "emailAddress"].contains(&k.as_str())); // computed, read-only
-        let enterprise: Vec<String> = u.iter().filter(|k| ENTERPRISE_FIELDS.contains(&k.as_str())).cloned().collect();
-        u.retain(|k| !ENTERPRISE_FIELDS.contains(&k.as_str()));
-        if !enterprise.is_empty() {
-            r.push(Level::Info, "types", format!("x:{object}: enterprise-only fields ignored: {}", enterprise.join(", ")));
-        }
-        r.check(
-            u.is_empty(),
-            "types",
-            format!(
-                "x:{object} matches the pinned registry crate {}",
-                if u.is_empty() { String::new() } else { format!("(unknown: {})", u.join(", ")) }
-            ),
-        );
-    }
+    let o = Observed::read(s)?;
+    check_types(&o.domains, r);
+    check_types(&o.servers, r);
+    check_types(&o.listeners, r);
+    check_types(&o.apps, r);
+    check_types(&o.routes, r);
+    check_types(&o.strategies, r);
+    check_types(&o.dkim, r);
+    check_types(&o.lists, r);
 
-    // postmaster@ each domain forwards to admin_email.
-    let domains = s.get::<Domain>("Domain")?;
-    let lists = s.get::<MailingList>("MailingList")?;
-    for zone in &cfg.domains {
-        let Some(domain) = domains.iter().find(|d| d.value.name == zone.as_str()) else { continue };
-        let ok = lists.iter().any(|l| {
-            l.value.name == POSTMASTER
-                && stalwart::id_str(&l.value.domain_id) == domain.id
-                && l.value.recipients.contains(&cfg.admin_email.to_string())
-        });
-        r.check(ok, "stalwart", format!("postmaster@{zone} forwards to {}", cfg.admin_email))
-            .help(
-                format!("postmaster@{zone} reaches no one"),
-                format!("Reports about {zone}'s mail are sent there; they should reach {}.", cfg.admin_email),
-            )
-            .fix(Fix::run("posthold apply"));
-    }
+    check_domains(cfg, &o, r);
+    check_postmasters(cfg, &o, r);
 
     // Advertised services match what is served.
-    let unserved = unserved_services(s)?;
-    r.check(
-        unserved.is_empty(),
-        "stalwart",
-        format!(
-            "advertises only services Posthold serves{}",
-            if unserved.is_empty() { String::new() } else { format!(" (also: {})", unserved.join(", ")) }
-        ),
-    );
-    check_stalwart_settings(s, r)?;
-
-    // DKIM: until a key is active, outbound mail is unsigned. Stalwart activates
-    // a key once it sees the key's DNS record through its resolver.
-    for (zone, keys) in dkim_keys(cfg, s)? {
-        let (mut active, mut pending) = (0, 0);
-        for (selector, stage) in keys {
-            match stage {
-                DkimRotationStage::Active => {
-                    active += 1;
-                    r.check(true, "dkim", format!("{zone}: key {selector} active"));
-                }
-                DkimRotationStage::Pending => {
-                    pending += 1;
-                    r.push(
-                        Level::Wait,
-                        "dkim",
-                        format!("{zone}: key {selector} pending; mail from {zone} is unsigned until a key is active"),
-                    )
-                    .help(
-                        format!("{zone}'s signing key is pending"),
-                        format!("Mail from {zone} goes out unsigned until Stalwart sees the key in DNS and turns it on."),
-                    );
-                }
-                DkimRotationStage::Retiring | DkimRotationStage::Retired => {}
-            }
-        }
-        if active + pending == 0 {
-            r.check(false, "dkim", format!("{zone} has no active or pending key"))
-                .help(
-                    format!("{zone} has no signing key"),
-                    format!("Mail from {zone} goes out unsigned and is more likely to land in spam."),
-                )
-                .fix(Fix::run("posthold apply"));
-        }
-    }
-
-    check_outbound(cfg, s, r)?;
-    check_stalwart_certificate(cfg, s, r);
+    let also = if o.unserved.is_empty() { String::new() } else { format!(" (also: {})", names(&o.unserved)) };
+    r.check(o.unserved.is_empty(), "stalwart", format!("advertises only services Posthold serves{also}"))
+        .help("Stalwart advertises services that are not served", "Mail clients that set themselves up may pick one and fail to connect.")
+        .fix(Fix::run("posthold apply"));
+    check_listeners(&o, r);
+    check_webmail(&o, r);
+    check_backup_target(&o, r);
+    check_dkim(cfg, &o, r);
+    check_outbound(cfg, &o, r);
+    check_stalwart_certificate(cfg, s, &o, r);
 
     // Blocklists: a listing is a warning, since most receivers still accept the mail.
     let mut clear = Vec::new();
@@ -812,137 +1033,225 @@ pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn id(s: &str) -> registry::schema::prelude::Id {
-        crate::stalwart::id(s).unwrap()
+    fn id<T>(s: &str) -> Id<T> {
+        Id::parse(s).unwrap()
+    }
+
+    fn obj<T>(at: &str, value: T) -> Obj<T> {
+        Obj { id: id(at), value, unknown: Vec::new() }
+    }
+
+    fn fqdn(s: &str) -> Fqdn {
+        s.to_string().try_into().unwrap()
+    }
+
+    /// The example's domains: example.com, with the hostname, and example.org.
+    fn config() -> Config {
+        toml::from_str(include_str!("../../posthold.example.toml")).unwrap()
+    }
+
+    /// A domain as `apply` leaves it, published through the DNS server `server`.
+    fn domain(at: &str, name: &str, server: &str, origin: Option<&Fqdn>) -> Obj<Domain> {
+        let dns_management = DnsManagement::Automatic(wanted_dns(id(server), origin));
+        obj(at, Domain { name: name.into(), dns_management, ..Default::default() })
     }
 
     #[test]
     fn unserved_service_names_match_stalwart() {
         // The names `x:SystemSettings` uses as keys of `services`.
-        assert_eq!(UNSERVED.map(service_name), ["pop3".to_string(), "managesieve".to_string()]);
+        assert_eq!(names(&UNSERVED), "pop3, managesieve");
     }
 
     #[test]
     fn wanted_dns_leaves_caa_to_posthold() {
-        let DnsManagement::Automatic(p) = wanted_dns(id("b"), None) else { panic!("not automatic") };
+        let p = wanted_dns(id("b"), None);
         assert!(!p.publish_records.contains(&DnsRecordType::Caa));
         assert!(p.publish_records.contains(&DnsRecordType::Mx));
         assert!(!knot::STALWART_TYPES.contains(&"CAA"));
     }
 
     #[test]
-    fn same_dns_ignores_order_but_not_missing_records() {
+    fn dns_drift_ignores_order_and_names_each_difference() {
         let want = wanted_dns(id("b"), None);
-        let DnsManagement::Automatic(p) = &want else { unreachable!() };
-        let mut reversed = p.clone();
-        reversed.publish_records.inner_mut().reverse();
-        assert!(same_dns(&DnsManagement::Automatic(reversed), &want));
+        let drift = |change: &dyn Fn(&mut DnsManagementProperties)| {
+            let mut have = want.clone();
+            change(&mut have);
+            dns_drift(&DnsManagement::Automatic(have), &want)
+        };
+        assert_eq!(drift(&|p| p.publish_records.inner_mut().reverse()), []);
+        let mx = wire_name(&DnsRecordType::Mx);
+        assert_eq!(drift(&|p| p.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Mx)), [DnsDrift::Unpublished(vec![mx])]);
+        let caa = wire_name(&DnsRecordType::Caa);
+        assert_eq!(drift(&|p| p.publish_records.inner_mut().push(DnsRecordType::Caa)), [DnsDrift::Extra(vec![caa])]);
+        assert_eq!(drift(&|p| p.dns_server_id = id::<DnsServer>("c").raw()), [DnsDrift::Server]);
+        // A subdomain moving out of its parent's zone, or into it.
+        let parent = fqdn("example.org");
+        assert_eq!(drift(&|p| p.origin = Some("example.org".into())), [DnsDrift::Origin(Some("example.org".into()))]);
+        assert_eq!(dns_drift(&DnsManagement::Automatic(want.clone()), &wanted_dns(id("b"), Some(&parent))), [DnsDrift::Origin(None)]);
+    }
 
-        let mut no_mx = p.clone();
-        no_mx.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Mx);
-        assert!(!same_dns(&DnsManagement::Automatic(no_mx), &want));
+    #[test]
+    fn domains_are_planned_from_posthold_toml() {
+        let cfg = config();
+        let cfg = cfg.with(|f| f.domains.push(fqdn("box.example.org")));
+        let parent = fqdn("example.org");
+        let changes = |have: &[Obj<Domain>]| -> Vec<Option<DomainChange>> {
+            domain_plans(&cfg, id("b"), have).into_iter().map(|p| p.change).collect()
+        };
+        // As `apply` leaves them, the subdomain in its parent's zone: nothing to do.
+        let kept = [
+            domain("c", "example.com", "b", None),
+            domain("d", "example.org", "b", None),
+            domain("e", "box.example.org", "b", Some(&parent)),
+        ];
+        assert_eq!(changes(&kept), [None, None, None]);
+        // One missing, one sent to another server, one in a zone of its own.
+        let have = [domain("d", "example.org", "c", None), domain("e", "box.example.org", "b", None)];
+        assert_eq!(
+            changes(&have),
+            [
+                Some(DomainChange::Create),
+                Some(DomainChange::Publish(id("d"), vec![DnsDrift::Server])),
+                Some(DomainChange::Publish(id("e"), vec![DnsDrift::Origin(None)])),
+            ]
+        );
+    }
 
-        let mut other_server = p.clone();
-        other_server.dns_server_id = id("c");
-        assert!(!same_dns(&DnsManagement::Automatic(other_server), &want));
+    #[test]
+    fn a_domain_taken_out_of_posthold_toml_is_kept_and_reported() {
+        let cfg = config();
+        let have = [domain("c", "example.com", "b", None), domain("d", "example.org", "b", None), domain("e", "old.example", "b", None)];
+        assert_eq!(retained_domains(&cfg, &have), ["old.example"]);
+        // No plan touches it.
+        assert!(domain_plans(&cfg, id("b"), &have).iter().all(|p| p.change.is_none() && p.name.as_str() != "old.example"));
+        assert!(postmasters(&cfg, &have, &[]).iter().all(|(zone, _)| zone.as_str() != "old.example"));
+    }
 
-        // A subdomain moving into its parent's zone, or out of it.
-        let parent: Fqdn = "example.org".to_string().try_into().unwrap();
-        assert!(!same_dns(&wanted_dns(id("b"), Some(&parent)), &want));
-        assert!(!same_dns(&want, &wanted_dns(id("b"), Some(&parent))));
+    #[test]
+    fn a_domain_is_signed_only_with_an_active_key() {
+        let key = |stage| ("s".to_string(), stage);
+        assert_eq!(signing(&[]), Signing::Missing);
+        assert_eq!(signing(&[key(DkimRotationStage::Retiring), key(DkimRotationStage::Retired)]), Signing::Missing);
+        assert_eq!(signing(&[key(DkimRotationStage::Retired), key(DkimRotationStage::Pending)]), Signing::Pending);
+        assert_eq!(signing(&[key(DkimRotationStage::Pending), key(DkimRotationStage::Active)]), Signing::Active);
+        // A domain Stalwart does not have counts as unsigned, not as nothing to report.
+        let keys = dkim_keys(&config(), &[], &[]);
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|(_, k)| signing(k) == Signing::Missing));
+    }
+
+    #[test]
+    fn postmaster_forwards_to_the_admin_alone() {
+        let cfg = config();
+        let domains = [domain("c", "example.com", "b", None), domain("d", "example.org", "b", None)];
+        let list = |at: &str, name: &str, of: &str, to: &[&str]| {
+            let recipients = Map::new(to.iter().map(|t| t.to_string()).collect());
+            obj(at, MailingList { name: name.into(), domain_id: id::<Domain>(of).raw(), recipients, ..Default::default() })
+        };
+        let admin = cfg.admin_email.as_str();
+        let changes = |lists: &[Obj<MailingList>]| -> Vec<Option<PostmasterChange>> {
+            postmasters(&cfg, &domains, lists).into_iter().map(|(_, change)| change).collect()
+        };
+        assert_eq!(changes(&[list("f", POSTMASTER, "c", &[admin]), list("g", POSTMASTER, "d", &[admin])]), [None, None]);
+        // Another list, or another domain's postmaster, is not this one's; another recipient is drift.
+        let lists = [list("f", "team", "c", &[admin]), list("g", POSTMASTER, "d", &[admin, "x@example.net"])];
+        assert_eq!(changes(&lists), [Some(PostmasterChange::Create(id("c"))), Some(PostmasterChange::Forward(id("g")))]);
+        // A domain Stalwart does not have yet gets its list once it is there.
+        assert!(postmasters(&cfg, &[], &[]).is_empty());
     }
 
     /// A listener as Stalwart would return it.
-    fn listener(name: &str, protocol: NetworkListenerProtocol, bind: &str, proxy: Option<&str>) -> NetworkListener {
-        NetworkListener {
-            name: name.into(),
-            protocol,
-            bind: serde_json::from_value(json!({ bind: true })).unwrap(),
-            override_proxy_trusted_networks: serde_json::from_value(proxy.map_or(json!({}), |ip| json!({ ip: true }))).unwrap(),
-            ..Default::default()
+    fn listener(at: &str, name: &str, protocol: NetworkListenerProtocol, bind: &str, proxy: Option<&str>) -> Obj<NetworkListener> {
+        let mut value = NetworkListener { name: name.into(), protocol, bind: stalwart::set_of(bind).unwrap(), ..Default::default() };
+        if let Some(ip) = proxy {
+            value.override_proxy_trusted_networks = stalwart::set_of(ip).unwrap();
         }
+        obj(at, value)
     }
 
-    fn as_posthold_keeps() -> Vec<NetworkListener> {
-        LISTENERS.iter().map(|l| listener(l.name, l.protocol, l.bind, l.proxy_from)).collect()
+    fn as_posthold_keeps() -> Vec<Obj<NetworkListener>> {
+        LISTENERS
+            .iter()
+            .zip(["b", "c", "d", "e", "f"])
+            .map(|(l, at)| listener(at, l.name, l.protocol, &l.bind.to_string(), l.proxy_from.map(|ip| ip.to_string()).as_deref()))
+            .collect()
     }
 
     #[test]
     fn listeners_as_apply_leaves_them_have_no_drift() {
-        let have = as_posthold_keeps();
-        assert!(LISTENERS.iter().zip(&have).all(|(want, l)| listener_matches(want, l)));
-        assert!(listener_drift(&have).is_empty());
+        assert_eq!(listener_drift(&as_posthold_keeps()), ListenerDrift::default());
+        let binds: Vec<String> = LISTENERS.iter().map(|l| l.bind.to_string()).collect();
+        assert_eq!(binds, ["[::]:25", "[::]:465", "[::]:993", "127.0.0.1:8443", "127.0.0.1:8080"]);
     }
 
     #[test]
     fn listener_drift_names_extra_rebound_and_missing() {
         let mut have = as_posthold_keeps();
-        have.retain(|l| l.name != "imaps");
-        have.push(listener("pop3s", NetworkListenerProtocol::Pop3, "[::]:995", None));
-        let smtp = have.iter_mut().find(|l| l.name == "smtp").unwrap();
-        *smtp = listener("smtp", NetworkListenerProtocol::Smtp, "0.0.0.0:25", None);
-        let https = have.iter_mut().find(|l| l.name == "https").unwrap();
-        *https = listener("https", NetworkListenerProtocol::Http, paths::STALWART_HTTPS, None); // no PROXY networks
-        let http = have.iter_mut().find(|l| l.name == "http").unwrap();
-        http.protocol = NetworkListenerProtocol::Smtp;
+        have.retain(|l| l.value.name != "imaps");
+        have[0] = listener("b", "smtp", NetworkListenerProtocol::Smtp, "0.0.0.0:25", None);
+        have[2] = listener("e", "https", NetworkListenerProtocol::Http, "127.0.0.1:8443", None); // no PROXY networks
+        have[3].value.protocol = NetworkListenerProtocol::Smtp;
+        have.push(listener("g", "pop3s", NetworkListenerProtocol::Pop3, "[::]:995", None));
+        let set = |at: &str, i: usize, protocol, bind| ListenerChange::Set { id: id(at), want: &LISTENERS[i], protocol, bind };
         assert_eq!(
             listener_drift(&have),
             ListenerDrift {
-                extra: vec!["pop3s".into()],
-                changed: vec!["smtp".into(), "https".into(), "http".into()],
-                missing: vec!["imaps"]
+                changes: vec![
+                    set("b", 0, false, true),
+                    set("e", 3, false, true),
+                    set("f", 4, true, false),
+                    ListenerChange::Remove { id: id("g"), name: "pop3s", protocol: NetworkListenerProtocol::Pop3 },
+                ],
+                missing: vec!["imaps"],
             }
         );
     }
 
     #[test]
-    fn listener_patch_writes_the_protocol_it_compares() {
-        let want = LISTENERS.iter().find(|l| l.name == "http").unwrap();
-        assert_eq!(listener_patch(want)["protocol"], json!(listener_protocol(NetworkListenerProtocol::Http)));
-        assert_eq!(listener_protocol(NetworkListenerProtocol::Smtp), "smtp");
-        let mut have = listener(want.name, NetworkListenerProtocol::Smtp, want.bind, want.proxy_from);
-        assert!(!listener_matches(want, &have));
-        have.protocol = want.protocol;
-        assert!(listener_matches(want, &have));
-    }
-
-    #[test]
-    fn routes_off_names_only_mx_routes_with_another_strategy() {
-        let mx = |name: &str, s: MtaIpStrategy| {
-            MtaRoute::Mx(registry::schema::structs::MtaRouteMx { name: name.into(), ip_lookup_strategy: s, ..Default::default() })
+    fn outbound_changes_only_mx_routes_and_the_default_strategy() {
+        let cfg = config();
+        let mx = |at: &str, name: &str, s: MtaIpStrategy| {
+            obj(at, MtaRoute::Mx(registry::schema::structs::MtaRouteMx { name: name.into(), ip_lookup_strategy: s, ..Default::default() }))
         };
         let local: MtaRoute = serde_json::from_value(json!({ "@type": "Local", "name": "local" })).unwrap();
-        let routes = [mx("mx", MtaIpStrategy::V4Only), mx("other", MtaIpStrategy::V6ThenV4), local];
-        assert_eq!(routes_off(&routes, MtaIpStrategy::V4Only), ["other"]);
-        assert!(routes_off(&routes[..1], MtaIpStrategy::V4Only).is_empty());
-        assert_eq!(routes_off(&routes, MtaIpStrategy::V4ThenV6), ["mx", "other"]);
+        let routes = [mx("b", "mx", MtaIpStrategy::V4Only), mx("c", "other", MtaIpStrategy::V6ThenV4), obj("d", local)];
+        let strategy = |at: &str, name: &str| obj(at, MtaConnectionStrategy { name: name.into(), ..Default::default() });
+        let strategies = [strategy("e", CONNECTION_STRATEGY), strategy("f", "mine")];
+        assert_eq!(outbound_changes(&cfg, &routes, &strategies), [OutboundChange::Route(id("c"), "other")]);
+        let cfg = cfg.with(|f| f.ipv6 = Some("2a01:4f8:c17::1".to_string().try_into().unwrap()));
+        assert_eq!(
+            outbound_changes(&cfg, &routes, &strategies),
+            [OutboundChange::Route(id("b"), "mx"), OutboundChange::Route(id("c"), "other"), OutboundChange::Source(id("e"))]
+        );
     }
 
     #[test]
     fn webmail_is_found_by_prefix_and_current_only_when_on_at_the_pin() {
-        let app = |prefix: &str, url: &str, enable: bool| Application {
-            url_prefix: serde_json::from_value(json!({ prefix: true })).unwrap(),
-            resource_url: url.into(),
-            enable,
-            ..Default::default()
+        let app = |prefix: &str, url: &str, enable: bool| {
+            [obj(
+                "b",
+                Application { url_prefix: stalwart::set_of(prefix).unwrap(), resource_url: url.into(), enable, ..Default::default() },
+            )]
         };
-        assert!(is_webmail(&app(WEBMAIL_PREFIX, "", false)));
-        assert!(!is_webmail(&app("/other", &release::bulwark_resource(), true)));
-        assert!(webmail_current(&app(WEBMAIL_PREFIX, &release::bulwark_resource(), true)));
-        assert!(!webmail_current(&app(WEBMAIL_PREFIX, &release::bulwark_resource(), false)));
+        let pinned = release::bulwark_resource();
+        assert_eq!(webmail_drift(&app(WEBMAIL_PREFIX, &pinned, true)), None);
+        assert_eq!(webmail_drift(&app("/other", &pinned, true)), Some(WebmailDrift::Missing));
+        assert_eq!(webmail_drift(&app(WEBMAIL_PREFIX, &pinned, false)), Some(WebmailDrift::Off(id("b"))));
         // The download address itself is not current: Stalwart would fetch unchecked code.
-        assert!(!webmail_current(&app(WEBMAIL_PREFIX, release::BULWARK_URL, true)));
-        assert!(!webmail_current(&app(WEBMAIL_PREFIX, "https://example.org/old.zip", true)));
+        assert_eq!(webmail_drift(&app(WEBMAIL_PREFIX, release::BULWARK_URL, true)), Some(WebmailDrift::NotPinned(id("b"))));
+        assert_eq!(webmail_drift(&app(WEBMAIL_PREFIX, "https://example.org/old.zip", true)), Some(WebmailDrift::NotPinned(id("b"))));
     }
 
     #[test]
-    fn own_backup_tells_off_from_postholds_staging_and_anything_else() {
-        assert_eq!(own_backup(&json!({ "backupTarget": { "@type": "Disabled" } })), OwnBackup::Off);
-        let staging = json!({ "backupTarget": { "@type": "FileSystem", "path": paths::STAGED_STALWART } });
-        assert_eq!(own_backup(&staging), OwnBackup::Staging);
-        let elsewhere = json!({ "backupTarget": { "@type": "FileSystem", "path": "/var/backups" } });
-        assert_eq!(own_backup(&elsewhere), OwnBackup::Other);
-        assert_eq!(own_backup(&json!({ "backupTarget": { "@type": "S3" } })), OwnBackup::Other);
-        assert_eq!(own_backup(&json!({})), OwnBackup::Other);
+    fn automatic_certificates_need_no_change() {
+        let cfg = config();
+        // Only the hostname's domain counts.
+        let mut domains = [domain("c", "example.com", "b", None), domain("d", "example.org", "b", None)];
+        domains[0].value.certificate_management = CertificateManagement::Automatic(CertificateManagementProperties {
+            acme_provider_id: id::<AcmeProvider>("b").raw(),
+            subject_alternative_names: Default::default(),
+        });
+        assert_eq!(manual_certificates(&cfg, &domains), None);
+        assert_eq!(manual_certificates(&cfg, &[]), None);
     }
 }

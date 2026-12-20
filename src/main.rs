@@ -6,7 +6,9 @@ mod acme;
 mod apply;
 mod backup;
 mod blocklist;
+mod changes;
 mod config;
+mod desired;
 mod dns;
 mod findings;
 mod firewall;
@@ -23,6 +25,7 @@ mod release;
 mod report;
 mod rustic_s3;
 mod s3;
+mod services;
 mod sshsig;
 mod stalwart;
 mod system;
@@ -54,48 +57,94 @@ usage: posthold <command>
 
 The guide: https://posthold.org/guide/";
 
+/// Parse once. Every command must choose how it participates in the server lock.
+#[derive(Debug, PartialEq, Eq)]
+enum Command<'a> {
+    Install,
+    Apply,
+    Check,
+    Backup,
+    BackupSetup,
+    Restore,
+    Panel,
+    Renew,
+    Report,
+    Queue,
+    Help,
+    Version,
+    Upgrade,
+    Migrate(&'a str),
+}
+
+impl<'a> Command<'a> {
+    fn parse(args: &[&'a str]) -> Result<Self, String> {
+        Ok(match args {
+            ["install"] => Self::Install,
+            ["apply"] => Self::Apply,
+            ["check"] => Self::Check,
+            ["backup"] => Self::Backup,
+            ["backup", "setup"] => Self::BackupSetup,
+            ["restore"] => Self::Restore,
+            ["panel"] => Self::Panel,
+            ["renew"] => Self::Renew,
+            ["report"] => Self::Report,
+            ["queue"] => Self::Queue,
+            ["--help" | "-h" | "help"] => Self::Help,
+            ["--version"] => Self::Version,
+            ["upgrade"] => Self::Upgrade,
+            ["migrate", dir] => Self::Migrate(dir),
+            _ => return Err(format!("unknown command\n\n{HELP}")),
+        })
+    }
+
+    fn exclusive(&self) -> bool {
+        match self {
+            Self::Install
+            | Self::Apply
+            | Self::Backup
+            | Self::BackupSetup
+            | Self::Restore
+            | Self::Renew
+            | Self::Upgrade
+            | Self::Migrate(_) => true,
+            // Queue takes the lock per edit, and waits for services that take their own lock.
+            Self::Queue | Self::Check | Self::Panel | Self::Report | Self::Help | Self::Version => false,
+        }
+    }
+
+    fn run(self) -> Result<(), String> {
+        let _lock = self.exclusive().then(system::lock).transpose()?;
+        match self {
+            Self::Install => install::install(),
+            Self::Apply => apply::apply(&Config::load()?),
+            Self::Check => apply::check(&Config::load()?),
+            Self::Backup => backup::run(&Config::load()?),
+            Self::BackupSetup => backup::setup(&Config::load()?),
+            Self::Restore => backup::restore(),
+            Self::Panel => panel::run(),
+            Self::Renew => apply::renew(&Config::load()?, &mut crate::changes::ApplyReport::echoing()),
+            Self::Report => report::run(&Config::load()?),
+            Self::Queue => panel::run_queue(),
+            Self::Help => {
+                println!("{HELP}");
+                Ok(())
+            }
+            Self::Version => {
+                println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
+                Ok(())
+            }
+            Self::Upgrade => upgrade::run(&Config::load()?),
+            Self::Migrate(dir) => miab::migrate(&Config::load()?, &Stalwart::local()?, dir),
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Other crates also compile in ring; every TLS client and server here uses aws-lc-rs.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // Commands that change the server run one at a time. `queue` locks per
-    // change instead: it starts the backup and renew services and waits for them.
-    let _lock = match args.as_slice() {
-        ["install" | "apply" | "backup" | "restore" | "renew" | "upgrade"] | ["backup", "setup"] | ["migrate", _] => match system::lock() {
-            Ok(lock) => Some(lock),
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        _ => None,
-    };
-    let result = match args.as_slice() {
-        ["install"] => install::install(),
-        ["apply"] => Config::load().and_then(|c| apply::apply(&c)),
-        ["check"] => Config::load().and_then(|c| apply::check(&c)),
-        ["backup"] => Config::load().and_then(|c| backup::run(&c)),
-        ["backup", "setup"] => Config::load().and_then(|c| backup::setup(&c)),
-        ["restore"] => backup::restore(),
-        ["panel"] => panel::run(),
-        ["renew"] => Config::load().and_then(|c| apply::renew(&c)),
-        ["report"] => Config::load().and_then(|c| report::run(&c)),
-        // Loads posthold.toml itself, after taking the requests.
-        ["queue"] => panel::run_queue(),
-        ["--help" | "-h" | "help"] => {
-            println!("{HELP}");
-            Ok(())
-        }
-        ["--version"] => {
-            println!("posthold {} (Stalwart {})", env!("CARGO_PKG_VERSION"), release::STALWART_VERSION);
-            Ok(())
-        }
-        ["upgrade"] => Config::load().and_then(|c| upgrade::run(&c)),
-        ["migrate", dir] => Config::load().and_then(|c| miab::migrate(&c, &Stalwart::local()?, dir)),
-        _ => Err(format!("unknown command\n\n{HELP}")),
-    };
-    match result {
+    match Command::parse(&args).and_then(Command::run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

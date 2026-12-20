@@ -82,6 +82,8 @@ struct RouteRow {
 /// self-signed one until there is one. `finding` is the latest check's line
 /// about it, which says why one is missing.
 fn cert_state(plan: &CertPlan, stored: Result<Option<CertInfo>, String>, finding: Option<&Finding>, now: i64) -> CertState {
+    use crate::acme::CertificateState;
+    let state = stored.as_ref().ok().and_then(Option::as_ref).map(|info| info.state(plan, now));
     let missing: Vec<&str> = match &stored {
         Ok(Some(info)) => plan.names.iter().map(|n| n.as_str()).filter(|n| !info.names.contains(*n)).collect(),
         _ => Vec::new(),
@@ -89,13 +91,13 @@ fn cert_state(plan: &CertPlan, stored: Result<Option<CertInfo>, String>, finding
     let fail = |title: String, detail: String| CertState { class: "fail", title, detail, retry: true };
     match stored {
         Err(e) => fail("The certificate can't be read".into(), e),
-        Ok(Some(_)) if !missing.is_empty() => {
+        Ok(Some(_)) if state == Some(CertificateState::WrongNames) => {
             fail(format!("Misses {}", missing.join(", ")), "Visitors to a missing name see a warning. Ordering a new one adds it.".into())
         }
-        Ok(Some(info)) if now >= info.not_after => {
+        Ok(Some(_)) if state == Some(CertificateState::Expired) => {
             fail("Expired".into(), "Renewing has failed; visitors see a warning. `journalctl -u posthold-renew` says why.".into())
         }
-        Ok(Some(info)) if now >= info.overdue_after() => fail(
+        Ok(Some(info)) if state == Some(CertificateState::Overdue) => fail(
             format!("{} days left, not renewing", info.days_left(now)),
             "Renewing has failed for weeks. `journalctl -u posthold-renew` says why.".into(),
         ),
@@ -126,8 +128,7 @@ fn or_unknown(issuer: &str) -> &str {
 
 /// The latest check's line about `domain`'s certificate, if it was not `ok`.
 fn finding<'a>(saved: Option<&'a panel::Status>, domain: &Fqdn) -> Option<&'a Finding> {
-    let prefix = format!("{domain}: ");
-    saved?.report.findings.iter().find(|f| f.component == "web" && f.level != Level::Ok && f.message.starts_with(&prefix))
+    saved?.report.findings.iter().find(|f| f.certificate.as_ref() == Some(domain) && f.level != Level::Ok)
 }
 
 fn last(outcomes: &[Outcome], cfg: &Config, now: u64) -> Option<Last> {
@@ -142,6 +143,7 @@ fn last(outcomes: &[Outcome], cfg: &Config, now: u64) -> Option<Last> {
             };
             Last { ok: true, text: format!("Added {domain}, {when}.{next}") }
         }
+        (Request::AddDomain { domain }, Some(e)) if o.applied.is_some() => Last { ok: false, text: format!("Saved {domain}, {when}. {e}") },
         (Request::AddDomain { domain }, Some(e)) => Last { ok: false, text: format!("Could not add {domain}, {when}: {e}") },
         (_, None) => Last { ok: true, text: format!("Certificates checked and ordered where due, {when}.") },
         (_, Some(e)) => Last { ok: false, text: format!("Ordering certificates failed, {when}: {e}") },
@@ -396,7 +398,8 @@ mod tests {
         let none = cert_state(&plan, Ok(None), None, now);
         assert_eq!((none.class, none.retry), ("wait", true));
         let mut r = Report::default();
-        r.push(Level::Wait, "web", "example.org: the certificate waits until resolvers see this server's nameservers")
+        r.push(Level::Wait, "web", "Waiting for delegation")
+            .certificate(&name("example.org"))
             .help("example.org's certificate waits for its nameservers", "Resolvers don't see this server yet.");
         let waits = cert_state(&plan, Ok(None), r.findings.first(), now);
         assert_eq!(waits.class, "wait");
@@ -417,7 +420,7 @@ mod tests {
                 None
             })
         };
-        let outcomes = [Outcome { at: now - 120, user: "a".into(), request: Request::Renew, error: Some("boom".into()) }];
+        let outcomes = [Outcome { applied: None, at: now - 120, user: "a".into(), request: Request::Renew, error: Some("boom".into()) }];
         let page = WebsitesPage::new("a".into(), "t".into(), &c, &www, read, None, &outcomes, None, now);
         std::fs::remove_dir_all(&www).unwrap();
 
@@ -456,31 +459,32 @@ mod tests {
 
     #[test]
     fn an_added_domain_says_what_comes_next() {
-        let mut c = cfg();
+        let c = cfg();
         let add = |d: &str, error: Option<&str>| Outcome {
+            applied: None,
             at: 0,
             user: "a".into(),
             request: Request::AddDomain { domain: name(d) },
             error: error.map(str::to_string),
         };
-        c.domains.push(name("example.dev"));
+        let c = c.with(|f| f.domains.push(name("example.dev")));
         let text = |o: Outcome| last(&[o], &c, 30).unwrap().text;
         assert_eq!(
             text(add("example.dev", None)),
             "Added example.dev, just now. Next, at its registrar: the nameservers on its card below."
         );
-        c.domains.push(name("lists.example.org"));
+        let c = c.with(|f| f.domains.push(name("lists.example.org")));
         assert_eq!(
             last(&[add("lists.example.org", None)], &c, 30).unwrap().text,
             "Added lists.example.org, just now. It is served from example.org's zone, so there is nothing to change at a registrar."
         );
-        let failed = last(&[add("example.dev", Some("apply: boom; posthold.toml is back as it was"))], &c, 30).unwrap();
-        assert!(!failed.ok && failed.text == "Could not add example.dev, just now: apply: boom; posthold.toml is back as it was");
+        let failed = last(&[add("example.dev", Some("domain already hosted"))], &c, 30).unwrap();
+        assert!(!failed.ok && failed.text == "Could not add example.dev, just now: domain already hosted");
 
         // The new card: nameservers while it waits; a subdomain has none, and the hostname's zone needs glue.
         let www = std::env::temp_dir().join(format!("posthold-websites-add-{}", std::process::id()));
         let mut r = Report::default();
-        r.push(Level::Wait, "web", "example.dev: the certificate waits until resolvers see this server's nameservers");
+        r.push(Level::Wait, "web", "Waiting for delegation").certificate(&name("example.dev"));
         let saved = panel::Status { at: 0, by: None, report: r };
         let page = WebsitesPage::new("a".into(), "t".into(), &c, &www, |_| Ok(None), None, &[], Some(&saved), 0);
         let regs: Vec<(&str, bool, bool)> = page

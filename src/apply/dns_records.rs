@@ -2,126 +2,225 @@
 //! tables.
 
 use super::*;
+use crate::{
+    knot::{DnsName, Drift, Kind, Owned, RrsetKey, Value, Zone},
+    records,
+};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-/// An RRset in Stalwart's zone file: (owner, type), the owner lowercase and
-/// without the final dot.
-pub type Rrset = (String, String);
+/// An RRset Stalwart intends to publish in a zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rrset {
+    pub key: RrsetKey,
+    pub publisher: Option<(Fqdn, DnsRecordType)>,
+    /// The values each domain of the zone intends. Usually one set. Two
+    /// domains may differ, such as the SPF of a hostname that is a hosted
+    /// domain too, and then Stalwart serves the one it wrote last.
+    pub claims: Vec<BTreeSet<Value>>,
+    /// Whether Stalwart keeps values it did not write beside its own: TXT at
+    /// a name that only holds its SPF.
+    pub shared: bool,
+}
+
+impl Rrset {
+    /// `None` when Knot serves what Stalwart intends, or what is wrong.
+    fn missing(&self, served: &knot::Rrset) -> Option<String> {
+        if served.is_empty() {
+            Some(self.key.to_string())
+        } else if self.claims.iter().any(|claim| claim.iter().all(|v| served.contains(v))) {
+            None
+        } else {
+            Some(format!("{} has another value", self.key))
+        }
+    }
+
+    /// Values served beside Stalwart's that don't belong there. Other TXT at
+    /// a shared name is not Stalwart's to judge, except a second SPF record.
+    /// A TLSA record of a certificate just replaced does no harm.
+    fn extra(&self, served: &knot::Rrset, custom: &BTreeSet<Value>) -> BTreeSet<String> {
+        if self.key.kind == Kind::Tlsa {
+            return BTreeSet::new();
+        }
+        served.texts_where(|v| !self.claims.iter().any(|claim| claim.contains(v)) && !custom.contains(v) && (!self.shared || v.is_spf()))
+    }
+}
 
 /// The RRsets Stalwart publishes in each zone: each hosted domain's computed
 /// zone file, which lists every type, narrowed to the domain's
 /// `publishRecords` and to names inside the domain, and gathered by the zone
-/// that serves the domain. The one place that reads it.
+/// that serves the domain. The one place that reads it. An error unless every
+/// hosted domain's file was read whole: what this leaves out, `apply` removes.
 pub fn stalwart_intended(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<Rrset>)>> {
-    let wire = s.call(json!([["x:Domain/get", {"properties": ["name", "dnsZoneFile"]}, "0"]]))?;
-    let domains = s.get::<Domain>("Domain")?;
-    let mut out: Vec<(Fqdn, Vec<Rrset>)> = cfg.zones().map(|z| (z.clone(), Vec::new())).collect();
-    for d in wire[0]["list"].as_array().into_iter().flatten() {
-        let name: Fqdn = d["name"].as_str().unwrap_or_default().to_string().try_into()?;
-        if !cfg.domains.contains(&name) {
-            continue;
-        }
-        let Some(zone) = cfg.zone_of(&name) else { continue };
-        let published = domains.iter().find(|o| o.value.name == name.as_str()).and_then(|o| match &o.value.dns_management {
-            DnsManagement::Automatic(p) => Some(p.publish_records.clone()),
-            _ => None,
-        });
-        let intended = intended_rrsets(d["dnsZoneFile"].as_str().unwrap_or_default())
-            .into_iter()
-            .filter(|(owner, rtype)| {
-                in_zone(owner, name.as_str())
-                    && match (&published, record_type(name.as_str(), owner, rtype)) {
-                        (Some(p), Some(t)) => p.contains(&t),
-                        _ => true,
-                    }
-            })
-            .collect::<Vec<Rrset>>();
-        if let Some((_, all)) = out.iter_mut().find(|(z, _)| z == zone) {
-            all.extend(intended);
+    let files = s.zone_files()?;
+    let domains = s.get::<Domain>()?;
+    let mut zones: Vec<(Fqdn, Vec<Rrset>)> = cfg.zones().map(|z| (z.clone(), Vec::new())).collect();
+    for name in &cfg.domains {
+        let domain = domains.iter().find(|d| d.value.name == name.as_str()).ok_or_else(|| format!("Stalwart has no domain {name}"))?;
+        let file = files.get(name).filter(|text| !text.trim().is_empty()).ok_or_else(|| format!("Stalwart lists no records for {name}"))?;
+        let sets = domain_rrsets(name, file, |t| match &domain.value.dns_management {
+            DnsManagement::Automatic(p) => p.publish_records.contains(t),
+            _ => true,
+        })
+        .map_err(|e| format!("Stalwart's records for {name}: {e}"))?;
+        let zone = cfg.zone_of(name).ok_or_else(|| format!("{name} is in no hosted zone"))?;
+        if let Some((_, all)) = zones.iter_mut().find(|(z, _)| z == zone) {
+            all.extend(sets);
         }
     }
-    for (_, all) in &mut out {
-        all.sort();
-        all.dedup();
-    }
-    Ok(out)
+    Ok(zones.into_iter().map(|(zone, sets)| (zone, merged(sets))).collect())
 }
 
-/// SRV records in Knot that Stalwart no longer intends and no `[[record]]`
-/// table holds. Stalwart rewrites the RRsets it generates but never deletes
-/// one it stopped generating.
-pub(super) fn stale_srv(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, String)>> {
-    let mut out = Vec::new();
-    for (name, intended) in stalwart_intended(cfg, s)? {
-        let intended: Vec<String> = intended.into_iter().filter(|(_, t)| t == "SRV").map(|(o, _)| o).collect();
-        // SRV records from `[[record]]` tables are the operator's, not stale.
-        let mut custom: std::collections::BTreeSet<String> =
-            cfg.records.iter().filter(|r| r.data.rtype() == "SRV").map(|r| r.name.to_string()).collect();
-        custom.extend(crate::records::added_owners("SRV")?);
-        for owner in Knot.owners(&name, "SRV")? {
-            if !intended.contains(&owner) && !custom.contains(&owner) {
-                out.push((name.clone(), owner));
+/// The RRsets in one domain's zone file that Stalwart publishes. CAA is
+/// Posthold's, whatever the file says.
+fn domain_rrsets(domain: &Fqdn, zone_file: &str, publishes: impl Fn(&DnsRecordType) -> bool) -> Result<Vec<Rrset>> {
+    let mut sets = Vec::new();
+    for record in knot::zone_file(zone_file)? {
+        let from = record_type(domain, &record.key);
+        if !record.key.owner.is_in(domain) || record.key.kind == Kind::Caa || from.as_ref().is_some_and(|t| !publishes(t)) {
+            continue;
+        }
+        let value = record.value()?;
+        let shared = record.key.kind == Kind::Txt && from == Some(DnsRecordType::Spf);
+        match sets.iter_mut().find(|s: &&mut Rrset| s.key == record.key) {
+            Some(set) => set.claims[0].insert(value),
+            None => {
+                sets.push(Rrset {
+                    publisher: from.map(|kind| (domain.clone(), kind)),
+                    key: record.key,
+                    claims: vec![[value].into()],
+                    shared,
+                });
+                true
+            }
+        };
+    }
+    Ok(sets)
+}
+
+/// One entry per RRset, with what each domain claims for it.
+fn merged(sets: Vec<Rrset>) -> Vec<Rrset> {
+    let mut out: BTreeMap<RrsetKey, Rrset> = BTreeMap::new();
+    for set in sets {
+        match out.entry(set.key.clone()) {
+            Entry::Vacant(e) => {
+                e.insert(set);
+            }
+            Entry::Occupied(mut e) => {
+                let have = e.get_mut();
+                have.shared &= set.shared;
+                for claim in set.claims {
+                    if !have.claims.contains(&claim) {
+                        have.claims.push(claim);
+                    }
+                }
             }
         }
     }
-    Ok(out)
+    out.into_values().collect()
+}
+
+/// Compare the complete observations before making any change. An
+/// interrupted publication is observed again on the next run.
+fn repair_mail(cfg: &Config, s: &Stalwart, intended: &[(Fqdn, Vec<Rrset>)], report: &mut ApplyReport) -> Result<()> {
+    let custom = records::ownership(cfg)?.keys;
+    let mut repairs: BTreeMap<Fqdn, Vec<DnsRecordType>> = BTreeMap::new();
+    let mut stale = Vec::new();
+    for (zone, sets) in intended {
+        let served = Knot.observe(zone)?;
+        for set in sets {
+            let rr = served.get(&set.key);
+            if let Some((domain, kind)) = &set.publisher
+                && (set.missing(rr).is_some() || !set.extra(rr, &records::custom_values(cfg, &set.key)).is_empty())
+            {
+                let updates = repairs.entry(domain.clone()).or_default();
+                if !updates.contains(kind) {
+                    updates.push(*kind);
+                }
+            }
+        }
+        let actions = stale_srv_in(cfg, &served, sets, &custom)
+            .map(|(owner, rdata)| knot::Action::Remove { owner: owner.clone(), rdata })
+            .collect::<Vec<_>>();
+        if !actions.is_empty() {
+            stale.push((zone, actions));
+        }
+    }
+    if !repairs.is_empty() {
+        let domains = s.get::<Domain>()?;
+        for (domain, kinds) in repairs {
+            let d = domains.iter().find(|o| o.value.name == domain.as_str()).ok_or_else(|| format!("missing domain {domain}"))?;
+            s.publish(d.id, kinds)?;
+            report.changed(Component::Stalwart, format!("requested DNS publication for {domain}"));
+        }
+    }
+    for (zone, actions) in stale {
+        for (action, changed) in actions.iter().zip(Knot.edit(zone, &actions)?) {
+            if let (knot::Action::Remove { owner, .. }, true) = (action, changed) {
+                report.changed(Component::Knot, format!("removed {owner} SRV, which Stalwart no longer advertises"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Only the POP services removed by Posthold are candidates for cleanup.
+fn stale_srv_in<'a>(
+    cfg: &'a Config,
+    served: &'a Zone,
+    intended: &'a [Rrset],
+    custom: &'a BTreeSet<RrsetKey>,
+) -> impl Iterator<Item = (&'a DnsName, Rdata)> {
+    served.keys().filter_map(|k| {
+        if k.kind != Kind::Srv || custom.contains(k) || intended.iter().any(|i| i.key == *k) {
+            return None;
+        }
+        let port = cfg.domains.iter().find_map(|d| {
+            [("_pop3s", 995), ("_pop3", 110)]
+                .into_iter()
+                .find_map(|(p, port)| (k.owner.as_str() == format!("{p}._tcp.{d}")).then_some(port))
+        })?;
+        let data = Rdata::Srv { priority: 0, weight: 1, port, target: cfg.hostname.clone() };
+        served.get(k).contains(&data.value()).then_some((&k.owner, data))
+    })
 }
 
 /// The `[[record]]` tables that collide with an RRset Stalwart publishes, with why.
-pub(super) fn record_conflicts(cfg: &Config, s: &Stalwart) -> Result<Vec<String>> {
-    if cfg.records.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for (zone, intended) in stalwart_intended(cfg, s)? {
-        let owns_txt = |owner: &str| record_type(zone.as_str(), owner, "TXT") != Some(DnsRecordType::Spf);
-        for r in cfg.records.iter().filter(|r| crate::records::zone_of(cfg, &r.name) == Some(&zone)) {
-            if let Some(why) = crate::records::stalwart_conflict(r, &intended, owns_txt) {
-                out.push(format!("record {r}: {why}"));
-            }
-        }
-    }
-    Ok(out)
+fn record_conflicts(cfg: &Config, intended: &[(Fqdn, Vec<Rrset>)]) -> Vec<String> {
+    let in_zone = |zone, sets: &[Rrset]| -> Vec<String> {
+        let mine = records::in_zone(cfg, zone).into_iter();
+        mine.filter_map(|r| records::stalwart_conflict(r, sets).map(|why| format!("record {r}: {why}"))).collect()
+    };
+    intended.iter().flat_map(|(zone, sets)| in_zone(zone, sets)).collect()
 }
 
-/// `check`'s DNS findings, read from Knot. Stops at the first read that fails.
-pub(super) fn dns_checks(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
-    for conflict in record_conflicts(cfg, s)? {
+fn keys(sets: &[Rrset]) -> impl Iterator<Item = RrsetKey> {
+    sets.iter().map(|s| s.key.clone())
+}
+
+/// `check`'s DNS findings, read from Knot. Stops at the first read that
+/// fails. `intended` is `None` when Stalwart's records could not be read:
+/// everything that doesn't depend on them is still checked.
+fn dns_checks(cfg: &Config, s: &Stalwart, intended: Option<&[(Fqdn, Vec<Rrset>)]>, r: &mut Report) -> Result<()> {
+    for conflict in record_conflicts(cfg, intended.unwrap_or_default()) {
         r.check(false, "dns", conflict);
     }
-    for (zone, total, missing) in crate::records::status(cfg)? {
-        let note = if missing.is_empty() { String::new() } else { format!(" (missing: {}); run `posthold apply`", missing.join(", ")) };
-        r.check(missing.is_empty(), "dns", format!("{zone}: {} of {total} custom records served{note}", total - missing.len()))
-            .help(
-                format!("Some of {zone}'s own DNS records are missing"),
-                format!("{} of the [[record]] tables in posthold.toml are not served.", missing.len()),
-            )
-            .fix(Fix::run("posthold apply"));
-    }
-    for StalwartDns { zone: name, intended, missing } in dns_status(cfg, s)? {
-        let total = intended.len();
-        r.check(missing.is_empty(), "dns", format!("{name}: {} of {total} RRsets Stalwart intends are served{}", total - missing.len(), if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) }))
-            .help(format!("Some of {name}'s mail records are missing"), "Records Stalwart needs for mail, such as MX, SPF or DKIM, are not served. Mail to or from this domain may fail or land in spam.")
-            .fix(Fix::run("posthold apply"));
-        // One line per RRset, not per record: served exactly as Posthold writes it.
-        let mut own: std::collections::BTreeMap<(Fqdn, &str), std::collections::BTreeSet<String>> = Default::default();
-        for rec in own_records(cfg, &name).iter().filter(|rec| !matches!(rec.rdata, Rdata::Soa { .. })) {
-            own.entry((rec.owner.clone(), rec.rdata.rtype())).or_default().insert(rec.rdata.text());
+    let ownership = records::ownership(cfg)?;
+    let mut stale = Vec::new();
+    for zone in cfg.zones() {
+        let served = Knot.observe(zone)?;
+        let theirs = intended.and_then(|all| all.iter().find(|(z, _)| z == zone)).map(|(_, sets)| sets.as_slice());
+        for record in ownership.served(zone, &served) {
+            r.check(false, "dns", format!("{zone}: custom record awaiting removal {record}"));
         }
-        for ((owner, rtype), want) in own {
-            let served = Knot.rrset(&name, owner.as_str(), rtype)?;
-            let detail = match (served == want, served.is_empty()) {
-                (true, _) => String::new(),
-                (false, true) => " (missing); `posthold apply` writes it".to_string(),
-                (false, false) => format!(" ({}, not {}); `posthold apply` writes it", join(&served), join(&want)),
-            };
-            r.check(served == want, "dns", format!("{owner} {rtype} served{detail}"))
-                .help(
-                    format!("{owner}'s {rtype} record is out of date"),
-                    "Mail, websites or DNS lookups for it may reach the wrong address or none.",
-                )
-                .fix(Fix::run("posthold apply"));
+        check_custom(cfg, &ownership, zone, &served, theirs, r);
+        if let Some(theirs) = theirs {
+            check_stalwarts(cfg, zone, &served, theirs, r);
+            stale.extend(stale_srv_in(cfg, &served, theirs, &ownership.keys).map(|(name, _)| name.to_string()));
         }
-        for (owner, rdata, why) in stale_addresses(cfg, &name)? {
+        for set in own_sets(cfg, zone) {
+            check_own(&set, served.get(&set.key), r);
+        }
+        for (owner, rdata, why) in stale_addresses(cfg, zone, &served) {
             r.check(
                 false,
                 "dns",
@@ -130,56 +229,138 @@ pub(super) fn dns_checks(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<(
             .help(format!("{owner} still has an old address"), "Clients that use it may reach an address this server no longer answers on.")
             .fix(Fix::run("posthold apply"));
         }
-        match stalwart_acme(s) {
-            Ok(stalwart) => {
-                let accounts = zone_accounts(cfg, &name, &stalwart, acme::stored_account().as_ref());
-                let want: std::collections::BTreeSet<String> = caa_records(&name, &accounts).iter().map(|r| r.rdata.text()).collect();
-                let served = Knot.rrset(&name, name.as_str(), "CAA")?;
-                if accounts.iter().any(|a| a.uri.is_empty()) && served == want {
-                    r.push(Level::Wait, "dns", format!("{name} CAA pins no ACME account until each is registered"));
-                } else {
-                    let who = match (!stalwart.is_empty(), accounts.len() > stalwart.len()) {
-                        (true, true) => "Stalwart's and Posthold's ACME accounts",
-                        (true, false) => "Stalwart's ACME account",
-                        (false, true) => "Posthold's ACME account",
-                        (false, false) => "no ACME account",
-                    };
-                    r.check(
-                        served == want,
-                        "dns",
-                        format!("{name} CAA pins {who}{}", if served == want { "" } else { "; `posthold apply` writes it" }),
-                    );
-                }
-            }
-            Err(e) => {
-                r.check(false, "dns", format!("{name} CAA: {e}"));
-            }
+        check_caa(cfg, zone, &served, s, r);
+        if let Some(theirs) = theirs {
+            r.managed.extend(managed(cfg, zone, &served, theirs));
         }
-        r.managed.extend(managed(cfg, &name, &intended)?);
-        match Knot.ds(&name)? {
-            Some(ds) => r.ds(name.as_str(), &ds),
+        match knot::ds_in(zone, &served) {
+            Some(ds) => r.ds(zone.as_str(), &ds),
             None => {
-                r.check(false, "dnssec", format!("{name} has no CDS record"))
-                    .help(format!("{name} is not signed yet"), "Knot has not published the key the registrar needs for DNSSEC.")
+                r.check(false, "dnssec", format!("{zone} has no CDS record"))
+                    .help(format!("{zone} is not signed yet"), "Knot has not published the key the registrar needs for DNSSEC.")
                     .fix(Fix::run("posthold apply"));
             }
         }
     }
+    if intended.is_some() {
+        let note = if stale.is_empty() { String::new() } else { format!(" (stale: {})", stale.join(", ")) };
+        r.check(stale.is_empty(), "dns", format!("no SRV records Stalwart no longer intends{note}"));
+    }
     Ok(())
 }
 
+/// The zone's `[[record]]` tables: each value served, and the TTL where the
+/// RRset is the operator's alone.
+fn check_custom(cfg: &Config, ownership: &records::Ownership, zone: &Fqdn, served: &Zone, theirs: Option<&[Rrset]>, r: &mut Report) {
+    let mine = records::in_zone(cfg, zone);
+    if mine.is_empty() {
+        return;
+    }
+    let plan = ownership.plan(zone, &mine, served, &keys(theirs.unwrap_or_default()).collect());
+    let (total, missing) = (mine.len(), plan.missing);
+    let note = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" (missing: {}); run `posthold apply`", missing.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(", "))
+    };
+    r.check(missing.is_empty(), "dns", format!("{zone}: {} of {total} custom records served{note}", total - missing.len()))
+        .help(
+            format!("Some of {zone}'s own DNS records are missing"),
+            format!("{} of the [[record]] tables in posthold.toml are not served.", missing.len()),
+        )
+        .fix(Fix::run("posthold apply"));
+    // Whose TTL an RRset has depends on whether Stalwart publishes there.
+    for set in plan.retime.iter().filter(|_| theirs.is_some()) {
+        let have = served.get(&set.key).ttl().unwrap_or(set.ttl);
+        r.check(false, "dns", format!("{} served with another TTL ({have}, not {}); `posthold apply` writes it", set.key, set.ttl))
+            .help(
+                format!("{}'s {} record has an old TTL", set.key.owner, set.key.kind),
+                "Resolvers keep the record for a different time than posthold.toml says.",
+            )
+            .fix(Fix::run("posthold apply"));
+    }
+}
+
+/// The records Stalwart publishes are served with its values.
+fn check_stalwarts(cfg: &Config, zone: &Fqdn, served: &Zone, theirs: &[Rrset], r: &mut Report) {
+    let (total, missing) = (theirs.len(), missing(theirs, served));
+    let note = if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) };
+    r.check(missing.is_empty(), "dns", format!("{zone}: {} of {total} RRsets Stalwart intends are served{note}", total - missing.len()))
+        .help(format!("Some of {zone}'s mail records are missing"), "Records Stalwart needs for mail, such as MX, SPF or DKIM, are not served. Mail to or from this domain may fail or land in spam.")
+        .fix(Fix::run("posthold apply"));
+    for set in theirs.iter().filter(|set| set.missing(served.get(&set.key)).is_none()) {
+        let extra = set.extra(served.get(&set.key), &records::custom_values(cfg, &set.key));
+        if !extra.is_empty() {
+            r.push(Level::Warn, "dns", format!("{} also serves {}, which Stalwart does not intend", set.key, join(&extra))).help(
+                format!("{} has an extra {} record", set.key.owner, set.key.kind),
+                "It is neither Stalwart's nor in posthold.toml. A second SPF record makes receivers ignore both, and an extra MX record sends mail elsewhere.",
+            );
+        }
+    }
+}
+
+/// One line per RRset, not per record: served exactly as Posthold writes it.
+fn check_own(set: &Owned, served: &knot::Rrset, r: &mut Report) {
+    let drift = set.drift(served);
+    let detail = match drift {
+        None => String::new(),
+        Some(Drift::Missing) => " (missing); `posthold apply` writes it".to_string(),
+        Some(Drift::Values) => format!(" ({}, not {}); `posthold apply` writes it", join(&served.texts()), join(&set.texts())),
+        Some(Drift::Ttl) => {
+            format!(" (TTL {}, not {}); `posthold apply` writes it", served.ttl().unwrap_or(set.ttl), set.ttl)
+        }
+    };
+    r.check(drift.is_none(), "dns", format!("{} served{detail}", set.key))
+        .help(
+            format!("{}'s {} record is out of date", set.key.owner, set.key.kind),
+            "Mail, websites or DNS lookups for it may reach the wrong address or none.",
+        )
+        .fix(Fix::run("posthold apply"));
+}
+
+fn check_caa(cfg: &Config, zone: &Fqdn, served: &Zone, s: &Stalwart, r: &mut Report) {
+    let stalwart = match stalwart_acme(s) {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            r.check(false, "dns", format!("{zone} CAA: {e}"));
+            return;
+        }
+    };
+    let accounts = zone_accounts(cfg, zone, &stalwart, acme::stored_account().as_ref());
+    let ok = Owned::group(&caa_records(zone, &accounts)).iter().all(|set| set.drift(served.get(&set.key)).is_none());
+    if ok && accounts.iter().any(|a| a.uri.is_empty()) {
+        r.push(Level::Wait, "dns", format!("{zone} CAA pins no ACME account until each is registered"));
+        return;
+    }
+    let who = match (!stalwart.is_empty(), accounts.len() > stalwart.len()) {
+        (true, true) => "Stalwart's and Posthold's ACME accounts",
+        (true, false) => "Stalwart's ACME account",
+        (false, true) => "Posthold's ACME account",
+        (false, false) => "no ACME account",
+    };
+    r.check(ok, "dns", format!("{zone} CAA pins {who}{}", if ok { "" } else { "; `posthold apply` writes it" }));
+}
+
 /// The `[[record]]` tables, once none collides with Stalwart's records.
-pub(super) fn custom_records(cfg: &Config) -> Result<()> {
-    let conflicts = record_conflicts(cfg, &Stalwart::local()?)?;
+pub(super) fn custom_records(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+    let s = Stalwart::local()?;
+    let intended = validate_records(cfg, &s)?;
+    repair_mail(cfg, &s, &intended, report)?;
+    records::apply(cfg, report, &intended.iter().flat_map(|(_, sets)| keys(sets)).collect())
+}
+
+pub fn validate_records(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<Rrset>)>> {
+    let intended = stalwart_intended(cfg, s)?;
+    let conflicts = record_conflicts(cfg, &intended);
     if !conflicts.is_empty() {
         return Err(format!("custom DNS records not published:\n  {}", conflicts.join("\n  ")));
     }
-    crate::records::apply(cfg)
+    Ok(intended)
 }
 
-/// A zone's RRsets Stalwart publishes, and those Knot does not serve.
+/// A zone's RRsets Stalwart publishes, and those Knot does not serve as it
+/// intends them.
 pub struct StalwartDns {
-    pub zone: Fqdn,
     pub intended: Vec<Rrset>,
     /// `owner type`, for messages.
     pub missing: Vec<String>,
@@ -188,103 +369,81 @@ pub struct StalwartDns {
 /// [`StalwartDns`] for each zone. Stalwart's zone file lists every record
 /// type; only those in `publishRecords` count.
 pub fn dns_status(cfg: &Config, s: &Stalwart) -> Result<Vec<StalwartDns>> {
-    let mut out = Vec::new();
-    for (name, intended) in stalwart_intended(cfg, s)? {
-        let mut missing = Vec::new();
-        for (owner, rtype) in &intended {
-            if Knot.rrset(&name, owner, rtype)?.is_empty() {
-                missing.push(format!("{owner} {rtype}"));
-            }
-        }
-        out.push(StalwartDns { zone: name, intended, missing });
-    }
-    Ok(out)
+    stalwart_intended(cfg, s)?
+        .into_iter()
+        .map(|(zone, intended)| {
+            let missing = missing(&intended, &Knot.observe(&zone)?);
+            Ok(StalwartDns { intended, missing })
+        })
+        .collect()
+}
+
+fn missing(intended: &[Rrset], served: &Zone) -> Vec<String> {
+    intended.iter().filter_map(|set| set.missing(served.get(&set.key))).collect()
 }
 
 /// The RRsets the DNS page lists as kept for the admin, as Knot serves
-/// them: Posthold's (its own records and the CAA), then Stalwart's.
-pub(super) fn managed(cfg: &Config, zone: &Fqdn, intended: &[Rrset]) -> Result<Vec<Managed>> {
-    let mut ours: Vec<Rrset> = own_records(cfg, zone)
-        .iter()
-        .filter(|r| !matches!(r.rdata, Rdata::Soa { .. }))
-        .map(|r| (r.owner.to_string(), r.rdata.rtype().to_string()))
-        .chain([(zone.to_string(), "CAA".to_string())])
-        .collect();
-    ours.sort();
-    ours.dedup();
-    let entry = |(name, rtype): &Rrset, by| -> Result<Managed> {
-        Ok(Managed {
+/// them: Posthold's (its own records and the CAA), then Stalwart's. A custom
+/// TXT can share an RRset with Stalwart's SPF: it is the admin's, listed
+/// under their records, not kept for them.
+fn managed(cfg: &Config, zone: &Fqdn, served: &Zone, intended: &[Rrset]) -> Vec<Managed> {
+    let mut ours: BTreeSet<RrsetKey> = own_sets(cfg, zone).into_iter().map(|s| s.key).collect();
+    ours.insert(RrsetKey::new(zone, Kind::Caa));
+    let entry = |key: &RrsetKey, by| {
+        let custom = records::custom_values(cfg, key);
+        Managed {
             zone: zone.to_string(),
-            name: name.clone(),
-            rtype: rtype.clone(),
-            values: without_custom(cfg, name, rtype, Knot.rrset(zone, name, rtype)?),
+            name: key.owner.to_string(),
+            rtype: key.kind.to_string(),
+            values: served.get(key).texts_where(|v| !custom.contains(v)).into_iter().collect(),
             by,
-        })
+        }
     };
-    let theirs = intended.iter().filter(|r| !ours.contains(r)).map(|r| entry(r, Keeper::Stalwart));
-    ours.iter().map(|r| entry(r, Keeper::Posthold)).chain(theirs).collect()
+    let theirs = intended.iter().filter(|s| !ours.contains(&s.key)).map(|s| entry(&s.key, Keeper::Stalwart));
+    ours.iter().map(|key| entry(key, Keeper::Posthold)).chain(theirs).collect()
 }
 
-/// `served` without the values `[[record]]` asks for at `name` and `rtype`:
-/// a custom TXT can share an RRset with Stalwart's SPF, and it is the
-/// admin's, listed under their records, not kept for them.
-pub(super) fn without_custom(cfg: &Config, name: &str, rtype: &str, served: std::collections::BTreeSet<String>) -> Vec<String> {
-    let custom: Vec<String> =
-        cfg.records.iter().filter(|r| r.name.as_str() == name && r.data.rtype() == rtype).map(|r| r.data.rdata().text()).collect();
-    served.into_iter().filter(|v| !custom.contains(v)).collect()
-}
-
-pub(super) fn in_zone(owner: &str, zone: &str) -> bool {
-    owner == zone || owner.ends_with(&format!(".{zone}"))
-}
-
-/// The Stalwart record type an RRset in its zone file comes from, by owner and type.
-/// `None` for one this table does not know: it is always checked.
-pub(super) fn record_type(zone: &str, owner: &str, rtype: &str) -> Option<DnsRecordType> {
+/// The Stalwart record type an RRset in `domain`'s zone file comes from, by
+/// owner and type. `None` for one this table does not know: it is always checked.
+fn record_type(domain: &Fqdn, key: &RrsetKey) -> Option<DnsRecordType> {
     use DnsRecordType::*;
-    let sub = if owner == zone { Some("") } else { owner.strip_suffix(&format!(".{zone}")) };
-    Some(match (rtype, sub) {
-        ("TLSA", _) => Tlsa,
-        ("MX", _) => Mx,
-        ("SRV", _) => Srv,
-        ("CAA", _) => Caa,
-        ("TXT", Some("_domainkey")) => Dkim2Policy,
-        ("TXT", Some(s)) if s.ends_with("._domainkey") => Dkim,
-        ("TXT", Some("_dmarc")) => Dmarc,
-        ("TXT", Some("_smtp._tls")) => TlsRpt,
+    let (owner, domain) = (key.owner.as_str(), domain.as_str());
+    let sub = if owner == domain { Some("") } else { owner.strip_suffix(domain).and_then(|s| s.strip_suffix('.')) };
+    Some(match (&key.kind, sub) {
+        (Kind::Tlsa, _) => Tlsa,
+        (Kind::Mx, _) => Mx,
+        (Kind::Srv, _) => Srv,
+        (Kind::Caa, _) => Caa,
+        (Kind::Txt, Some("_domainkey")) => Dkim2Policy,
+        (Kind::Txt, Some(s)) if s.ends_with("._domainkey") => Dkim,
+        (Kind::Txt, Some("_dmarc")) => Dmarc,
+        (Kind::Txt, Some("_smtp._tls")) => TlsRpt,
         (_, Some("mta-sts" | "_mta-sts")) => MtaSts,
         (_, Some("ua-auto-config" | "_ua-auto-config")) => AutoConfig,
         (_, Some("autoconfig")) => AutoConfigLegacy,
         (_, Some("autodiscover")) => AutoDiscover,
-        ("TXT", _) => Spf,
+        (Kind::Txt, _) => Spf,
         _ => return None,
     })
 }
 
-/// (owner, type) pairs from Stalwart's computed zone-file text. Owners keep
-/// underscore labels (`_dmarc`, `_25._tcp`), which hostnames may not have.
-pub(super) fn intended_rrsets(zone_file: &str) -> Vec<Rrset> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    for line in zone_file.lines() {
-        if depth == 0 {
-            let mut f = line.split_whitespace();
-            if let (Some(owner), Some("IN"), Some(t)) = (f.next(), f.next(), f.next()) {
-                out.push((owner.trim_end_matches('.').to_ascii_lowercase(), t.to_string()));
-            }
-        }
-        depth += line.matches('(').count() as i32 - line.matches(')').count() as i32;
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Every record Stalwart intends is served, and none it no longer intends.
+/// Every record Stalwart intends is served, and none it no longer intends,
+/// beside Posthold's own and the `[[record]]` tables.
 pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
-    // DNS: every record Stalwart intends is served by Knot, plus Posthold's own.
+    let intended = match stalwart_intended(cfg, s) {
+        Ok(intended) => Some(intended),
+        Err(e) => {
+            r.check(false, "dns", format!("the records Stalwart intends not checked: {e}"))
+                .help(
+                    "Mail records could not be checked",
+                    "Posthold could not read from Stalwart which DNS records your mail needs, so a missing one would go unnoticed.",
+                )
+                .fix(Fix::run("posthold apply"));
+            None
+        }
+    };
     // A failed read is a failure of its own, never taken for missing records.
-    if let Err(e) = dns_checks(cfg, s, r) {
+    if let Err(e) = dns_checks(cfg, s, intended.as_deref(), r) {
         r.check(false, "dns", format!("records not checked: {e}"))
             .help(
                 "DNS records could not be checked",
@@ -292,22 +451,6 @@ pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
             )
             .fix(Fix::run("systemctl restart knot"));
     }
-
-    match stale_srv(cfg, s) {
-        Ok(stale) => r.check(
-            stale.is_empty(),
-            "dns",
-            format!(
-                "no SRV records Stalwart no longer intends{}",
-                if stale.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (stale: {})", stale.iter().map(|(_, o)| o.as_str()).collect::<Vec<_>>().join(", "))
-                }
-            ),
-        ),
-        Err(e) => r.check(false, "dns", format!("SRV records not checked: {e}")),
-    };
     Ok(())
 }
 
@@ -315,32 +458,123 @@ pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn managed_leaves_out_the_admins_own_values() {
-        let records = "\n[[record]]\nname = \"example.com\"\ntype = \"TXT\"\nvalue = \"verify=1\"\n";
-        let cfg: Config = toml::from_str(&format!("{}{records}", include_str!("../../posthold.example.toml"))).unwrap();
-        let served: std::collections::BTreeSet<String> = ["\"verify=1\"", "\"v=spf1 mx -all\""].map(String::from).into();
-        assert_eq!(without_custom(&cfg, "example.com", "TXT", served.clone()), ["\"v=spf1 mx -all\""]);
-        assert_eq!(without_custom(&cfg, "example.org", "TXT", served.clone()).len(), 2);
-        assert_eq!(without_custom(&cfg, "example.com", "MX", served).len(), 2);
+    fn name(s: &str) -> Fqdn {
+        s.to_string().try_into().unwrap()
     }
 
+    fn key(owner: &str, kind: Kind) -> RrsetKey {
+        RrsetKey { owner: owner.try_into().unwrap(), kind }
+    }
+
+    /// What `domain` intends with every type published.
+    fn intends(domain: &str, file: &str) -> Vec<Rrset> {
+        domain_rrsets(&name(domain), file, |_| true).unwrap()
+    }
+
+    const SPF: &str = "example.com. IN TXT \"v=spf1 mx -all\"\n";
+
     #[test]
-    fn check_counts_underscore_names_and_published_types_only() {
-        let zone = "example.com. IN MX 10 mail.example.com.\n\
+    fn managed_leaves_out_the_admins_own_values() {
+        let cfg = Config::example().with(|f| {
+            f.records.push(toml::from_str("name = \"example.com\"\ntype = \"TXT\"\nvalue = \"verify=1\"").unwrap());
+        });
+        let served = Zone::parse("example.com. 300 TXT \"verify=1\"\nexample.com. 300 TXT \"v=spf1 mx -all\"").unwrap();
+        let all = managed(&cfg, &name("example.com"), &served, &intends("example.com", SPF));
+        let spf = all.iter().find(|m| m.rtype == "TXT").unwrap();
+        assert_eq!((spf.values.as_slice(), spf.by), (&["\"v=spf1 mx -all\"".to_string()][..], Keeper::Stalwart));
+        assert!(all.iter().any(|m| m.rtype == "CAA" && m.values.is_empty() && m.by == Keeper::Posthold));
+        assert!(all.iter().all(|m| m.rtype != "SOA"));
+    }
+
+    const FILE: &str = "example.com. IN MX 10 mail.example.com.\n\
 _dmarc.example.com. IN TXT \"v=DMARC1; p=reject\"\n\
 v1-ed25519-20261216._domainkey.example.com. IN TXT (\n  \"v=DKIM1; k=ed25519; \"\n  \"p=abc\" )\n\
 _25._tcp.mail.example.com. IN TLSA 3 1 1 ab\n\
 _domainkey.example.com. IN TXT \"v=DKIM2\"\n\
-mail.example.com. IN TXT \"v=spf1 a -all\"\n";
-        let rr = intended_rrsets(zone);
-        assert_eq!(rr.len(), 6);
-        let types: Vec<_> = rr.iter().map(|(o, t)| record_type("example.com", o, t)).collect();
+mail.example.com. IN TXT \"v=spf1 a -all\"\n\
+example.com. IN CAA 0 issue \"letsencrypt.org\"\n\
+www.notexample.com. IN TXT \"elsewhere\"\n";
+
+    #[test]
+    fn intended_are_underscore_names_and_published_types_only() {
         use DnsRecordType::*;
+        let sets = merged(intends("example.com", FILE));
+        let types: Vec<_> = sets.iter().map(|s| record_type(&name("example.com"), &s.key)).collect();
         assert_eq!(types, vec![Some(Tlsa), Some(Dmarc), Some(Dkim2Policy), Some(Mx), Some(Spf), Some(Dkim)]);
+        assert_eq!(sets.iter().filter(|s| s.shared).map(|s| s.key.to_string()).collect::<Vec<_>>(), ["mail.example.com TXT"]);
         let p = DnsManagementProperties::default().publish_records;
-        let counted = rr.iter().filter(|(o, t)| record_type("example.com", o, t).is_none_or(|t| p.contains(&t))).count();
-        assert_eq!(counted, 4);
-        assert!(!in_zone("_dmarc.notexample.com", "example.com"));
+        assert_eq!(domain_rrsets(&name("example.com"), FILE, |t| p.contains(t)).unwrap().len(), 4);
+        // One record that can't be read fails the whole file.
+        assert!(domain_rrsets(&name("example.com"), &format!("{FILE}example.com. IN MX mail.example.com.\n"), |_| true).is_err());
+        assert!(domain_rrsets(&name("example.com"), &format!("{FILE}nonsense\n"), |_| true).is_err());
+    }
+
+    #[test]
+    fn served_values_are_compared_however_knot_prints_them() {
+        let sets = intends("example.com", FILE);
+        let served = "example.com. 300 MX 10 mail.example.com.\n\
+                      _dmarc.example.com. 300 TXT \"v=DMARC1; p=reject\"\n\
+                      v1-ed25519-20261216._domainkey.example.com. 300 TXT \"v=DKIM1; k=ed25519; p=abc\"\n\
+                      _25._tcp.mail.example.com. 300 TLSA 3 1 1 AB\n\
+                      _domainkey.example.com. 300 TXT \"v=DKIM2\"\n\
+                      mail.example.com. 300 TXT \"v=spf1 a -all\"\n";
+        let missing = |text: &str| super::missing(&sets, &Zone::parse(text).unwrap());
+        assert!(missing(served).is_empty(), "{:?}", missing(served));
+        assert_eq!(missing(&served.replace("MX 10", "MX 20")), ["example.com MX has another value"]);
+        assert_eq!(missing(&served.replace("v=spf1 a -all", "verify=1")), ["mail.example.com TXT has another value"]);
+        assert_eq!(missing("").len(), 6);
+    }
+
+    #[test]
+    fn a_shared_txt_may_hold_others_but_one_spf() {
+        let sets = intends("example.com", &format!("{SPF}example.com. IN MX 10 mail.example.com.\n"));
+        let extra = |text: &str, custom: &BTreeSet<Value>| -> Vec<String> {
+            let served = Zone::parse(text).unwrap();
+            sets.iter().flat_map(|s| s.extra(served.get(&s.key), custom)).collect()
+        };
+        let none = BTreeSet::new();
+        let spf = "example.com. 300 TXT \"v=spf1 mx -all\"\n";
+        assert!(extra(&format!("{spf}example.com. 300 TXT \"verify=1\""), &none).is_empty());
+        assert_eq!(extra(&format!("{spf}example.com. 300 TXT \"v=spf1 +all\""), &none), ["\"v=spf1 +all\""]);
+        assert_eq!(extra("example.com. 300 MX 5 mx.example.net.", &none), ["5 mx.example.net."]);
+    }
+
+    #[test]
+    fn two_domains_may_claim_one_name() {
+        // The hostname is a hosted domain inside another one's zone.
+        let sets = merged(
+            [
+                intends("example.com", "box.example.com. IN TXT \"v=spf1 a -all\"\n"),
+                intends("box.example.com", "box.example.com. IN TXT \"v=spf1 mx -all\"\n_dmarc.box.example.com. IN TXT \"v=DMARC1\"\n"),
+            ]
+            .concat(),
+        );
+        assert_eq!(sets.len(), 2);
+        let spf = sets.iter().find(|s| s.key == key("box.example.com", Kind::Txt)).unwrap();
+        assert!(spf.shared && spf.claims.len() == 2);
+        for served in ["v=spf1 a -all", "v=spf1 mx -all"] {
+            let zone = Zone::parse(&format!("box.example.com. 300 TXT \"{served}\"")).unwrap();
+            let served = zone.get(&spf.key);
+            assert!(spf.missing(served).is_none() && spf.extra(served, &BTreeSet::new()).is_empty());
+        }
+        // Its DMARC is Stalwart's alone, though it is not at `_dmarc.<zone>`.
+        assert!(!sets.iter().find(|s| s.key.owner.as_str().starts_with("_dmarc")).unwrap().shared);
+    }
+
+    #[test]
+    fn stale_srv_are_neither_intended_nor_custom() {
+        let intended = intends("example.com", "_imaps._tcp.example.com. IN SRV 0 1 993 mail.example.com.\n");
+        let served = Zone::parse(
+            "_imaps._tcp.example.com. 300 SRV 0 1 993 mail.example.com.\n\
+             _pop3s._tcp.example.com. 300 SRV 0 1 995 mail.example.com.\n\
+             _pop3._tcp.example.com. 300 SRV 0 1 110 other.example.com.\n\
+             _sip._tcp.example.com. 300 SRV 0 1 5060 sip.example.com.\n\
+             example.com. 300 TXT \"x\"",
+        )
+        .unwrap();
+        let custom = BTreeSet::from([key("_sip._tcp.example.com", Kind::Srv)]);
+        let cfg = Config::example();
+        let stale: Vec<&str> = stale_srv_in(&cfg, &served, &intended, &custom).map(|(name, _)| name.as_str()).collect();
+        assert_eq!(stale, ["_pop3s._tcp.example.com"]);
     }
 }

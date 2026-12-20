@@ -33,6 +33,9 @@ pub struct Finding {
     /// What the line is about: `dns`, `web`, `backup`, or a domain.
     pub component: String,
     pub message: String,
+    /// Website certificate this finding describes. Older saved reports lack the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<crate::config::Fqdn>,
     /// What a problem means, in plain words, for the panel. Only on a
     /// finding that is not `ok`, and only where `message` alone is not enough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,7 +125,7 @@ impl Report {
     }
 
     pub fn push(&mut self, level: Level, component: impl Into<String>, message: impl Into<String>) -> Added<'_> {
-        let finding = Finding { level, component: component.into(), message: message.into(), help: None };
+        let finding = Finding { level, component: component.into(), message: message.into(), certificate: None, help: None };
         if self.echo {
             println!("{finding}");
         }
@@ -155,6 +158,11 @@ impl Report {
 pub struct Added<'a>(&'a mut Finding);
 
 impl Added<'_> {
+    pub fn certificate(self, domain: &crate::config::Fqdn) -> Self {
+        self.0.certificate = Some(domain.clone());
+        self
+    }
+
     /// Explains the finding unless it passed: a passing check needs no help.
     pub fn help(self, title: impl Into<String>, detail: impl Into<String>) -> Self {
         if self.0.level != Level::Ok {
@@ -178,7 +186,8 @@ mod tests {
 
     #[test]
     fn prints_as_check_always_has() {
-        let f = Finding { level: Level::Ok, component: "dns".into(), message: "example.org NS served".into(), help: None };
+        let f =
+            Finding { level: Level::Ok, component: "dns".into(), message: "example.org NS served".into(), certificate: None, help: None };
         assert_eq!(f.to_string(), "ok   dns: example.org NS served");
         let mut r = Report::default();
         r.check(false, "web", "nginx running");

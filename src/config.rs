@@ -1,7 +1,7 @@
 //! `posthold.toml`: the single typed source of desired state.
 
-use crate::{paths, system};
-use serde::{Deserialize, Serialize};
+use crate::{paths, records::DnsRecord, system};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -43,6 +43,19 @@ const CHILD_ROOM: usize = "_acme-challenge.ua-auto-config.".len();
 /// `ns1.`, `ns2.` and its own certificate's challenge go in front of it.
 const HOST_ROOM: usize = "_acme-challenge.".len();
 
+/// Labels reserved by Posthold. Hosted names have room for these at validation.
+#[derive(Clone, Copy, Debug)]
+pub struct HostLabel(&'static str);
+
+impl HostLabel {
+    pub const MAIL: [Self; 4] = [Self("autoconfig"), Self("autodiscover"), Self("mta-sts"), Self("ua-auto-config")];
+    pub const HOSTMASTER: Self = Self("hostmaster");
+    pub const WWW: Self = Self("www");
+    pub const NS1: Self = Self("ns1");
+    pub const NS2: Self = Self("ns2");
+    pub const PANEL: Self = Self("admin");
+}
+
 impl Fqdn {
     pub fn as_str(&self) -> &str {
         &self.0
@@ -51,11 +64,11 @@ impl Fqdn {
     pub fn is_in(&self, zone: &Fqdn) -> bool {
         self.0 == zone.0 || self.0.ends_with(&format!(".{}", zone.0))
     }
-    /// `label.self`. Not checked again: `Config::validate` keeps hosted
+    /// `label.self`. The configuration keeps hosted
     /// names short enough for every label Posthold adds.
-    pub fn child(&self, label: &str) -> Fqdn {
+    pub fn child(&self, HostLabel(label): HostLabel) -> Fqdn {
         debug_assert!("_acme-challenge.".len() + label.len() < CHILD_ROOM, "{label} is longer than CHILD_ROOM allows");
-        Fqdn(format!("{label}.{}", self.0))
+        Fqdn::try_from(format!("{label}.{}", self.0)).expect("configured name has room for a service label")
     }
 }
 
@@ -151,7 +164,8 @@ impl TxtValue {
     }
 }
 
-/// An email address: `local@domain`, with a valid domain.
+/// An email address: `local@domain`. The domain is an [`Fqdn`], so it is kept
+/// lowercase and without a final dot; the part before the `@` stays as typed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Email(String);
@@ -159,15 +173,14 @@ pub struct Email(String);
 impl TryFrom<String> for Email {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
-        let s = s.trim().to_string();
-        match s.split_once('@') {
-            Some((local, domain))
-                if !local.is_empty() && !local.contains(char::is_whitespace) && Fqdn::try_from(domain.to_string()).is_ok() =>
-            {
-                Ok(Email(s))
-            }
-            _ => Err(format!("invalid email address {s:?}")),
+        let s = s.trim();
+        let invalid = || format!("invalid email address {s:?}");
+        let (local, domain) = s.split_once('@').ok_or_else(invalid)?;
+        if local.is_empty() || local.contains(char::is_whitespace) {
+            return Err(invalid());
         }
+        let domain = Fqdn::try_from(domain.to_string()).map_err(|_| invalid())?;
+        Ok(Email(format!("{local}@{domain}")))
     }
 }
 
@@ -195,24 +208,39 @@ impl fmt::Display for Email {
 #[serde(try_from = "String", into = "String")]
 pub struct PublicIpv4(Ipv4Addr);
 
+/// The two IPv4 policies share one classification. Only local or shared
+/// networks permit HTTP storage. Other special addresses satisfy neither policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ipv4Scope {
+    Public,
+    LocalOrShared,
+    OtherSpecial,
+}
+
+impl From<Ipv4Addr> for Ipv4Scope {
+    fn from(ip: Ipv4Addr) -> Self {
+        match ip.octets() {
+            // RFC 6598 shared address space includes Tailscale addresses.
+            [100, 64..=127, ..] => Self::LocalOrShared,
+            _ if ip.is_private() || ip.is_loopback() => Self::LocalOrShared,
+            [0 | 224..=255, ..] | [169, 254, ..] | [192, 0, 0 | 2, _] | [198, 18 | 19, ..] | [198, 51, 100, _] | [203, 0, 113, _] => {
+                Self::OtherSpecial
+            }
+            _ => Self::Public,
+        }
+    }
+}
+
 impl TryFrom<String> for PublicIpv4 {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
         let ip: Ipv4Addr = s.trim().parse().map_err(|_| format!("invalid IPv4 address {s:?}"))?;
-        let [a, b, c, _] = ip.octets();
-        let special = a == 0
-            || a == 10
-            || a == 127
-            || a >= 224
-            || (a == 100 && b & 0xc0 == 64)
-            || (a == 169 && b == 254)
-            || (a == 172 && b & 0xf0 == 16)
-            || (a == 192 && b == 0 && (c == 0 || c == 2))
-            || (a == 192 && b == 168)
-            || (a == 198 && b & 0xfe == 18)
-            || (a == 198 && b == 51 && c == 100)
-            || (a == 203 && b == 0 && c == 113);
-        if special { Err(format!("{ip} is not a public address: other mail servers cannot reach it")) } else { Ok(PublicIpv4(ip)) }
+        match Ipv4Scope::from(ip) {
+            Ipv4Scope::Public => Ok(PublicIpv4(ip)),
+            Ipv4Scope::LocalOrShared | Ipv4Scope::OtherSpecial => {
+                Err(format!("{ip} is not a public address: other mail servers cannot reach it"))
+            }
+        }
     }
 }
 
@@ -275,9 +303,8 @@ impl fmt::Display for PublicIpv6 {
     }
 }
 
-/// An S3 endpoint URL. HTTPS, except plain HTTP to a private IPv4 address
-/// (a storage server on the same network): credentials never cross the
-/// internet unencrypted.
+/// HTTP is an explicit exception for private, shared and loopback IPv4.
+/// Other addresses rejected for public mail hosting still require HTTPS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct S3Endpoint(String);
@@ -301,10 +328,12 @@ impl TryFrom<String> for S3Endpoint {
         } else if let Some(rest) = s.strip_prefix("http://") {
             let host = host_port(rest);
             let ip = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h);
-            if port_ok(&host) && ip.parse::<Ipv4Addr>().is_ok() && PublicIpv4::try_from(ip.to_string()).is_err() {
+            if port_ok(&host) && ip.parse::<Ipv4Addr>().is_ok_and(|ip| Ipv4Scope::from(ip) == Ipv4Scope::LocalOrShared) {
                 return Ok(S3Endpoint(s));
             }
-            return Err(format!("{s}: use https://, plain http:// is allowed only to a private IPv4 address"));
+            return Err(format!(
+                "{s}: use https://, plain http:// is allowed only to private, shared (100.64.0.0/10) or loopback IPv4 addresses"
+            ));
         }
         Err(format!("invalid S3 endpoint {s:?}, e.g. https://fsn1.your-objectstorage.com"))
     }
@@ -391,10 +420,11 @@ pub struct BackupTarget {
     pub bucket: Bucket,
 }
 
-/// `/etc/posthold/posthold.toml`. Everything else Posthold manages derives from it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `/etc/posthold/posthold.toml` as written: each value is valid on its own,
+/// but not yet checked against the others. Only a [`Config`] made from it is used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+pub struct ConfigFile {
     /// The server's own name; `ns1` and `ns2` live under it.
     pub hostname: Fqdn,
     /// Public IPv4 address, published in A and glue records.
@@ -411,22 +441,62 @@ pub struct Config {
     #[serde(default)]
     pub backup: Backup,
     /// Custom DNS records, `[[record]]` tables, beside what Posthold and Stalwart publish.
-    #[serde(default, rename = "record", skip_serializing_if = "Vec::is_empty")]
-    pub records: Vec<crate::records::DnsRecord>,
+    #[serde(default, rename = "record", skip_serializing_if = "Vec::is_empty", deserialize_with = "known_records")]
+    pub records: Vec<DnsRecord>,
 }
 
-impl Config {
-    pub fn load() -> Result<Self, String> {
-        let path = paths::CONFIG;
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e} (run `posthold install` first)"))?;
-        let cfg: Config = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-        cfg.validate().map_err(|e| format!("{path}: {e}"))?;
-        Ok(cfg)
+/// The `[[record]]` tables, refusing a key the record does not have. serde's
+/// `deny_unknown_fields` does not work on [`DnsRecord`], whose data is
+/// flattened, so a key is unknown when the parsed record does not write it back.
+fn known_records<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DnsRecord>, D::Error> {
+    struct Known(DnsRecord);
+    impl<'de> Deserialize<'de> for Known {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let given = toml::Table::deserialize(d)?;
+            let record = DnsRecord::deserialize(toml::Value::Table(given.clone())).map_err(|e| D::Error::custom(e.message()))?;
+            let written = toml::Value::try_from(&record).map_err(D::Error::custom)?;
+            // The default TTL is not written back.
+            match given.keys().find(|k| *k != "ttl" && written.get(k.as_str()).is_none()) {
+                Some(k) => Err(D::Error::custom(format!("unknown field `{k}` in record {record}"))),
+                None => Ok(Known(record)),
+            }
+        }
     }
+    Ok(Vec::<Known>::deserialize(d)?.into_iter().map(|k| k.0).collect())
+}
 
-    pub fn validate(&self) -> Result<(), String> {
+/// The desired state, valid as a whole: at least one hosted domain, none
+/// twice, the hostname inside one, and no record that collides with
+/// Posthold's. It can be read (through `Deref`) but not changed: a change is
+/// a [`ConfigEdit`], which makes a new one, checked again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ConfigFile", into = "ConfigFile")]
+pub struct Config {
+    file: ConfigFile,
+    desired: crate::desired::DesiredState,
+}
+
+impl std::ops::Deref for Config {
+    type Target = ConfigFile;
+    fn deref(&self) -> &ConfigFile {
+        &self.file
+    }
+}
+
+impl From<Config> for ConfigFile {
+    fn from(cfg: Config) -> ConfigFile {
+        cfg.file
+    }
+}
+
+impl ConfigFile {
+    /// What the values must satisfy together.
+    fn check_domains(&self) -> Result<&Fqdn, String> {
         if self.domains.is_empty() {
             return Err("domains must list at least one domain".into());
+        }
+        if let Some((_, twice)) = self.domains.iter().enumerate().find(|(i, d)| self.domains[..*i].contains(d)) {
+            return Err(format!("domains lists {twice} twice"));
         }
         // Names go under hosted domains (`hostmaster.` for the SOA, `www.`,
         // `admin.`, `ua-auto-config.`), each with an `_acme-challenge.` name
@@ -452,38 +522,120 @@ impl Config {
                 self.admin_email
             ));
         }
-        crate::records::validate(self)
+        Ok(&self.domains[0])
+    }
+}
+
+impl TryFrom<ConfigFile> for Config {
+    type Error = String;
+    fn try_from(file: ConfigFile) -> Result<Self, String> {
+        let primary = file.check_domains()?;
+        let desired = crate::desired::DesiredState::compile(&file, primary);
+        let cfg = Config { file, desired };
+        crate::records::validate(&cfg)?;
+        Ok(cfg)
+    }
+}
+
+/// One change to `posthold.toml`. The panel, `backup setup` and `restore`
+/// all change it through [`Config::edited`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigEdit {
+    AddRecord(DnsRecord),
+    RemoveRecord(DnsRecord),
+    /// Hosted after the ones already there, so the primary domain stays.
+    AddDomain(Fqdn),
+    /// `local` under `[backup]`.
+    LocalBackup(bool),
+    /// The bucket `backup setup` chose.
+    OffSiteBackup(BackupTarget),
+    /// A restore onto another server: its addresses, and the bucket it came
+    /// from, or none.
+    MoveTo {
+        ipv4: PublicIpv4,
+        ipv6: Option<PublicIpv6>,
+        s3: Option<BackupTarget>,
+    },
+}
+
+impl Config {
+    pub fn load() -> Result<Self, String> {
+        let path = paths::CONFIG;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e} (run `posthold install` first)"))?;
+        Config::parse(&text).map_err(|e| format!("{path}: {e}"))
+    }
+
+    /// The text of a `posthold.toml`, parsed and checked.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str::<ConfigFile>(text).map_err(|e| e.to_string())?.try_into()
+    }
+
+    /// This config with one change, checked as a whole. Nothing is saved.
+    pub fn edited(&self, edit: &ConfigEdit) -> Result<Config, String> {
+        let mut file = self.file.clone();
+        match edit {
+            ConfigEdit::AddRecord(record) if file.records.contains(record) => {
+                return Err(format!("{record} is already in posthold.toml"));
+            }
+            ConfigEdit::AddRecord(record) => file.records.push(record.clone()),
+            ConfigEdit::RemoveRecord(record) => {
+                let at = file.records.iter().position(|r| r == record).ok_or_else(|| format!("{record} is not in posthold.toml"))?;
+                file.records.remove(at);
+            }
+            ConfigEdit::AddDomain(domain) if file.domains.contains(domain) => {
+                return Err(format!("{domain} is already a hosted domain"));
+            }
+            ConfigEdit::AddDomain(domain) => file.domains.push(domain.clone()),
+            ConfigEdit::LocalBackup(on) => file.backup.local = *on,
+            ConfigEdit::OffSiteBackup(target) => file.backup.s3 = Some(target.clone()),
+            ConfigEdit::MoveTo { ipv4, ipv6, s3 } => {
+                file.ipv4 = *ipv4;
+                file.ipv6 = *ipv6;
+                file.backup.s3 = s3.clone();
+            }
+        }
+        file.try_into()
+    }
+
+    pub fn desired(&self) -> &crate::desired::DesiredState {
+        &self.desired
     }
 
     /// Writes `posthold.toml`, the only writer of it. The file on disk is
     /// changed in place, so comments and order survive wherever a value did
     /// not change; a new file gets a header.
     pub fn save(&self) -> Result<(), String> {
-        self.validate()?;
-        let old = std::fs::read_to_string(paths::CONFIG).unwrap_or_default();
-        let text = self.merged_into(&old)?;
-        system::write_file(paths::CONFIG, &text, 0o644, system::ROOT).map(|_| ())
+        match std::fs::read_to_string(paths::CONFIG) {
+            Ok(old) => self.save_over(&old),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.save_over(""),
+            Err(e) => Err(format!("{}: {e}", paths::CONFIG)),
+        }
+    }
+
+    /// Writes `posthold.toml` as `old` with this config's values: `restore`
+    /// passes the backup's text, so its comments come back too.
+    pub fn save_over(&self, old: &str) -> Result<(), String> {
+        system::write_file(paths::CONFIG, &self.merged_into(old)?, 0o644, system::ROOT).map(|_| ())
     }
 
     /// `old` with this config's values: unchanged keys and `[[record]]`
     /// tables keep their text and comments, changed ones are replaced, and
-    /// missing ones removed. Checked by reading the result back.
+    /// missing ones removed. Checked by reading the result back. Both sides
+    /// are compared as parsed, so `Example.COM`, or a default left out or
+    /// written down, is not a change.
     fn merged_into(&self, old: &str) -> Result<String, String> {
-        let new_text = toml::to_string(self).map_err(|e| e.to_string())?;
+        let table = |file: &ConfigFile| toml::Table::try_from(file).map_err(|e| e.to_string());
+        let new_text = toml::to_string(&self.file).map_err(|e| e.to_string())?;
         let fresh = || format!("{HEADER}{new_text}");
-        let (Ok(mut doc), Ok(old_value)) = (old.parse::<toml_edit::DocumentMut>(), toml::from_str::<toml::Table>(old)) else {
+        let (Ok(mut doc), Ok(old_file)) = (old.parse::<toml_edit::DocumentMut>(), toml::from_str::<ConfigFile>(old)) else {
             return Ok(fresh());
         };
-        if old.trim().is_empty() {
-            return Ok(fresh());
-        }
         let new_doc: toml_edit::DocumentMut = new_text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
-        let new_value: toml::Table = toml::from_str(&new_text).map_err(|e| e.to_string())?;
-        merge(doc.as_table_mut(), &old_value, new_doc.as_table(), &new_value);
+        merge(doc.as_table_mut(), &table(&old_file)?, new_doc.as_table(), &table(&self.file)?);
         let text = doc.to_string();
         // A merge that reads back differently is a bug here, not a reason to write it.
-        match toml::from_str::<toml::Table>(&text) {
-            Ok(back) if back == new_value => Ok(text),
+        match toml::from_str::<ConfigFile>(&text) {
+            Ok(back) if back == self.file => Ok(text),
             _ => Ok(fresh()),
         }
     }
@@ -497,7 +649,7 @@ impl Config {
     /// `example.org`, is served from its parent's zone, as Mail-in-a-Box
     /// does: a subdomain has no registrar to delegate it.
     pub fn zones(&self) -> impl Iterator<Item = &Fqdn> {
-        self.domains.iter().filter(|d| !self.domains.iter().any(|p| p != *d && d.is_in(p)))
+        self.desired.zones.iter()
     }
 
     /// The zone that serves `name`, if a hosted zone contains it.
@@ -508,7 +660,7 @@ impl Config {
     /// What `zone`'s registrar needs so resolvers ask this server: install
     /// prints it, and the panel shows it for a domain not delegated yet.
     pub fn delegation(&self, zone: &Fqdn) -> Delegation {
-        let nameservers = [self.hostname.child("ns1"), self.hostname.child("ns2")];
+        let nameservers = self.desired.nameservers.clone();
         let glue = if nameservers[0].is_in(zone) {
             [Some(IpAddr::V4(self.ipv4.addr())), self.ipv6.map(|ip| IpAddr::V6(ip.addr()))].into_iter().flatten().collect()
         } else {
@@ -526,6 +678,39 @@ pub struct Delegation {
     /// The addresses for both nameservers' glue records, when the zone needs
     /// them: IPv4, and IPv6 when `ipv6` is set. Empty otherwise.
     pub glue: Vec<IpAddr>,
+}
+
+/// For tests, here and in other modules: configs to start from, and variations
+/// of them, checked like any other.
+#[cfg(test)]
+impl Config {
+    /// `posthold.example.toml`.
+    pub fn example() -> Config {
+        Config::parse(include_str!("../posthold.example.toml")).unwrap()
+    }
+
+    /// The example with another hostname and other hosted domains. Its
+    /// `admin_email` is outside any of them.
+    pub fn hosting(hostname: &str, domains: &[&str]) -> Config {
+        let name = |s: &str| Fqdn::try_from(s.to_string()).unwrap();
+        Config::example().with(|f| {
+            f.hostname = name(hostname);
+            f.domains = domains.iter().map(|d| name(d)).collect();
+            f.admin_email = "admin@elsewhere.test".to_string().try_into().unwrap();
+        })
+    }
+
+    /// This config with any change; panics when the result is not valid.
+    pub fn with(&self, change: impl FnOnce(&mut ConfigFile)) -> Config {
+        self.try_with(change).unwrap()
+    }
+
+    /// This config with any change, or why it is not valid.
+    pub fn try_with(&self, change: impl FnOnce(&mut ConfigFile)) -> Result<Config, String> {
+        let mut file = self.file.clone();
+        change(&mut file);
+        file.try_into()
+    }
 }
 
 const HEADER: &str = "# Posthold desired state. Edit, then run `posthold apply`.\n";
@@ -613,16 +798,27 @@ fn merge(doc: &mut toml_edit::Table, old: &toml::Table, new_doc: &toml_edit::Tab
 
 #[cfg(test)]
 mod tests {
-    use super::{Backup, Bucket, Config, PublicIpv4, PublicIpv6, S3Endpoint};
+    use super::{Backup, Bucket, Config, ConfigEdit, DnsRecord, Email, Fqdn, PublicIpv4, PublicIpv6, S3Endpoint};
+
+    const BASE: &str =
+        "hostname = \"mail.example.com\"\nipv4 = \"45.10.20.30\"\nadmin_email = \"me@example.net\"\ndomains = [\"example.com\"]\n";
+
+    fn name(s: &str) -> Fqdn {
+        Fqdn::try_from(s.to_string()).unwrap()
+    }
+
+    fn record(text: &str) -> DnsRecord {
+        toml::from_str(text).unwrap()
+    }
 
     #[test]
     fn glue_only_for_the_hostnames_zone_with_both_addresses() {
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
         let (com, org) = (cfg.domains[0].clone(), cfg.domains[1].clone());
         let glue = |cfg: &Config, zone| cfg.delegation(zone).glue.iter().map(|ip| ip.to_string()).collect::<Vec<_>>();
         assert_eq!(glue(&cfg, &com), ["1.2.3.4"]);
         assert!(glue(&cfg, &org).is_empty());
-        cfg.ipv6 = Some(PublicIpv6::try_from("2a01:4f8:c17::1".to_string()).unwrap());
+        let cfg = cfg.with(|f| f.ipv6 = Some(PublicIpv6::try_from("2a01:4f8:c17::1".to_string()).unwrap()));
         assert_eq!(glue(&cfg, &com), ["1.2.3.4", "2a01:4f8:c17::1"]);
         assert!(glue(&cfg, &org).is_empty());
         assert_eq!(cfg.delegation(&org).nameservers.map(|n| n.to_string()), ["ns1.mail.example.com", "ns2.mail.example.com"]);
@@ -630,46 +826,79 @@ mod tests {
 
     #[test]
     fn admin_email_cannot_be_a_hosted_postmaster() {
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
-        cfg.admin_email = super::Email::try_from(format!("PostMaster@{}", cfg.domains[0])).unwrap();
-        assert!(cfg.validate().unwrap_err().contains("forward to itself"));
+        // However its domain is written.
+        for email in ["PostMaster@example.com", "postmaster@Example.COM", "postmaster@example.com."] {
+            let refused = Config::example().try_with(|f| f.admin_email = Email::try_from(email.to_string()).unwrap()).unwrap_err();
+            assert!(refused.contains("forward to itself"), "{email}: {refused}");
+        }
+    }
+
+    #[test]
+    fn email_domains_are_normalized() {
+        let email = |s: &str| Email::try_from(s.to_string()).map(String::from);
+        assert_eq!(email(" Me.Too@Example.NET. ").unwrap(), "Me.Too@example.net");
+        for bad in ["example.net", "@example.net", "a b@example.net", "a@b@example.net", "me@", "me@localhost"] {
+            assert!(email(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn domains_are_unique_and_at_least_one() {
+        let domains = |list: &str| Config::parse(&BASE.replace("[\"example.com\"]", list)).map(|_| ());
+        assert!(domains("[]").unwrap_err().contains("at least one"));
+        assert_eq!(domains("[\"example.com\", \"Example.COM.\"]").unwrap_err(), "domains lists example.com twice");
+        assert!(domains("[\"example.org\"]").unwrap_err().contains("must be inside"));
+        // serde's way in checks the same.
+        assert!(toml::from_str::<Config>(&BASE.replace("[\"example.com\"]", "[]")).is_err());
+    }
+
+    #[test]
+    fn unknown_keys_are_refused_everywhere() {
+        let with = |extra: &str| Config::parse(&format!("{BASE}{extra}"));
+        let a = "[[record]]\nname = \"home.example.com\"\ntype = \"A\"\nvalue = \"203.0.113.24\"\n";
+        let mx = "[[record]]\nname = \"lists.example.com\"\ntype = \"MX\"\nvalue = \"mx.example.net\"\npriority = 5\n";
+        assert_eq!(with(&format!("{a}ttl = 3600\n{mx}ttl = 300\n")).unwrap().records.len(), 2);
+        for (extra, key) in [
+            ("colour = 1\n".to_string(), "colour"),
+            ("[backup]\nremote = true\n".to_string(), "remote"),
+            (format!("{a}tll = 300\n"), "tll"),
+            // Known for another type only.
+            (format!("{a}priority = 5\n"), "priority"),
+            (format!("{mx}weight = 5\n"), "weight"),
+        ] {
+            let e = with(&extra).unwrap_err();
+            assert!(e.contains("unknown field") && e.contains(key), "{extra}: {e}");
+        }
+        assert!(with(&mx.replace("priority = 5\n", "")).unwrap_err().contains("priority"));
     }
 
     #[test]
     fn hosted_names_leave_room_for_the_labels_posthold_adds() {
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
         // Exactly at the limit, and one character over: `<label>.example.com`.
-        let named =
-            |len: usize| super::Fqdn::try_from(format!("{a}.{a}.{a}.{}.example.com", "b".repeat(len - 195), a = "a".repeat(60))).unwrap();
+        let named = |len: usize| name(&format!("{a}.{a}.{a}.{}.example.com", "b".repeat(len - 195), a = "a".repeat(60)));
         let (ok, too_long) = (named(253 - super::CHILD_ROOM), named(254 - super::CHILD_ROOM));
         assert_eq!((ok.as_str().len(), too_long.as_str().len()), (253 - super::CHILD_ROOM, 254 - super::CHILD_ROOM));
-        cfg.domains.push(ok.clone());
-        assert!(cfg.validate().is_ok());
-        cfg.domains.push(too_long);
-        assert!(cfg.validate().unwrap_err().contains("too long"));
-        cfg.domains.pop();
+        let cfg = cfg.edited(&ConfigEdit::AddDomain(ok.clone())).unwrap();
+        assert!(cfg.edited(&ConfigEdit::AddDomain(too_long)).unwrap_err().contains("too long"));
         // Every name Posthold adds, and its certificate challenge, fits.
-        for label in crate::web::STALWART_LABELS.iter().chain(&["hostmaster", "www", "ns1", "ns2", crate::web::PANEL_LABEL]) {
+        use super::HostLabel;
+        for label in
+            HostLabel::MAIL.into_iter().chain([HostLabel::HOSTMASTER, HostLabel::WWW, HostLabel::NS1, HostLabel::NS2, HostLabel::PANEL])
+        {
             let child = ok.child(label);
-            assert!(super::Fqdn::try_from(child.to_string()).is_ok(), "{label}");
-            assert!(format!("_acme-challenge.{child}").len() <= 253, "{label}");
+            assert!(Fqdn::try_from(child.to_string()).is_ok(), "{label:?}");
+            assert!(format!("_acme-challenge.{child}").len() <= 253, "{label:?}");
         }
         // The hostname needs room only for its own names, unless it is also a domain.
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
-        let host =
-            |len: usize| super::Fqdn::try_from(format!("{a}.{a}.{a}.{}.example.com", "h".repeat(len - 195), a = "a".repeat(60))).unwrap();
-        cfg.hostname = host(253 - super::HOST_ROOM);
-        assert!(cfg.validate().is_ok(), "{}", cfg.validate().unwrap_err());
-        assert!(format!("_acme-challenge.{}", cfg.hostname).len() <= 253 && cfg.hostname.child("ns1").as_str().len() <= 253);
-        cfg.hostname = host(254 - super::HOST_ROOM);
-        assert!(cfg.validate().unwrap_err().contains("too long"));
+        let cfg = Config::example().with(|f| f.hostname = named(253 - super::HOST_ROOM));
+        assert!(format!("_acme-challenge.{}", cfg.hostname).len() <= 253 && cfg.hostname.child(HostLabel::NS1).as_str().len() <= 253);
+        assert!(cfg.try_with(|f| f.hostname = named(254 - super::HOST_ROOM)).unwrap_err().contains("too long"));
     }
 
     #[test]
     fn a_subdomain_is_served_from_its_parents_zone() {
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
-        let name = |s: &str| super::Fqdn::try_from(s.to_string()).unwrap();
-        cfg.domains = vec![name("example.org"), name("box.example.org"), name("example.net"), name("notexample.org")];
+        let cfg = Config::hosting("mail.example.org", &["example.org", "box.example.org", "example.net", "notexample.org"]);
         let zones: Vec<&str> = cfg.zones().map(|z| z.as_str()).collect();
         assert_eq!(zones, ["example.org", "example.net", "notexample.org"]);
         assert_eq!(cfg.zone_of(&name("box.example.org")).map(|z| z.as_str()), Some("example.org"));
@@ -679,32 +908,64 @@ mod tests {
     }
 
     #[test]
+    fn edits_make_a_new_checked_config() {
+        let cfg = Config::example();
+        let home = record("name = \"home.example.com\"\ntype = \"A\"\nvalue = \"203.0.113.24\"");
+        let added = cfg.edited(&ConfigEdit::AddRecord(home.clone())).unwrap();
+        assert_eq!((cfg.records.len(), &added.records[..]), (0, &[home.clone()][..]));
+        assert!(added.edited(&ConfigEdit::AddRecord(home.clone())).unwrap_err().contains("already"));
+        assert_eq!(added.edited(&ConfigEdit::RemoveRecord(home.clone())).unwrap(), cfg);
+        assert!(cfg.edited(&ConfigEdit::RemoveRecord(home)).unwrap_err().contains("is not in posthold.toml"));
+
+        assert!(cfg.edited(&ConfigEdit::AddDomain(name("example.org"))).unwrap_err().contains("already a hosted domain"));
+        let more = cfg.edited(&ConfigEdit::AddDomain(name("example.dev"))).unwrap();
+        assert_eq!((more.primary(), more.domains.last()), (cfg.primary(), Some(&name("example.dev"))));
+
+        assert!(!cfg.edited(&ConfigEdit::LocalBackup(false)).unwrap().backup.local);
+        let target = cfg.backup.s3.clone().unwrap();
+        let local_only = cfg.with(|f| f.backup.s3 = None);
+        assert_eq!(local_only.edited(&ConfigEdit::OffSiteBackup(target)).unwrap(), cfg);
+
+        // A move is checked with the records that came along: this AAAA is
+        // fine without ipv6, and Posthold's own with it.
+        let www =
+            cfg.edited(&ConfigEdit::AddRecord(record("name = \"www.example.com\"\ntype = \"AAAA\"\nvalue = \"2a01:4f8::2\""))).unwrap();
+        let ipv4 = PublicIpv4::try_from("5.6.7.8".to_string()).unwrap();
+        let ipv6 = PublicIpv6::try_from("2a01:4f8::1".to_string()).ok();
+        assert!(www.edited(&ConfigEdit::MoveTo { ipv4, ipv6, s3: None }).unwrap_err().contains("Posthold publishes the AAAA"));
+        let moved = www.edited(&ConfigEdit::MoveTo { ipv4, ipv6: None, s3: None }).unwrap();
+        assert_eq!((moved.ipv4, moved.ipv6, &moved.backup), (ipv4, None, &Backup::default()));
+    }
+
+    #[test]
     fn save_keeps_comments_and_changes_only_what_differs() {
         let old = "# Mine: keep this.\nhostname = \"mail.example.com\"\nipv4 = \"1.2.3.4\" # the old box\nadmin_email = \"me@example.net\"\ndomains = [\"example.com\"]\n\n# Nightly.\n[backup]\nlocal = true\n\n# For the blog.\n[[record]]\nname = \"blog.example.com\"\ntype = \"CNAME\"\nvalue = \"example.github.io\"\n\n# Search console.\n[[record]]\nname = \"example.com\"\ntype = \"TXT\"\nvalue = \"google-site-verification=abc\"\n";
-        let mut cfg: Config = toml::from_str(old).unwrap();
+        let cfg = Config::parse(old).unwrap();
         // Unchanged: the same text.
         assert_eq!(cfg.merged_into(old).unwrap(), old);
         // One record removed, one added, the local copy off.
-        cfg.records.remove(0);
-        cfg.records.push(toml::from_str("name = \"home.example.com\"\ntype = \"A\"\nvalue = \"203.0.113.24\"\nttl = 300").unwrap());
-        cfg.backup.local = false;
+        let cfg = cfg.with(|f| {
+            f.records.remove(0);
+            f.records.push(record("name = \"home.example.com\"\ntype = \"A\"\nvalue = \"203.0.113.24\"\nttl = 300"));
+            f.backup.local = false;
+        });
         let text = cfg.merged_into(old).unwrap();
         for kept in ["# Mine: keep this.", "# the old box", "# Nightly.", "# Search console.", "google-site-verification=abc"] {
             assert!(text.contains(kept), "{kept} lost:\n{text}");
         }
         assert!(!text.contains("blog.example.com") && text.contains("home.example.com") && text.contains("local = false"), "{text}");
-        let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!((back.records, back.backup), (cfg.records.clone(), cfg.backup.clone()));
+        assert_eq!(Config::parse(&text).unwrap(), cfg);
         // A domain added, and the IPv4 changed: the comments around them stay.
         let commented = old.replace("domains = [\"example.com\"]", "# Mine.\ndomains = [\"example.com\"] # primary first");
-        let mut more: Config = toml::from_str(&commented).unwrap();
-        more.domains.push("example.dev".to_string().try_into().unwrap());
-        more.ipv4 = PublicIpv4::try_from("5.6.7.8".to_string()).unwrap();
+        let more = Config::parse(&commented).unwrap().with(|f| {
+            f.domains.push(name("example.dev"));
+            f.ipv4 = PublicIpv4::try_from("5.6.7.8".to_string()).unwrap();
+        });
         let text = more.merged_into(&commented).unwrap();
         for kept in ["# Mine.\ndomains = [\"example.com\", \"example.dev\"] # primary first\n", "ipv4 = \"5.6.7.8\" # the old box"] {
             assert!(text.contains(kept), "{kept} lost:\n{text}");
         }
-        assert_eq!(toml::from_str::<Config>(&text).unwrap().domains, more.domains);
+        assert_eq!(Config::parse(&text).unwrap(), more);
         // A new file, or one that doesn't parse: written whole, with the header.
         for broken in ["", "not toml ["] {
             assert!(cfg.merged_into(broken).unwrap().starts_with(super::HEADER));
@@ -712,22 +973,28 @@ mod tests {
     }
 
     #[test]
-    fn example_config_is_valid() {
-        let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
-        cfg.validate().unwrap();
+    fn save_keeps_values_written_another_way() {
+        // Capitals, a default written down, and no [backup] at all.
+        let old = "# Mine.\nhostname = \"Mail.Example.com\" # host\nipv4 = \"1.2.3.4\"\nadmin_email = \"me@Example.NET\"\ndomains = [\"Example.COM\", \"example.org\"]\n\n# The house.\n[[record]]\nname = \"Home.example.com\"\ntype = \"A\"\nvalue = \"203.0.113.24\"\nttl = 3600\n";
+        let cfg = Config::parse(old).unwrap();
+        assert_eq!(cfg.merged_into(old).unwrap(), old);
+        let more = cfg.edited(&ConfigEdit::AddDomain(name("example.dev"))).unwrap();
+        let want = old.replace("\"example.org\"]", "\"example.org\", \"example.dev\"]");
+        assert_eq!(more.merged_into(old).unwrap(), want);
+        let off = cfg.edited(&ConfigEdit::LocalBackup(false)).unwrap();
+        let text = off.merged_into(old).unwrap();
+        assert!(text.contains("# The house.") && text.contains("\"Example.COM\""), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), off);
     }
 
     #[test]
     fn backup_defaults_to_local() {
-        let mut cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
         assert!(cfg.backup.local && cfg.backup.s3.is_some());
-        cfg.backup = Backup::default();
-        let text = toml::to_string(&cfg).unwrap();
-        let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.backup, Backup { local: true, s3: None });
+        let text = toml::to_string(&cfg.with(|f| f.backup = Backup::default())).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().backup, Backup { local: true, s3: None });
         // Written before the section existed: local on, no bucket.
-        let without = text.split("[backup]").next().unwrap();
-        assert_eq!(toml::from_str::<Config>(without).unwrap().backup, Backup::default());
+        assert_eq!(Config::parse(BASE).unwrap().backup, Backup::default());
         assert!(Backup { local: false, s3: None }.is_off());
     }
 
@@ -737,13 +1004,27 @@ mod tests {
             "https://fsn1.your-objectstorage.com",
             "https://s3.eu-central-1.amazonaws.com/",
             "http://10.0.0.5:9000",
+            "http://172.16.0.1",
+            "http://192.168.1.5:9000/",
+            "http://127.0.0.1:9000",
             "https://minio.lan:9000",
+            "http://100.64.0.0:9000",
+            "http://100.101.5.2:9000",
+            "http://100.127.255.255:9000",
         ] {
             assert!(S3Endpoint::try_from(ok.to_string()).is_ok(), "{ok}");
         }
         for bad in [
             "http://s3.amazonaws.com",
             "http://45.10.20.30:9000",
+            // Not public, but not this network either.
+            "http://0.0.0.0:9000",
+            "http://100.63.255.255:9000",
+            "http://100.128.0.0:9000",
+            "http://169.254.169.254",
+            "http://203.0.113.1:9000",
+            "http://224.0.0.1:9000",
+            "http://255.255.255.255",
             "s3.amazonaws.com",
             "ftp://x.example.com",
             "https://",
@@ -817,11 +1098,11 @@ mod tests {
             assert!(PublicIpv6::try_from(bad.to_string()).is_err(), "{bad}");
         }
         // Optional: a config without it is IPv4 only, and saving keeps it out.
-        let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let cfg = Config::example();
         assert!(cfg.ipv6.is_none() && !toml::to_string(&cfg).unwrap().contains("ipv6"));
         let text = "hostname = \"mail.example.com\"\nipv4 = \"45.10.20.30\"\nipv6 = \"2a01:4f8::1\"\nadmin_email = \"me@example.net\"\ndomains = [\"example.com\"]\n";
-        let cfg: Config = toml::from_str(text).unwrap();
+        let cfg = Config::parse(text).unwrap();
         assert_eq!(cfg.ipv6.map(|ip| ip.to_string()).as_deref(), Some("2a01:4f8::1"));
-        assert!(toml::from_str::<Config>(&text.replace("2a01:4f8::1", "fe80::1")).is_err());
+        assert!(Config::parse(&text.replace("2a01:4f8::1", "fe80::1")).is_err());
     }
 }

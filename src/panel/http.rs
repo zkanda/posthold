@@ -76,7 +76,7 @@ pub fn run() -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let cfg = crate::config::Config::load()?;
     // Without a panel name nginx sends nothing here; the router still needs one.
-    let name = panel::hostname(&cfg).unwrap_or_else(|| cfg.primary().child(crate::web::PANEL_LABEL));
+    let name = panel::hostname(&cfg).unwrap_or_else(|| cfg.primary().child(crate::config::HostLabel::PANEL));
     let app = router(&cfg.hostname, &name);
     let path = paths::PANEL_SOCKET;
     // Left by a process that did not exit cleanly.
