@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.20] - 2026-12-21
+
 ### Added
 
 - `posthold validate` checks `posthold.toml` without changing anything.
@@ -232,7 +234,9 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.18...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.20...HEAD
+[0.0.20]: https://github.com/zkanda/posthold/compare/v0.0.19...v0.0.20
+[0.0.19]: https://github.com/zkanda/posthold/compare/v0.0.18...v0.0.19
 [0.0.18]: https://github.com/zkanda/posthold/compare/v0.0.17...v0.0.18
 [0.0.17]: https://github.com/zkanda/posthold/compare/v0.0.16...v0.0.17
 [0.0.16]: https://github.com/zkanda/posthold/compare/v0.0.15...v0.0.16
