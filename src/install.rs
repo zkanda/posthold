@@ -10,11 +10,13 @@ use crate::{
     apply, backup,
     config::{Config, ConfigFile, Delegation, Email, Fqdn, PublicIpv4, PublicIpv6},
     dns,
+    findings::{Level, Report},
     knot::Knot,
     paths, release,
     stalwart::Stalwart,
     system::{self, ROOT},
     units,
+    web::{self, Route},
 };
 use registry::schema::{
     enums::{IpProtocol, LogRotateFrequency, TracingLevel, TsigAlgorithm},
@@ -33,13 +35,11 @@ pub type Result<T> = std::result::Result<T, String>;
 pub fn install() -> Result<()> {
     preflight()?;
     let cfg = ask()?;
-    reverse_dns(&cfg);
     delegate_now(&cfg)?;
 
     install_self()?;
     step("Installing Debian packages");
     packages()?;
-    step("Generating secrets");
     secrets()?;
     step("Installing Stalwart");
     stalwart_binary_step()?;
@@ -52,7 +52,6 @@ pub fn install() -> Result<()> {
     // Its presence marks the server as installed: from here on, `apply` does the rest.
     cfg.save()?;
     finish(&cfg)?;
-    step("Done");
     handoff(&cfg)
 }
 
@@ -188,7 +187,7 @@ fn ask() -> Result<Config> {
         }
         println!("  {hostname} must be inside {d}: Posthold serves ns1.{hostname} and ns2.{hostname} from that zone");
     };
-    let admin_email: Email = ask_typed("Admin email: postmaster@ and reports forward here; best outside this server", None)?;
+    let admin_email: Email = ask_typed("Email for reports and postmaster@ mail, best outside this server", None)?;
     let detected = detect_ipv4();
     let ip_default = detected.and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok()).map(|ip| ip.to_string());
     if let (Some(ip), None) = (detected, &ip_default) {
@@ -261,34 +260,34 @@ pub(crate) fn reverse_dns_of(cfg: &Config, ip: IpAddr) -> ReverseDns {
     }
 }
 
-/// Only the hosting provider can set the PTR record, so install reports it.
+/// Only the hosting provider can set the PTR record, so install lists it
+/// beside the registrar's records: a task for the admin, not a status line.
 fn reverse_dns(cfg: &Config) {
     let host = &cfg.hostname;
     let addrs: Vec<IpAddr> = [Some(IpAddr::V4(cfg.ipv4.addr())), cfg.ipv6.map(|ip| IpAddr::V6(ip.addr()))].into_iter().flatten().collect();
+    println!("\nAt your hosting provider, reverse DNS (many mail servers refuse mail without it):");
     for ip in addrs {
         match reverse_dns_of(cfg, ip) {
-            ReverseDns::Matches => println!("\nReverse DNS: {ip} -> {host}"),
-            ReverseDns::Missing => {
-                println!("\nwarning: {ip} has no reverse DNS (PTR) record; many mail servers will reject its mail.");
-                println!("  Ask your hosting provider to set it to {host}.");
-            }
-            ReverseDns::Other(names) => {
-                println!("\nwarning: reverse DNS of {ip} is {}, not {host}; many mail servers will reject its mail.", names.join(", "));
-                println!("  Ask your hosting provider to set it to {host}.");
-            }
-            ReverseDns::Unchecked(e) => println!("\nwarning: could not look up reverse DNS of {ip}: {e}"),
+            ReverseDns::Matches => println!("  {ip} -> {host}: already set"),
+            ReverseDns::Missing => println!("  {ip} -> {host}: not set yet; ask your provider to set it"),
+            ReverseDns::Other(names) => println!("  {ip} -> {host}: now {}; ask your provider to change it", names.join(", ")),
+            ReverseDns::Unchecked(e) => println!("  {ip} -> {host}: could not look it up ({e})"),
         }
     }
 }
 
 // ---------- packages, secrets, binary ----------
 
+/// apt's own output only when it fails: a few hundred lines would push the
+/// registrar's records and everything else off the screen.
 pub(crate) fn packages() -> Result<()> {
     let env = [("DEBIAN_FRONTEND", "noninteractive")];
-    system::run_visible("apt-get", &["-q", "update"], &env)?;
+    system::run_quiet("apt-get", &["-q", "update"], &env)?;
     let mut args = vec!["-q", "-y", "--no-install-recommends", "install"];
     args.extend(release::PACKAGES);
-    system::run_visible("apt-get", &args, &env)
+    system::run_quiet("apt-get", &args, &env)?;
+    println!("packages: {} installed", release::PACKAGES.join(", "));
+    Ok(())
 }
 
 fn secrets() -> Result<()> {
@@ -606,22 +605,6 @@ fn handoff(cfg: &Config) -> Result<()> {
     if let Err(e) = published {
         println!("{e}\nThe check below shows which records are missing.");
     }
-
-    println!("\nAt your registrar, if not done yet:");
-    print_delegation(cfg);
-
-    println!("\nLater, at your registrar: the DS record, which turns on DNSSEC.");
-    println!("  Add it 24 to 48 hours after the nameserver change, once `posthold check` passes.");
-    println!("  Sooner, resolvers still using the old nameservers would reject the domain.");
-    println!("  Keep {}: its keys must match the DS record.", paths::KNOT_STORAGE);
-    for zone in cfg.zones() {
-        match Knot.ds(zone) {
-            Ok(Some(ds)) => println!("    {zone}: {ds}"),
-            Ok(None) => println!("    {zone}: not ready yet; `posthold check` prints it"),
-            Err(e) => println!("    {zone}: could not read it ({e}); `posthold check` prints it"),
-        }
-    }
-
     // Stalwart activates DKIM keys once it sees their DNS records: seconds when
     // the delegation is already visible, hours when resolvers cache old records.
     let signed =
@@ -632,6 +615,47 @@ fn handoff(cfg: &Config) -> Result<()> {
                 if apply::dkim_unsigned(cfg, &s)? { Err("keys pending".to_string()) } else { Ok(()) }
             },
         );
+
+    step("First backup, kept on this server");
+    if let Err(e) = backup::run(cfg) {
+        println!("{e}\nThe nightly backup retries; `posthold check` reports it.");
+    }
+
+    step("Checking the installation");
+    let report = apply::check_report(cfg, Report::default());
+    print_check_summary(&report);
+
+    // Last, so it is what the admin sees when install returns.
+    step("Next steps");
+    let panel = web::routes(cfg).iter().find_map(|(name, route)| matches!(route, Route::Panel(_)).then(|| name.clone()));
+    let admin = admin_username();
+    if let Some(panel) = panel {
+        println!("\nSign in to the panel: https://{panel}");
+        println!("  as {admin}; the password is in {}", paths::STALWART_ADMIN);
+    }
+    match backup::BackupSecrets::load() {
+        Ok(secrets) => {
+            println!("\nStore the backup password outside this server; a restore onto a new server needs it:");
+            println!("\n    {}\n", secrets.password);
+            println!("  It is also in {}.", paths::BACKUP_SECRETS);
+        }
+        Err(e) => println!("\nThe backup password could not be read: {e}"),
+    }
+
+    println!("\nAt your registrar, if not done yet:");
+    print_delegation(cfg);
+
+    println!("\nIn 24 to 48 hours, once `posthold check` passes: the DS record at your registrar.");
+    println!("  It turns on DNSSEC. Sooner, resolvers still using the old nameservers would reject");
+    println!("  the domain. Keep {}: its keys must match the DS record.", paths::KNOT_STORAGE);
+    for zone in cfg.zones() {
+        match Knot.ds(zone) {
+            Ok(Some(ds)) => println!("    {zone}: {ds}"),
+            Ok(None) => println!("    {zone}: not ready yet; `posthold check` prints it"),
+            Err(e) => println!("    {zone}: could not read it ({e}); `posthold check` prints it"),
+        }
+    }
+
     println!("\nBefore sending mail:");
     if signed.is_err() {
         println!("  - Mail is unsigned until a DKIM key is active. Stalwart activates it once its");
@@ -641,17 +665,46 @@ fn handoff(cfg: &Config) -> Result<()> {
     println!("    Stalwart retries on its own; until then it serves a self-signed certificate.");
     println!("    The websites' certificates are retried every hour.");
 
-    println!("\nStalwart admin and webmail: https://{}/admin and https://{}/webmail", cfg.hostname, cfg.hostname);
+    println!("\nWebmail: https://{}/webmail", cfg.hostname);
+    println!("Stalwart's own admin: https://{}/admin", cfg.hostname);
     println!("Websites: upload each to {}/<domain>/ over SFTP; until then a placeholder page shows.", paths::WWW_DIR);
-    println!("Administrator credentials: {}", paths::STALWART_ADMIN);
-    println!("Backup password: {} (keep a copy outside this server)\n", paths::BACKUP_SECRETS);
 
-    println!("First backup, kept on this server (`posthold backup setup` adds an off-site copy):");
-    if let Err(e) = backup::run(cfg) {
-        println!("{e}\nThe nightly backup retries; `posthold check` reports it.");
+    let fails = report.fails();
+    match (report.error, fails) {
+        (Some(e), _) => Err(e),
+        (None, 0) => Ok(()),
+        (None, n) => Err(format!("{n} check(s) failed; see above, or run `posthold check`")),
     }
-    println!("\nChecking the installation:");
-    apply::check(cfg)
+}
+
+/// One line of counts, then what needs the admin. `posthold check` prints
+/// every line; info lines, such as the field names Posthold's Stalwart types
+/// do not know, are for it, not for the end of an install.
+fn print_check_summary(report: &Report) {
+    let count = |level| report.findings.iter().filter(|f| f.level == level).count();
+    let (ok, fail, warn, wait) = (count(Level::Ok), count(Level::Fail), count(Level::Warn), count(Level::Wait));
+    let mut parts = vec![format!("{ok} ok")];
+    for (n, what) in [(fail, "failed"), (warn, "to look at"), (wait, "waiting")] {
+        if n > 0 {
+            parts.push(format!("{n} {what}"));
+        }
+    }
+    println!("check: {}; `posthold check` shows every line", parts.join(", "));
+    for f in report.findings.iter().filter(|f| matches!(f.level, Level::Fail | Level::Warn | Level::Wait)) {
+        println!("{f}");
+    }
+    if let Some(e) = &report.error {
+        println!("check stopped early: {e}");
+    }
+}
+
+/// Stalwart's administrator, the panel's first sign-in.
+fn admin_username() -> String {
+    std::fs::read_to_string(paths::STALWART_ADMIN)
+        .ok()
+        .and_then(|text| toml::from_str::<crate::stalwart::AdminCredential>(&text).ok())
+        .map(|c| c.username)
+        .unwrap_or_else(|| "Stalwart's administrator".to_string())
 }
 
 /// Nameservers, and glue when they live inside the domain itself.
@@ -671,10 +724,12 @@ pub(crate) fn print_delegation(cfg: &Config) {
 /// Set later, resolvers keep the registrar's placeholder records cached for
 /// hours, which delays DKIM activation and the Let's Encrypt certificate.
 fn delegate_now(cfg: &Config) -> Result<()> {
-    println!("\nAt your registrar, now, while install runs (glue records first):");
+    println!("\nSet these now, while install runs.");
+    println!("\nAt your registrar (glue records first):");
     print_delegation(cfg);
     println!("  The domain stops resolving until this server's DNS starts, in a few minutes.");
     println!("  Leave the DS record for later; install prints it at the end.");
+    reverse_dns(cfg);
     print!("\nPress Enter to continue: ");
     std::io::stdout().flush().ok();
     let mut line = String::new();

@@ -67,8 +67,10 @@ new release the same way.
 
 Install asks five questions (hostname, primary domain, admin email, IPv4,
 optional IPv6), then prints the glue records and nameservers to set at your
-registrar and waits for you. When it finishes, it prints the DS record that turns on
-DNSSEC, and runs a full check. Every step can be run again if one fails.
+registrar, and the reverse DNS to ask your hosting provider for, and waits for
+you. When it finishes, it runs a full check and ends with the next steps: the
+panel's address, the backup password to store, and the DS record that turns on
+DNSSEC. Every step can be run again if one fails.
 
 Then open `https://admin.<your domain>` and sign in with the admin account.
 [What install does, step by step](docs/guide.md#what-install-does).

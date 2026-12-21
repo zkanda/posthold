@@ -80,10 +80,21 @@ pub fn run(cmd: &str, args: &[&str]) -> Result<String> {
     }
 }
 
-/// Runs a command with its output shown to the admin.
-pub fn run_visible(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()> {
-    let status = Command::new(cmd).args(args).envs(env.iter().copied()).status().map_err(|e| format!("{cmd}: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("{cmd} {} failed ({status})", args.join(" "))) }
+/// Runs a command with its output kept back, and shown, the last 40 lines
+/// of it, only if the command fails.
+pub fn run_quiet(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()> {
+    let out = Command::new(cmd).args(args).envs(env.iter().copied()).output().map_err(|e| format!("{cmd}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Err(format!("{cmd} {} failed ({}):\n{}", args.join(" "), out.status, last_lines(&text, 40)))
+}
+
+/// The last `n` lines of `text`.
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
 /// Owner of a written file: `root:root` unless given.
@@ -276,7 +287,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    use super::{group_id, lock_at, wait_for};
+    use super::{group_id, last_lines, lock_at, wait_for};
 
     #[test]
     fn a_second_command_waits_for_the_lock() {
@@ -313,6 +324,13 @@ mod tests {
         assert_eq!(group_id(""), None);
     }
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn last_lines_keeps_the_end() {
+        assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc");
+        assert_eq!(last_lines("a\n", 5), "a");
+        assert_eq!(last_lines("", 3), "");
+    }
 
     #[test]
     fn wait_for_returns_once_ready() {

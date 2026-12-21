@@ -84,7 +84,9 @@ pub fn system_files(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     }
 
     // Nightly backup: to this server unless `local = false`, and to the bucket once configured.
-    backup::ensure_secrets()?;
+    if backup::ensure_secrets()? {
+        report.changed(Component::System, format!("backup password created in {}; keep a copy outside this server", paths::BACKUP_SECRETS));
+    }
     if !cfg.backup.is_off() {
         if units::keep_backup().keep()? {
             report.changed(Component::System, "nightly backup timer enabled".to_string());
