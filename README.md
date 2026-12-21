@@ -72,6 +72,12 @@ you. When it finishes, it runs a full check and ends with the next steps: the
 panel's address, the backup password to store, and the DS record that turns on
 DNSSEC. Every step can be run again if one fails.
 
+![posthold install, start to finish: five questions, the records to set at the registrar and hosting provider, the install steps, a short check, and the next steps with the panel, the backup password and the DS record](docs/screenshots/install.gif)
+
+*Recorded on the [test bed](tests/bed/README.md), where the registrar step is
+instant and Stalwart is already downloaded. A real install takes a few minutes
+more.*
+
 Then open `https://admin.<your domain>` and sign in with the admin account.
 [What install does, step by step](docs/guide.md#what-install-does).
 
