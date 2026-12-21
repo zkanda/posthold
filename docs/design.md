@@ -57,20 +57,48 @@ Debian's nginx owns ports 443 and 80, with a configuration Posthold renders. It 
 
 ## Typing model
 
-One typed file, `/etc/posthold/posthold.toml`, is the desired state, and `posthold apply` is the only command that changes the system. `apply` parses the file into a typed `Config` and reads the live state of each component back into the same types. It then diffs the two and writes only the differences. A malformed file, an unknown key or an impossible value fails at parse time, before anything is touched.
+The operator supplies `/etc/posthold/posthold.toml`. A file representation
+accepts TOML, then construction of `Config` checks relationships such as
+domain uniqueness and which zone serves each custom record. The panel
+validates edits against the current configuration under the command lock.
+Saving a validated edit commits the desired state. If applying it fails,
+the next run continues from the system as it finds it. Reapplying old
+settings cannot reliably reverse creation of a domain or mailbox.
 
-```rust
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    hostname: Fqdn,          // mail.example.com
-    ipv4: PublicIpv4,
-    ipv6: Option<PublicIpv6>, // none: mail over IPv4 only
-    admin_email: Email,
-    domains: Vec<Fqdn>,      // first one is the primary domain
-    backup: Backup,          // local copy, optional S3 bucket
-}
-```
+Posthold reconciles in dependency order. Bootstrap and restore prepare
+external systems before running the normal reconciliation sequence.
+The host and Knot must be ready before Stalwart can publish records.
+Only then can Posthold check custom records against mail records and
+order website certificates. Each component derives what it needs in
+memory and reads current state from the service that owns it.
+
+- Share the comparison between `check` and `apply`. A comparison takes
+  values and returns differences. Only the executor performs writes.
+- Separate a confirmed absence from an incomplete observation. A missing
+  field or unreadable response cannot authorize removal.
+- Keep the operator's policy separate from generated values. For example,
+  Posthold decides whether Stalwart must publish MX. Stalwart generates
+  the destinations, and Knot reports what it currently serves.
+- Use the service inventory for public ports, listener bindings and local
+  probes. Discover SSH ports on the host.
+- Keep durable history where the live services cannot supply it. A DNS
+  value alone does not identify who added it. A missing message cannot
+  say whether a user deleted it after migration. Back up these histories
+  with the data they describe. Generated files and reports can be rebuilt.
+
+`Config` compiles the hosted zones, nameservers and web routes once into
+`DesiredState`. The six phases in `apply::Phase` use the same order for
+`apply` and `check`. The backup phase checks the repositories. Taking a
+snapshot and setting up a bucket remain explicit commands. An `ApplyReport`
+records changes and pending work as each phase runs. The CLI prints events
+and the root queue keeps a summary even if a later phase fails.
+
+Before changing a file or registry setting that requires service activation,
+Posthold records the required systemd action in `/run/posthold-pending.json`.
+It clears the action after success. A restart also satisfies a reload.
+A service starting after a reboot reads the installed files directly.
+The firewall has a live observation of its own. Posthold compares the
+running nftables rules and the installed file independently.
 
 External secondary nameservers are planned and not yet in `Config`.
 
@@ -78,6 +106,7 @@ External secondary nameservers are planned and not yet in `Config`.
 | --- | --- | --- | --- |
 | Admin → Posthold | `Config` (Posthold) | TOML | Parse |
 | Posthold → Stalwart | `registry` crate (Stalwart's own, pinned to the shipped Stalwart tag) | JMAP `x:` registry methods | Compile time; drift check on every `posthold check` |
+| Posthold → JMAP Mail | Typed mailbox, message, identity and submission projections in `stalwart/mailbox.rs` | JMAP | Validate method responses and per-object results |
 | Posthold → Knot config | `KnotConf` (Posthold, only the options Posthold uses) | `knot.conf`, then `knotc conf-check` | Compile time + `conf-check` |
 | Posthold → Knot records | `Record` / `Rdata` (Posthold) | Knot control socket (`knotc` transaction) | Compile time; commit or abort as one unit |
 | Stalwart → Knot records | Stalwart's `dns-update` crate | RFC 2136 update with TSIG | Knot ACL limits record types |
@@ -120,6 +149,7 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 | `posthold apply` | Reconciles the system with `posthold.toml` |
 | `posthold domain add example.org` | Planned: edits `posthold.toml`, then `apply` |
 | `posthold check` | Runs every status check and prints the report |
+| `posthold validate` | Reads `posthold.toml` and says whether this release accepts it; changes nothing |
 | `posthold backup` / `posthold restore` | Back up to this server and the bucket, or rebuild a fresh server from either |
 | `posthold upgrade` | Installs the newest Posthold release, backing up first, then runs its `apply` |
 | `posthold backup setup` | Adds the S3 bucket with object lock, then backs up |
@@ -136,8 +166,9 @@ Upgrades move the whole server from one release to the next. A Posthold release 
 1. It reads the newest version from the latest release's `version` file. If this binary is that version, it stops.
 2. It downloads the binary and its signature (`.sig`), and checks the signature against the release key compiled into it (`release::SIGNING_KEY`).
 3. It stages the binary beside `/usr/local/bin/posthold` and runs its `--version`, which must name the expected version.
-4. It takes a backup. If the backup fails, it stops.
-5. It renames the staged binary over the old one and runs the new binary's `apply`.
+4. It runs the staged binary's `validate`. A release can refuse settings an older one accepted; installed anyway, every command would then fail at the file, the nightly backup and report included. The operator corrects the file and upgrades again. Upgrades from 0.0.19 and older skip this step: their `upgrade` predates it, so the new `apply` reports the file's error instead.
+5. It takes a backup. If the backup fails, it stops.
+6. It renames the staged binary over the old one and runs the new binary's `apply`.
 
 Releases are the repository's GitHub releases: `releases/latest/download/version` holds the newest version, and `releases/download/v<version>/` the binary and its signature. The address lives in one place, `release.rs`. GitHub only delivers them: the signature, not the host, decides what a server installs, so moving them takes one release that changes the address. They were static files on posthold.org until 0.0.16; GitHub took them so that installs and upgrades don't depend on one mail server, and the manual upload went away. The workflow publishes a draft, so no release is the latest before its signature is attached.
 
@@ -219,10 +250,34 @@ DNSSEC decisions:
 - **No scheduled key rollover** (`ksk-lifetime: 0`). Rolling a key means changing the DS record at the registrar. With no rollover, that happens once, at install.
 - **CDS and CDNSKEY always published**, so registries that read them can pick up the DS record without the admin.
 - **The zone lives in Knot's journal** (`journal-content: all`, `zonefile-sync: -1`). Every change arrives as an update, so a zone file would be a second copy that can drift.
-- **Removing one value rewrites its RRset** (`Txn::unset_value`). Knot before 3.5.6, which includes Debian 13's 3.4.6, journals `zone-unset` of a single value with TTL 0. Once the journal holds more than `journal-max-depth` (20) changes, Knot merges them into the stored zone; the TTL-0 removal then no longer matches the record, which was added with its real TTL, and the next start of Knot serves the value again. Live answers stay right until that restart, reboot or restore. A removed CNAME that comes back beside an A record makes Knot refuse every later change to the zone (`semantic check`). Removing a whole RRset keeps the TTL, so Posthold removes the RRset and sets its other values again in the same transaction, reading them with `zone-get`, which sees the open transaction. The RRset ends as it was without that value, so other writers' values stay. Fixed upstream in Knot 3.5.6 ("zone control unset does not respect the TTL value of the removed record"); the workaround can go once Posthold runs a Knot at least that new. Found in the test bed on 18 December 2026 and reproduced with Knot alone: 10 add-and-remove cycles and a restart brought every removed value back on 3.4.6, 3.4.11 and 3.5.0 to 3.5.5, and none on 3.5.6 to 3.6.3.
+- **Removing one value rewrites its RRset** (`Action::Remove` and `Txn::rewrite`). Knot before 3.5.6, which includes Debian 13's 3.4.6, journals `zone-unset` of a single value with TTL 0. Once the journal holds more than `journal-max-depth` (20) changes, Knot merges them into the stored zone; the TTL-0 removal then no longer matches the record, which was added with its real TTL, and the next start of Knot serves the value again. Live answers stay right until that restart, reboot or restore. A removed CNAME that comes back beside an A record makes Knot refuse every later change to the zone (`semantic check`). Removing a whole RRset keeps the TTL, so Posthold removes the RRset and sets its other values again in the same transaction, reading them with `zone-get`, which sees the open transaction. The RRset ends as it was without that value, so other writers' values stay. Fixed upstream in Knot 3.5.6 ("zone control unset does not respect the TTL value of the removed record"); the workaround can go once Posthold runs a Knot at least that new. Found in the test bed on 18 December 2026 and reproduced with Knot alone: 10 add-and-remove cycles and a restart brought every removed value back on 3.4.6, 3.4.11 and 3.5.0 to 3.5.5, and none on 3.5.6 to 3.6.3.
 - **`check` looks for removals Knot may undo**: records in the journal with TTL 0, other than Knot's own DNSSEC records (`kjournalprint`, read-only). Older Posthold releases left them; a restart may bring those records back. There is no repair yet, so it is a warning.
 
-**Custom records.** Mail-in-a-Box's `custom.yaml` becomes `[[record]]` tables in `posthold.toml`: a typed name (labels may start with `_`, the first may be `*`), a TTL, and per-type data (`A`, `AAAA`, `CNAME`, `TXT`, `MX`, `SRV`). Config validation refuses names outside the hosted domains and the A records Posthold publishes; `apply` refuses, from Stalwart's computed zone, any (owner, type) Stalwart owns, except TXT at a name it does not own, where Stalwart keeps other values beside its SPF (`crates/services/src/task_manager/tasks/dns.rs`). Because of that, Posthold never replaces an RRset for a custom record: it adds and removes single values (a removal rewrites the RRset without the value; see above), and keeps the values it added in `/var/lib/posthold/custom-records.json`, so it removes only those once they leave the config. A value is forgotten only once Knot has answered that it no longer serves it: a `zone-read` that fails (Knot down, its socket refusing) is an error, never "no records", and so is a state file that can't be read or parsed (no file means no values yet). Only Knot's `no such node in zone found` counts as empty. `check` reports such a failure as one `FAIL dns: records not checked: ...` line instead of listing records as missing.
+**Custom records.** A `[[record]]` table specifies a name, type, TTL and
+typed data. Validation checks the hosted zone, conflicts with Posthold
+and one TTL per name and type. Stalwart's computed zone supplies the
+remaining conflicts. A verification TXT may share a name with SPF.
+
+`Knot::observe` parses the served zone once per comparison. Both commands
+compare it with the requested records and the ownership history in
+`/var/lib/posthold/custom-records.json`. Posthold records missing values
+before adding them and withdraws only recorded values. A value that was
+already there belongs to its original writer. Only an RRset made entirely
+of Posthold's custom values can change TTL. The transaction checks again
+before rewriting it. Records beside SPF use the shared TTL. An unreadable
+history or failed zone read stops the comparison. When a zone leaves the
+configuration, Posthold forgets its custom history without editing that zone.
+
+`check` compares the generated mail values with Knot's answers. A
+verification TXT cannot satisfy an SPF claim. To repair missing or changed
+mail records, `apply` asks Stalwart to run a DNS management task for the
+affected domain and record types, and waits up to two minutes for the task
+to finish. It reports a change only when Knot then serves something
+different, so a value Stalwart leaves in place, such as a second SPF value
+beside its own, is `check`'s warning and a second `apply` stays quiet. A
+domain in `posthold.toml` that Stalwart does not hold yet has published
+nothing: its records are left out until the mail step creates it, rather than
+blocking record changes for every zone.
 
 Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. Both names are one machine, so when it is down every hosted domain stops resolving, and senders eventually bounce mail instead of queueing it. An external secondary is planned; see the next section.
 
@@ -276,9 +331,9 @@ The split of ownership is strict. Posthold owns the hostname, domains, DNS, cert
 
 A fresh Stalwart opens seven listeners: 25, 465, 993, 443, plus POP3 on 995, ManageSieve on 4190 and plain HTTP on 8080 on all interfaces. `posthold apply` removes POP3 and ManageSieve and moves HTTP to `127.0.0.1:8080`, then restarts Stalwart. In the prototype, a second `apply` made no changes.
 
-Stalwart builds SRV records and autoconfig from the `services` list in `x:SystemSettings`, not from its listeners, and that list includes POP3 and ManageSieve by default. `apply` removes both and restarts Stalwart, which reads the list at start. Stalwart rewrites the RRsets it generates but never deletes one it stopped generating, so `apply` then deletes SRV records in Knot that Stalwart no longer intends. `check` reports both.
+Stalwart builds SRV records and autoconfig from the `services` list in `x:SystemSettings`, not from its listeners, and that list includes POP3 and ManageSieve by default. `apply` removes both and restarts Stalwart, which reads the list at start. Stalwart rewrites the RRsets it generates but never deletes one it stopped generating, so `apply` removes the old POP SRV values only when they have Stalwart's form (priority 0, weight 1, the service's port) and no current writer claims the record. The target may be any name: a hostname changed since keeps its old target there. `check` reports both.
 
-`check` also compares the rest of what `apply` sets in Stalwart's registry: the listeners (`listener_drift`), the MX routes' address families (`outbound`, compared by `routes_off` in `check_outbound`), the webmail `Application` (`is_webmail`, `webmail_current`) and `DataRetention.backupTarget` (`own_backup`). Each comparison is the function `apply` decides with, so the two cannot disagree. `apply` does not create listeners, so a deleted one is reported without the `apply` fix. While `posthold-backup.service` runs, the backup target pointing at Posthold's staging is a `wait`, not a failure.
+`check` also compares the rest of what `apply` sets in Stalwart's registry: the listeners (`listener_drift`), the MX routes' address families (`outbound`, compared by `outbound_changes` in `check_outbound`), the webmail `Application` (`webmail_drift`) and `DataRetention.backupTarget` (`own_backup`). Each comparison is the function `apply` decides with, so the two cannot disagree. `apply` does not create listeners, so a deleted one is reported without the `apply` fix. While `posthold-backup.service` runs, the backup target pointing at Posthold's staging is a `wait`, not a failure.
 
 ## Checks, backups and security
 
@@ -286,7 +341,7 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 
 `posthold check` runs on demand. It prints one line per check, `ok`, `FAIL`, `warn`, `wait` or `info`, followed by the component and, for a failure, the fix; it exits non-zero when any check fails.
 
-`posthold report` runs it every night at 04:30, after the backup window, from `posthold-report.timer`. It mails `admin_email` when the problems (`FAIL`, `warn` and `error:` lines) differ from the last report it mailed, numbers ignored, and lists only those lines; it mails once more with an all-clear when they are gone; unchanged days send nothing, as with Mail-in-a-Box's status mail. The mail goes through Stalwart over JMAP as Posthold's administrator, from that account's address, so it is DKIM-signed and kept in its Sent mailbox. The state is written only after Stalwart accepts the mail, so a failed send is retried the next night. Planned: the same results in the panel.
+`posthold report` runs it every night at 04:30, after the backup window, from `posthold-report.timer`. It mails `admin_email` when the problems (`FAIL`, `warn` and `error:` lines) differ from the last report it mailed, numbers ignored, and lists only those lines; it mails once more with an all-clear when they are gone; unchanged days send nothing, as with Mail-in-a-Box's status mail. The mail goes through Stalwart over JMAP as Posthold's administrator, from that account's address, so it is DKIM-signed and kept in its Sent mailbox. The state is written only after Stalwart accepts the mail, so a failed send is retried the next night. The panel reads the saved findings directly.
 
 | Check | Fails when | State |
 | --- | --- | --- |
@@ -318,6 +373,23 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 
 `posthold backup` makes one encrypted snapshot of all three parts every night and stores it in two repositories: `/var/backups/posthold` on the server, on by default, and one S3-compatible bucket once `posthold backup setup` has run. A systemd timer runs it at 03:30, plus up to 30 minutes at random. The snapshot has one key, one retention policy and one id that names a consistent set. Each program writes its part to a local staging directory, and Posthold stores the directory with `rustic_core`, a Rust library for the restic repository format, then deletes it. Each repository keeps 7 daily, 4 weekly and 12 monthly snapshots, then prunes unused data. The local copy covers lost or damaged data; only the bucket covers a lost server.
 
+A Stalwart backup poll returns `Result<Poll<BackupOutcome>>`. A failed
+read, an incomplete reply or a running task keeps the target in place.
+The wait ends on confirmed completion, a reported task failure or the
+six-hour deadline. Completion still requires a backup manifest.
+
+Knot may be behind a saved panel edit. The snapshot keeps the desired
+`posthold.toml` and the actual list of archived zones in
+`posthold/zones.json`. Both Knot commands use a nonempty `SnapshotZones`.
+Posthold reads serials from the running Knot and will omit a requested
+zone only when the installed configuration also confirms the smaller
+set. An unloaded zone, an invalid reply or disagreement about a missing
+zone stops the backup to protect signing keys. Restore validates the list
+against the saved configuration before writing server files. Snapshots
+from before this list existed required every configured zone.
+Knot restores the archived zones first. The ordinary reconciliation
+then creates any zones that were still pending.
+
 Posthold reaches the bucket through its own rustic backend on OpenDAL, with only the S3 service compiled in. rustic’s ready-made OpenDAL backend compiles in about 25 storage services; dropping them took the binary from 41.7 MB to 26.2 MB. Only the keys in `backup.toml` are used, never AWS environment variables, profiles or instance metadata.
 
 Mail-in-a-Box keeps one target at a time: local by default, or S3, rsync or B2 instead, with backups older than 3 days removed. Posthold keeps both copies, because each covers a failure the other does not, and the only cost is disk space. `[backup]` in `posthold.toml` is typed as `Backup { local: bool, s3: Option<BackupTarget> }`. `local` defaults to true; `local = false` stops the copy on the server, for small disks. With neither copy, backups are off and `check` warns, as Mail-in-a-Box does when its target is off.
@@ -326,11 +398,11 @@ Mail-in-a-Box keeps one target at a time: local by default, or S3, rsync or B2 i
 | --- | --- | --- |
 | Stalwart | Built-in backup to a `FileSystem` target, started as a `StoreMaintenance` task of type `backup` | 19 MB in 208 ms for 1,200 messages |
 | Knot | `knotc zone-backup +journal`: records, signing keys, timers | Without `+journal`, the backup has keys and timers but no records, because there is no zone file |
-| Posthold | `posthold.toml`, the TSIG key, Stalwart’s admin credentials, its config.json, and the websites in `/var/lib/posthold/www`. Website certificates are not kept; a restored server orders new ones | Copied by Posthold |
+| Posthold | `posthold.toml`, the TSIG key, Stalwart’s admin credentials, its config.json, custom DNS ownership, migration history, outstanding ACME challenges and the websites in `/var/lib/posthold/www`. Website certificates are not kept; a restored server orders new ones | Copied by Posthold |
 
 Stalwart's own S3 target and encryption are not used. That target is write-only, so a restore needs a download first anyway, and it would leave Knot and Posthold on a second path with a second key and a second retention schedule. Stalwart's compression is also off, so that the restic format can deduplicate between nights.
 
-Install creates the repository password, prints it once, to be stored off the server, and takes the first local backup. `posthold backup setup` then asks for the endpoint, region, bucket and access key. The password and keys stay in `/etc/posthold/backup.toml` (root only). The bucket is a typed `BackupTarget` in `posthold.toml`: an `https://` endpoint, or `http://` only to a private address. Stalwart’s backup target is set only while `posthold backup` runs; `apply` turns it off otherwise, so Stalwart’s own scheduled backup writes nothing.
+Install creates the repository password, prints it once, to be stored off the server, and takes the first local backup. `posthold backup setup` then asks for the endpoint, region, bucket and access key. The password and keys stay in `/etc/posthold/backup.toml` (root only). The bucket is a typed `BackupTarget` in `posthold.toml`: an `https://` endpoint, or `http://` only to private, loopback or shared IPv4 addresses. `Ipv4Scope` separates these from other special addresses and from public mail addresses. Stalwart’s backup target is set only while `posthold backup` runs; `apply` turns it off otherwise, so Stalwart’s own scheduled backup writes nothing.
 
 The bucket must have S3 object lock, so a stolen key cannot delete the backups. Most providers only offer it when the bucket is created; setup refuses a bucket without it. Setup makes new objects locked for 30 days in governance mode, unless the bucket already locks for 30 days or more, and sets a lifecycle rule that deletes data a day after it is unused and unlocked. The rule leaves out delete-marker cleanup (`ExpiredObjectDeleteMarker`): Backblaze B2 accepts it only paired with an expiration by days, which would hide current data, and removes orphan markers itself. On other providers the markers stay; they hold no data. A lock counts from upload, so each backup extends the lock of every object still in use once fewer than 7 days are left; otherwise mail older than a month would sit unlocked. rustic needs no lock files and its backups never delete, so it works under object lock; pruning only adds delete markers. Uploads carry Content-MD5, which object lock requires. Governance mode was chosen over compliance so that locked data can be deleted early, at the cost that a key allowed to bypass governance can delete it too.
 
@@ -443,7 +515,7 @@ The panel edits `posthold.toml` and runs `apply`, with the same parsing and chec
 - **Name.** The panel is `admin.<primary domain>` unless that name is the server hostname or a `[[record]]` uses it; then there is no panel, `check` says so, and `apply` withdraws the panel's A record and its sign-in.
 - **Sessions.** A `__Host-` cookie signed with HMAC-SHA256, holding the username, the user's sign-out count at sign-in and an expiry 12 hours on: `HttpOnly`, `Secure`, `SameSite=Lax` (Lax, so it survives the return from Stalwart when the mail hostname is on another site). The key is `/var/lib/posthold/panel/session.key`, made by `apply`, not backed up; a new key signs everyone out. Form posts carry a CSRF token (an HMAC of the session cookie), and a browser `Origin` must be the panel's or `null`. Pages forbid framing, caching and any outside resource. The referrer policy is `same-origin`: with `no-referrer`, browsers send `Origin: null` on every form post. Sign-out ends every session of that user: the panel adds one to the user's count in `/var/lib/posthold/panel/sessions/sign-outs.json`, its second writable path, and refuses a cookie whose count is older, after a restart too. A count, not a time, so a clock moved back cannot revive a session. The count takes effect only once saved and synced to disk, and the file is read on every request, so a repair counts at once. The panel writes this file itself rather than through root's queue: it is the panel's own state, not the server's, and a taken-over panel holds the cookie key anyway, so routing it through root would protect nothing. `apply` makes the file with the key. A file the panel cannot read, missing ones included, refuses every session instead of forgetting sign-outs; `check` reports it, and `apply` stops the panel, then makes a new key and a new file, which signs everyone out. Root never writes through a name in that folder: it removes what is there and creates the file new, handing it to the panel by the open file. A form from a session already ended, such as an old page's, ends nothing more. Sign-out clears the browser's cookie even when the file cannot be read, and then says other browsers may still be signed in. Counts are by username: a user renamed in Stalwart within 12 hours and signed in under both names is signed out under one only. `__Host-` means no other name under the domain, such as a website whose scripts set `Domain=` cookies, can plant one. A user demoted in Stalwart keeps a panel session until it expires: Stalwart keeps no browser session, so checking again would mean signing in again, and changes run as root, which does not check the user either.
 - **Queue.** `posthold panel` runs as the unprivileged `posthold-web` user, so it writes requests (`{"action":"check"}`) into `/var/lib/posthold/panel/queue`, one of its two writable paths (the other is `sessions/`, above). `posthold-queue.path` starts `posthold queue` as root whenever a request waits. The panel can swap a file between root's listing and root's read, so root checks the file it opened, not the name: it opens without following a link and without blocking on a pipe, then reads only a regular file owned by the queue's owner, at most 64 KB. Anything else is skipped, named in the journal and removed with the rest: left in place, a link or a pipe would keep the path unit starting `posthold queue` until systemd stopped it. It first takes every request (renamed `.taken`, which the path unit ignores), then loads `posthold.toml`, runs them, saves the result and removes them. Nothing that can fail comes before the taking, so a broken `posthold.toml` shows as the check's error on the status page instead of a request that restarts the service until systemd stops it. Several clicks are one check. `check` fails when the path unit is not active, and `apply` resets and starts it.
-- **One change at a time.** `install`, `apply`, `backup`, `backup setup`, `restore`, `renew`, `migrate` and `upgrade` hold an `flock` on `/run/posthold.lock`; a second one says it is waiting and waits. Without it, two read-modify-writes of `posthold.toml` lose one change, and a failed `apply`'s undo can drop an admin's edit. `queue` takes the lock for each settings change, not for its whole run: it starts the backup and renew services and waits for them, and they take the lock themselves. `check`, `report` and `panel` change nothing and take no lock. `upgrade`'s lock is released when it `exec`s the new binary's `apply`, which takes its own. Once it holds the lock, a command run from `/usr/local/bin/posthold` checks that the file is still the one it started from. If an upgrade replaced it meanwhile, while the command waited or between two of `queue`'s requests, it stops and asks to be run again: it would otherwise go on with the old release's code, and could put back what the new one changed, such as the Stalwart version.
+- **One change at a time.** `install`, `apply`, `backup`, `backup setup`, `restore`, `renew`, `migrate` and `upgrade` hold an `flock` on `/run/posthold.lock`; a second one says it is waiting and waits. Without it, concurrent edits of `posthold.toml` can lose a change. `queue` takes the lock for each settings change, not for its whole run: it starts the backup and renew services and waits for them, and they take the lock themselves. `check`, `report` and `panel` change nothing and take no lock. `upgrade`'s lock is released when it `exec`s the new binary's `apply`, which takes its own. Once it holds the lock, a command run from `/usr/local/bin/posthold` checks that the file is still the one it started from. If an upgrade replaced it meanwhile, while the command waited or between two of `queue`'s requests, it stops and asks to be run again: it would otherwise go on with the old release's code, and could put back what the new one changed, such as the Stalwart version.
 - **Status.** `check` builds a typed `findings::Report`. The CLI prints it, the nightly report mails its problems, and both the nightly report and the queue save it to `/var/lib/posthold/panel/check.json`. The status page shows problems first, then waiting items, then every check, with "Run check now"; see Status page below.
 - **Redirects.** `/webmail`, `/users` and `/account` go to Stalwart's webmail, `/admin` and `/account` on the mail hostname.
 - **Checks.** `check` reports the client registration, the cookie key, the queue's path unit, and that `https://admin.<primary domain>/` answers 303 (to the sign-in).
@@ -516,14 +588,14 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 - **Typed requests.** `panel::Request` grows from `Check` to `AddRecord(DnsRecord)`, `RemoveRecord(DnsRecord)`, `Renew`, `Backup`, `SetLocalBackup(bool)` and, later, `AddDomain(Fqdn)`. The panel parses form input into these types and refuses what does not parse. Root parses the file again and trusts nothing in it. Adding a record refuses the panel's own name: `apply` would succeed and withdraw the panel mid-session, and only SSH could undo it. A record there stays possible by editing `posthold.toml`.
 - **Changes apply at once.** Each change edits `posthold.toml` and runs `apply`, as Mail-in-a-Box does. The mockup's "1 change is not applied yet" and Discard need a draft kept beside `posthold.toml`, a second copy of the desired state, so they are dropped.
 - **One writer for `posthold.toml`, keeping comments.** `Config::save` stays the only writer. It validates, then edits the file on disk with `toml_edit`, changing only the keys, array values (such as a domain added to `domains`) and `[[record]]` tables that differ, so the admin's comments survive. If the edited text does not read back as the same `Config`, or the file is missing or broken, it writes the whole struct fresh. Install, `backup setup`, restore and the panel all use it.
-- **Results.** `posthold queue` saves each request's outcome to `/var/lib/posthold/panel/results.json`, newest first, the last 20: the request, who asked, when, and the error if any. A failed `apply` saves the previous `Config` and applies it again, so the server and `posthold.toml` stay as they were. Each page shows the latest result for its own requests.
+- **Results.** `posthold queue` saves each request's outcome to `/var/lib/posthold/panel/results.json`, newest first, the last 20: the request, who asked, when, and the error if any. After a failed `apply`, the saved settings remain the target for the next run. Each page shows the latest result for its own requests.
 - **Busy.** Requests run one at a time, in the order made. While one runs, every form is disabled and the page says what is running ("Adding the record…", "Backing up…") and refreshes every 3 seconds.
 - **Audit.** Every request is logged to the journal with the user's name, as "Run check now" is.
 
 **2. DNS records page.**
 
 - **Tabs.** Status, DNS records, Websites and Backups under the header, each added with its page, so no tab links to a page that does not exist.
-- **Your records:** one zone at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form builds the record through the same serde types as a `[[record]]` table, then asks `Request::refused`: the same edit and `Config::validate` that root runs, on a copy. So the panel and `apply` refuse the same things, in the form, with the admin's input kept. Priority, weight and port show only for MX and SRV, by CSS `:has()`. Stalwart's own conflicts are only known to root: those come back as the change's result. No Edit: delete, then add.
+- **Your records:** one zone at a time (a switcher when there are several), with name, type, value, TTL and Delete. The add form builds the record through the same serde types as a `[[record]]` table, then asks `Request::refused`: the same edit and validation that root runs, on a copy. So the panel and `apply` refuse the same things, in the form, with the admin's input kept. Priority, weight and port show only for MX and SRV, by CSS `:has()`. Stalwart's own conflicts are only known to root: those come back as the change's result. No Edit: delete, then add.
 - **Latest change:** the newest add or delete in the zone, from `results.json`, done or with its error. While a request runs, the forms are disabled and the page refreshes; a form posted meanwhile, from a page opened earlier, is refused with the reason, not dropped.
 - **Managed for you:** the records Posthold and Stalwart keep, read only, with who keeps each, as Knot serves them, less any value a `[[record]]` asks for (a custom TXT can share Stalwart's RRset at the apex). The panel can't ask Stalwart or Knot, so `check` saves them per zone in `check.json` (`Report.managed`) beside the findings; the page says when they were read. An RRset Knot does not serve yet shows as such.
 
@@ -532,7 +604,7 @@ browser ──form──▶ serve ──parse──▶ queue/<id>.json ──pat
 - Per domain: whether an `index.html` was uploaded or the placeholder shows, the certificate (issuer and days left, or self-signed and why), the other names it answers (`www` redirecting, the panel), the folder, and the upload command to copy. The panel reads all of this itself: the routes, the certificates and the site folders are in its read-only view. Why a certificate is missing (not delegated yet, or ordering failed) is the latest check's finding for the domain, since only root can tell.
 - **Retry certificate now:** shown when the certificate is missing, misses a name, or is not renewing; queues `Renew`. Refused with the reason while another request runs, as on the DNS page.
 - **Who answers on port 443:** the routing table from `web::routes`.
-- **Add a domain:** a form under the sites, since every hosted domain has a card there. It queues `AddDomain(Fqdn)`, which appends the domain to `domains` in `posthold.toml` and runs `apply`; a failed `apply` puts both back, as for records. The form parses the name as `domains` does and asks `Request::refused` first. Refused: a name already listed; the names Posthold answers for this server (the hostname, `ns1` and `ns2` under it, the panel, a domain's `www`, Stalwart's `autoconfig`-style names); a parent of a hosted zone, which would take that zone over; and whatever `Config::validate` refuses, such as an `admin_email` at the new domain's `postmaster@`. A domain inside a listed one joins its zone (`Config::zones`), and the notice says there is nothing to change at a registrar. For a zone of its own, the card shows the nameservers (and glue, only for the hostname's own zone) from `Config::delegation`, which install prints too, while the latest check says its certificate waits for them; the DS record stays in the Status page's registrar box. Removing a domain stays in `posthold.toml`: it would delete a zone, mail routing and a site.
+- **Add a domain:** a form under the sites, since every hosted domain has a card there. It queues `AddDomain(Fqdn)`, which appends the domain to `domains` in `posthold.toml` and runs `apply`. The form parses the name as `domains` does and asks `Request::refused` first. Refused: a name already listed; the names Posthold answers for this server (the hostname, `ns1` and `ns2` under it, the panel, a domain's `www`, Stalwart's `autoconfig`-style names); a parent of a hosted zone, which would take that zone over; and whatever `Config` refuses, such as an `admin_email` at the new domain's `postmaster@`. A domain inside a listed one joins its zone (`Config::zones`), and the notice says there is nothing to change at a registrar. For a zone of its own, the card shows the nameservers (and glue, only for the hostname's own zone) from `Config::delegation`, which install prints too, while the latest check says its certificate waits for them; the DS record stays in the Status page's registrar box. Removing a domain stays in `posthold.toml`: it would delete a zone, mail routing and a site.
 
 **4. Backups page.**
 

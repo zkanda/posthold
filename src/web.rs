@@ -4,12 +4,8 @@
 //! records, orders certificates and renders `nginx.conf` from it, and
 //! `check` probes it, so they cannot drift.
 
-use crate::config::{Config, Fqdn};
+use crate::config::{Config, Fqdn, HostLabel};
 use std::collections::BTreeMap;
-
-/// The names Stalwart publishes under each hosted domain, as CNAMEs to the
-/// server hostname. Connections for them go to Stalwart.
-pub const STALWART_LABELS: [&str; 4] = ["autoconfig", "autodiscover", "mta-sts", "ua-auto-config"];
 
 /// What answers one hostname on port 443.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,34 +44,35 @@ pub struct Routes(BTreeMap<Fqdn, Route>);
 
 static STALWART: Route = Route::Stalwart;
 
-/// The panel's label under the primary domain.
-pub const PANEL_LABEL: &str = "admin";
-
 /// The routes `posthold.toml` implies. Each hosted domain gets a website, and
 /// `www.` redirects to it. Stalwart's names win over a website of the same
 /// name: a domain that is also the server hostname has no website. The panel
 /// is `admin.<primary domain>`, unless that name is already taken, by a route
 /// or by a `[[record]]`.
-pub fn routes(cfg: &Config) -> Routes {
+pub fn routes(cfg: &Config) -> &Routes {
+    &cfg.desired().routes
+}
+
+pub(crate) fn compile(cfg: &crate::config::ConfigFile, primary: &Fqdn) -> Routes {
     let mut m = BTreeMap::new();
     for d in &cfg.domains {
         m.insert(d.clone(), Route::Site(d.clone()));
     }
     m.insert(cfg.hostname.clone(), Route::Stalwart);
     for d in &cfg.domains {
-        for label in STALWART_LABELS {
+        for label in HostLabel::MAIL {
             m.insert(d.child(label), Route::Stalwart);
         }
     }
     for d in &cfg.domains {
-        let www = d.child("www");
+        let www = d.child(HostLabel::WWW);
         if m.get(d) == Some(&Route::Site(d.clone())) && !m.contains_key(&www) {
             m.insert(www, Route::RedirectToApex(d.clone()));
         }
     }
-    let panel = cfg.primary().child(PANEL_LABEL);
+    let panel = primary.child(HostLabel::PANEL);
     if !cfg.records.iter().any(|r| r.name.as_str() == panel.as_str()) {
-        m.entry(panel).or_insert_with(|| Route::Panel(cfg.primary().clone()));
+        m.entry(panel).or_insert_with(|| Route::Panel(primary.clone()));
     }
     Routes(m)
 }
@@ -119,10 +116,7 @@ mod tests {
     use crate::config::{Config, Fqdn};
 
     fn cfg(hostname: &str, domains: &[&str]) -> Config {
-        let mut c: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
-        c.hostname = name(hostname);
-        c.domains = domains.iter().map(|d| name(d)).collect();
-        c
+        Config::hosting(hostname, domains)
     }
 
     fn name(s: &str) -> Fqdn {
@@ -131,7 +125,8 @@ mod tests {
 
     #[test]
     fn sites_redirects_and_stalwart() {
-        let r = routes(&cfg("mail.example.org", &["example.org", "example.net"]));
+        let c = cfg("mail.example.org", &["example.org", "example.net"]);
+        let r = routes(&c);
         assert_eq!(r.route(Some("example.org")), &Route::Site(name("example.org")));
         assert_eq!(r.route(Some("WWW.Example.Net.")), &Route::RedirectToApex(name("example.net")));
         for stalwart in [
@@ -158,29 +153,28 @@ mod tests {
     #[test]
     fn stalwart_names_win() {
         // The hostname is a hosted domain's apex: that domain has no website, and no www redirect to one.
-        let r = routes(&cfg("example.org", &["example.org"]));
+        let c = cfg("example.org", &["example.org"]);
+        let r = routes(&c);
         assert_eq!(r.route(Some("example.org")), &Route::Stalwart);
         assert_eq!(r.route(Some("www.example.org")), &Route::Stalwart);
         // The panel still gets its own certificate, under the primary domain.
         assert_eq!(r.certs()[0].names, [name("admin.example.org")]);
         // A server named admin.<primary> keeps its name: no panel.
-        let r = routes(&cfg("admin.example.org", &["example.org"]));
+        let c = cfg("admin.example.org", &["example.org"]);
+        let r = routes(&c);
         assert_eq!(r.route(Some("admin.example.org")), &Route::Stalwart);
         assert_eq!(r.panel(), None);
         // A custom record at admin.<primary> keeps it too: the config stays valid.
-        let mut c = cfg("mail.example.org", &["example.org"]);
-        c.records = toml::from_str::<crate::config::Config>(&format!(
-            "{}\n[[record]]\nname = \"Admin.example.org\"\ntype = \"CNAME\"\nvalue = \"x.example.net\"\n",
-            include_str!("../posthold.example.toml")
-        ))
-        .unwrap()
-        .records;
+        let c = cfg("mail.example.org", &["example.org"]);
+        let c = c
+            .with(|f| f.records.push(toml::from_str("name = \"Admin.example.org\"\ntype = \"CNAME\"\nvalue = \"x.example.net\"").unwrap()));
         let r = routes(&c);
         assert_eq!(r.panel(), None);
         assert_eq!(r.route(Some("admin.example.org")), &Route::Stalwart);
         assert!(crate::records::validate(&c).is_ok());
         // The hostname is www.<domain>: the apex keeps its website, www stays Stalwart's.
-        let r = routes(&cfg("www.example.org", &["example.org"]));
+        let c = cfg("www.example.org", &["example.org"]);
+        let r = routes(&c);
         assert_eq!(r.route(Some("example.org")), &Route::Site(name("example.org")));
         assert_eq!(r.route(Some("www.example.org")), &Route::Stalwart);
         assert_eq!(r.certs()[0].names, [name("admin.example.org"), name("example.org")]);

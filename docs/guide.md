@@ -22,6 +22,7 @@ posthold.org.
 posthold install              set up this server; asks five questions
 posthold apply                make the system match /etc/posthold/posthold.toml
 posthold check                report drift, DNS, delegation, reachability and disk
+posthold validate             check posthold.toml after editing it; changes nothing
 posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 posthold backup setup         add an off-site copy in an S3 bucket with object lock
 posthold backup               back up now (the nightly timer runs this)
@@ -48,6 +49,13 @@ address, that it reaches other mail servers on port 25, each domain's
 nameservers, glue and DS record as the parent zone (`.org`, say) holds them,
 and that the disks holding mail and backups are less than 85% full.
 
+`check` compares the active nftables table with Posthold's rules, including
+the default policy and the SSH ports. If the SSH daemon is installed and
+`sshd -T` fails, correct that error before applying firewall changes.
+Posthold also checks whether systemd still needs to read a changed unit,
+restart a service or reload nginx or Knot. Run `posthold apply` to finish an
+interrupted change.
+
 ### One change at a time
 
 Commands that change the server (`install`, `apply`, `backup`,
@@ -55,10 +63,12 @@ Commands that change the server (`install`, `apply`, `backup`,
 changes) run one at a time. A second one prints `posthold: waiting for
 another posthold command to finish` and starts when the first is done.
 
-Editing `posthold.toml` by hand is not part of this. If you save it while
-a change from the panel runs, and that change fails, Posthold puts back the
-file as it was before the panel's change, and your edit is lost. Edit the
-file when nothing else runs, then run `posthold apply`.
+Edit `posthold.toml` by hand only when no other command is changing it.
+The panel validates a change before saving it. If `apply` fails after the
+save, the new settings stay in the file. Some changes may already be live.
+Correct the problem shown in the panel and run `posthold apply` again.
+To undo the request, edit the settings and apply them again. Removing a
+domain from the file preserves its mailboxes in Stalwart.
 
 Every night at 04:30, after the backup, `posthold report` runs the checks
 and mails the admin email when the problems differ from the last mail: new
@@ -293,7 +303,18 @@ publishes: the A records (and, with `ipv6`, the AAAA records) of each
 domain, its `www`, the panel's `admin`, the hostname, `ns1` and `ns2`; the mail records (MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, SRV,
 autoconfig); and a CNAME beside other records. A TXT record next to
 Stalwart's SPF at a domain is fine, unless it is a second SPF record.
-Removing a table and running `apply` removes the record.
+Choose a TTL from 60 through 86400 seconds. Use the same TTL for every
+value with the same name and type. Editing only the TTL updates a set of
+custom records when Posthold added every value in the set.
+A TXT beside SPF shares Stalwart's TTL.
+If a matching value was already in Knot, Posthold leaves its TTL alone
+and keeps the value when you remove its table.
+Removing a table and running `apply` removes the value Posthold added.
+
+`check` compares actual mail record values. An unrelated verification TXT
+cannot stand in for SPF. If a mail record is missing or differs, `apply`
+asks Stalwart to publish it again. Publication runs in the background.
+Run `posthold check` again to confirm that Knot serves the new value.
 
 ## IPv6
 
@@ -331,8 +352,22 @@ Every night, one encrypted [restic](https://restic.net) snapshot, written by
 rustic's library, into two repositories: one on this server (on by default),
 and one in an S3 bucket once `posthold backup setup` has run. A snapshot holds mail,
 calendars, contacts, accounts and settings (Stalwart's own backup), the
-signed zones and DNSSEC keys (Knot's zone backup), `/etc/posthold`, and the
-websites. Certificates are not kept: a restored server orders new ones.
+signed zones and DNSSEC keys (Knot's zone backup), Posthold's configuration,
+the Stalwart administrator credentials, the DNS update key and the websites.
+Snapshots also keep the history of custom DNS values, migrations and
+unfinished DNS challenges. Restoring an older snapshot cannot recover
+history that it never saved. A restored server orders new certificates.
+
+A failed status read during a Stalwart backup is retried.
+The whole wait can last up to six hours.
+
+If a panel change saved a new domain before `apply` stopped, the nightly
+backup can still save the existing zones and the new settings.
+The backup log names each pending zone. Run `posthold apply` to finish
+adding it. Restore creates pending zones after restoring the existing
+zones and their signing keys.
+If Knot lists a zone without loaded data, the backup stops.
+Check Knot, run `posthold apply` and retry `posthold backup`.
 
 ```
 posthold-backup.timer, 03:30 (+0-30 min)
@@ -369,6 +404,11 @@ bucket = "example-posthold-backups"
 Off-site:
 
 `posthold backup setup` asks for the endpoint, region, bucket and access key.
+Use HTTPS. Plain HTTP is accepted only for literal IPv4 addresses in
+private networks (RFC 1918), loopback or `100.64.0.0/10` (including Tailscale).
+Before upgrading, switch any other HTTP endpoint, including a link-local
+address, to HTTPS so Posthold can load the configuration.
+
 The bucket must have **object lock**, which most providers only offer when
 the bucket is created. Setup refuses a bucket without it, makes new objects
 locked for 30 days (governance mode, unless the bucket already locks for 30
@@ -442,8 +482,10 @@ can no longer send as it, and forwarding to outside addresses fails SPF
 ## Known limitations
 
 - **No removing a domain from the panel.** Remove it from `domains` in
-  `posthold.toml` over SSH and run `posthold apply`. Adding it back later
-  leaves its SRV records unpublished, and `check` reports them missing.
+  `posthold.toml` over SSH and run `posthold apply`. This withdraws the
+  website and removes a standalone zone from the served configuration.
+  Stalwart retains the domain and its mail. A subdomain can still have
+  records in its parent zone. Check those records before reusing the name.
 - **One nameserver.** `ns1` and `ns2` are both this server, so DNS for
   your domains is down whenever it is.
 - **Forwarding to another provider fails SPF.** This covers `postmaster@`

@@ -43,7 +43,32 @@ pub struct CertInfo {
     pub self_signed: bool,
 }
 
+/// One decision for ordering, the panel and check. During the first half of
+/// the renewal window an order is due but the certificate is still healthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateState {
+    WrongNames,
+    Current,
+    Due,
+    Overdue,
+    Expired,
+}
+
 impl CertInfo {
+    pub fn state(&self, plan: &CertPlan, now: i64) -> CertificateState {
+        if !self.covers(plan) {
+            CertificateState::WrongNames
+        } else if now >= self.not_after {
+            CertificateState::Expired
+        } else if now >= self.overdue_after() {
+            CertificateState::Overdue
+        } else if now >= self.renew_after() {
+            CertificateState::Due
+        } else {
+            CertificateState::Current
+        }
+    }
+
     /// Renewal starts with a third of the lifetime left: day 60 of a 90-day certificate.
     pub fn renew_after(&self) -> i64 {
         self.not_after - (self.not_after - self.not_before) / 3
@@ -155,7 +180,7 @@ pub fn ensure(cfg: &Config) -> Vec<(Fqdn, Outcome)> {
     let mut due = Vec::new();
     for plan in web::routes(cfg).certs() {
         match read(&plan.domain) {
-            Ok(Some(info)) if info.covers(&plan) && now < info.renew_after() => out.push((plan.domain.clone(), Outcome::Current)),
+            Ok(Some(info)) if info.state(&plan, now) == CertificateState::Current => out.push((plan.domain.clone(), Outcome::Current)),
             Err(e) => out.push((plan.domain.clone(), Outcome::Failed(e))),
             Ok(_) if !delegated(cfg, &plan.domain) => out.push((plan.domain.clone(), Outcome::NotDelegated)),
             Ok(_) => due.push(plan),
@@ -197,7 +222,7 @@ pub fn ensure(cfg: &Config) -> Vec<(Fqdn, Outcome)> {
 /// the NS records of the zone that serves it. A subdomain in its parent's
 /// zone has none of its own.
 pub(crate) fn delegated(cfg: &Config, domain: &Fqdn) -> bool {
-    let ns1 = cfg.hostname.child("ns1").to_string();
+    let ns1 = cfg.desired().nameservers[0].to_string();
     let zone = cfg.zone_of(domain).unwrap_or(domain);
     dns::ns(zone.as_str()).is_ok_and(|ns| ns.contains(&ns1))
 }

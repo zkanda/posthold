@@ -7,6 +7,29 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Added
+
+- `posthold validate` checks `posthold.toml` without changing anything.
+
+### Changed
+
+- HTTP backup endpoints must use private, loopback or shared IPv4 addresses. Tailscale addresses still work. Switch other HTTP endpoints, including link-local addresses, to HTTPS before upgrading.
+- After a panel change is saved, a failed apply leaves the requested settings in place. Correct the error and run `posthold apply` again.
+- Configuration now rejects duplicate domains, unknown record fields and conflicting TTLs in one DNS record set.
+- `check` compares live firewall rules, Stalwart domain settings and mail DNS values. `apply` repairs drift and retries interrupted service changes.
+
+### Fixed
+
+- A temporary error reading Stalwart's backup status no longer cancels the nightly snapshot.
+- A saved domain still waiting for its first `apply` no longer blocks backups of existing zones. Restore creates the pending zone from the saved settings.
+- A TTL-only edit now updates custom DNS records. TXT values beside SPF keep the shared TTL.
+- New backups preserve custom DNS ownership and migration history so removing records and repeating migrations work after restore.
+- Installation makes the binary executable by the panel even when downloaded with a restrictive umask.
+- `posthold upgrade` refuses a release that does not accept your `posthold.toml`, and nothing changes. Correct the file, then upgrade again. This takes effect from the next upgrade; upgrading from 0.0.19 or older, `apply` reports the file's error instead.
+- A domain added in the panel that Stalwart does not have yet no longer blocks adding DNS records for every domain.
+- `apply` removes an old POP SRV record that points at a previous hostname.
+- `apply` waits for Stalwart to republish missing mail records, and reports them only when something changed, so a second `apply` stays quiet.
+
 ## [0.0.19] - 2026-12-19
 
 ### Changed

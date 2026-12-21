@@ -6,9 +6,267 @@
 
 use crate::{paths, system};
 use base64::Engine;
+use registry::{
+    schema::{
+        enums::{MtaIpStrategy, NetworkListenerProtocol, OAuthGrantType, OAuthScope, ServiceProtocol},
+        prelude::Id as RegistryId,
+        structs::{
+            Account, AcmeProvider, Application, CertificateManagement, DkimSignature, DnsManagement, DnsServer, Domain, MailingList,
+            MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener, OAuthClient,
+        },
+    },
+    types::{list::List, map::Map},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+mod dns;
+mod mailbox;
+pub use mailbox::*;
+mod tasks;
+
+pub use tasks::TaskOutcome;
+
+/// A kind of registry object, bound to the name its `x:` methods carry.
+pub trait Object {
+    const NAME: &'static str;
+    /// Properties only Stalwart fills in, besides [`SERVER_SET`]: a create
+    /// that includes them is refused.
+    const SERVER_SET: &'static [&'static str] = &[];
+}
+
+macro_rules! objects {
+    ($($object:ident),* $(,)?) => {
+        $(impl Object for $object {
+            const NAME: &'static str = stringify!($object);
+        })*
+    };
+}
+
+objects!(
+    Account,
+    AppPassword,
+    Application,
+    DkimSignature,
+    DnsServer,
+    Domain,
+    MailingList,
+    MtaConnectionStrategy,
+    MtaRoute,
+    NetworkListener,
+    OAuthClient,
+);
+
+impl Object for AcmeProvider {
+    const NAME: &'static str = "AcmeProvider";
+    // Filled when Stalwart registers the account.
+    const SERVER_SET: &'static [&'static str] = &["accountKey", "accountUri", "accountHashPrefix", "caaIdentities", "issuerDomainNames"];
+}
+
+/// `x:AppPassword`, which Posthold knows only by id.
+pub enum AppPassword {}
+
+use registry::schema::structs::Task;
+impl Object for Task {
+    const NAME: &'static str = "Task";
+    const SERVER_SET: &'static [&'static str] = &["status"];
+}
+
+/// The id of a `T` in the registry. One kind's id does not pass for another's.
+pub struct Id<T>(RegistryId, PhantomData<fn() -> T>);
+
+impl<T> Id<T> {
+    pub fn parse(s: &str) -> Result<Self> {
+        if s.is_empty() {
+            return Err("empty Stalwart id".into());
+        }
+        id(s).map(|id| Id(id, PhantomData))
+    }
+
+    /// The id as the registry's own types hold it, to refer to the object from another.
+    pub fn raw(self) -> RegistryId {
+        self.0
+    }
+}
+
+impl<T> Clone for Id<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Id<T> {}
+
+impl<T> PartialEq for Id<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T> Eq for Id<T> {}
+
+impl<T> fmt::Display for Id<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&id_str(&self.0))
+    }
+}
+
+impl<T> fmt::Debug for Id<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Id({self})")
+    }
+}
+
+/// New values for some properties of a `Self::Of`, as `update` sends them:
+/// it serializes to an object of property names and values.
+pub trait Patch: Serialize {
+    type Of: Object;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DomainPatch<'a> {
+    DnsManagement(&'a DnsManagement),
+    CertificateManagement(&'a CertificateManagement),
+    CatchAllAddress(&'a str),
+}
+
+impl Patch for DomainPatch<'_> {
+    type Of = Domain;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MailingListPatch<'a> {
+    Recipients(&'a Map<String>),
+}
+
+impl Patch for MailingListPatch<'_> {
+    type Of = MailingList;
+}
+
+/// For an MX route: only those have the property.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MtaRoutePatch<'a> {
+    IpLookupStrategy(&'a MtaIpStrategy),
+}
+
+impl Patch for MtaRoutePatch<'_> {
+    type Of = MtaRoute;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MtaConnectionStrategyPatch<'a> {
+    LocalIps(&'a List<MtaConnectionIpHost>),
+}
+
+impl Patch for MtaConnectionStrategyPatch<'_> {
+    type Of = MtaConnectionStrategy;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplicationPatch {
+    pub resource_url: String,
+    pub enable: bool,
+}
+
+impl Patch for ApplicationPatch {
+    type Of = Application;
+}
+
+/// A public client's settings. It has no secret: with one, Stalwart would
+/// demand it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthClientPatch<'a> {
+    description: &'a Option<String>,
+    redirect_uris: &'a Map<String>,
+    scopes: &'a Map<OAuthScope>,
+    grant_types: &'a Map<OAuthGrantType>,
+    secret: (),
+}
+
+impl<'a> OAuthClientPatch<'a> {
+    pub fn public(want: &'a OAuthClient) -> Self {
+        OAuthClientPatch {
+            description: &want.description,
+            redirect_uris: &want.redirect_uris,
+            scopes: &want.scopes,
+            grant_types: &want.grant_types,
+            secret: (),
+        }
+    }
+}
+
+impl Patch for OAuthClientPatch<'_> {
+    type Of = OAuthClient;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkListenerPatch {
+    protocol: NetworkListenerProtocol,
+    bind: BTreeMap<String, bool>,
+    override_proxy_trusted_networks: BTreeMap<String, bool>,
+}
+
+impl NetworkListenerPatch {
+    /// Bound to `bind` alone, taking PROXY headers from `proxy_from` alone.
+    pub fn new(protocol: NetworkListenerProtocol, bind: SocketAddr, proxy_from: Option<IpAddr>) -> Self {
+        NetworkListenerPatch {
+            protocol,
+            bind: [(bind.to_string(), true)].into(),
+            override_proxy_trusted_networks: proxy_from.map(|ip| (ip.to_string(), true)).into_iter().collect(),
+        }
+    }
+}
+
+impl Patch for NetworkListenerPatch {
+    type Of = NetworkListener;
+}
+
+/// Whether `patch` would change `have`: the comparison `apply` updates on and
+/// `check` reports.
+pub fn differs<P: Patch>(have: &P::Of, patch: &P) -> bool
+where
+    P::Of: Serialize,
+{
+    let (Ok(Value::Object(have)), Ok(Value::Object(patch))) = (serde_json::to_value(have), serde_json::to_value(patch)) else {
+        return true;
+    };
+    patch.iter().any(|(property, value)| have.get(property) != Some(value))
+}
+
+/// Where Stalwart's own backup task writes: `DataRetention.backupTarget`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BackupTarget {
+    Disabled,
+    Directory(String),
+    /// A kind Posthold never sets, such as Stalwart's own S3 target.
+    Other,
+}
+
+impl BackupTarget {
+    fn parse(target: &Value) -> Result<Self> {
+        match (target["@type"].as_str(), target["path"].as_str()) {
+            (Some("Disabled"), _) => Ok(BackupTarget::Disabled),
+            (Some("FileSystem"), Some(path)) => Ok(BackupTarget::Directory(path.to_string())),
+            (Some("FileSystem"), None) => Err("x:DataRetention/get: a backup directory without a path".into()),
+            (Some(_), _) => Ok(BackupTarget::Other),
+            (None, _) => Err("x:DataRetention/get: no backupTarget".into()),
+        }
+    }
+}
 
 pub struct Stalwart {
     base: String,
@@ -27,7 +285,7 @@ pub struct AdminCredential {
 
 /// One registry object: its server id and its typed value.
 pub struct Obj<T> {
-    pub id: String,
+    pub id: Id<T>,
     pub value: T,
     /// Properties the server sent that the pinned types do not know.
     pub unknown: Vec<String>,
@@ -47,8 +305,8 @@ enum CallError {
     Other(String),
 }
 
-impl std::fmt::Display for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CallError::Denied(code) => write!(f, "JMAP request failed: status code {code}"),
             CallError::Method(e) => write!(f, "JMAP error: {e}"),
@@ -65,7 +323,7 @@ impl Stalwart {
 
     /// The local Stalwart, as whoever holds this OAuth access token.
     pub fn bearer(token: &str) -> Self {
-        Self::with_auth(paths::STALWART_URL, format!("Bearer {token}"))
+        Self::with_auth(&paths::stalwart_url(), format!("Bearer {token}"))
     }
 
     fn with_auth(url: &str, auth: String) -> Self {
@@ -83,7 +341,7 @@ impl Stalwart {
     /// Redeems an authorization code from Stalwart's sign-in page for an
     /// access token. The panel is a public client: PKCE, no secret.
     pub fn redeem_code(client_id: &str, code: &str, verifier: &str, redirect_uri: &str) -> Result<String> {
-        let s = Self::with_auth(paths::STALWART_URL, String::new());
+        let s = Self::with_auth(&paths::stalwart_url(), String::new());
         let resp = s.agent.post(&format!("{}/auth/token", s.base)).send_form(&[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
@@ -118,7 +376,7 @@ impl Stalwart {
         let path = paths::STALWART_ADMIN;
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let c: AdminCredential = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-        Ok(Stalwart::new(paths::STALWART_URL, &c.username, &c.secret))
+        Ok(Stalwart::new(&paths::stalwart_url(), &c.username, &c.secret))
     }
 
     /// Waits until Stalwart answers JMAP with these credentials.
@@ -160,7 +418,7 @@ impl Stalwart {
     }
 
     /// Uploads a blob into `account` and returns its blob id.
-    pub fn upload(&self, account: &str, content_type: &str, bytes: &[u8]) -> Result<String> {
+    fn upload(&self, account: &str, content_type: &str, bytes: &[u8]) -> Result<String> {
         let resp: Value = self
             .agent
             .post(&format!("{}/jmap/upload/{account}/", self.base))
@@ -174,21 +432,18 @@ impl Stalwart {
     }
 
     /// A login of this account's that can't send calendar invitations, and
-    /// its id for [`Self::destroy`] (`AppPassword`). Over CalDAV Stalwart
+    /// its id for [`Self::destroy`]. Over CalDAV Stalwart
     /// invites an upcoming event's guests on every new copy, unless the login
     /// lacks this permission. It ends at `expires` (RFC 3339) by itself.
-    pub fn without_invitations(&self, expires: &str) -> Result<(Self, String)> {
+    pub fn without_invitations(&self, expires: &str) -> Result<(Self, Id<AppPassword>)> {
         let login = json!({
             "description": "posthold migrate",
             "expiresAt": expires,
             "permissions": { "@type": "Disable", "permissions": { "calendarSchedulingSend": true } }
         });
-        let resp = self.call(json!([["x:AppPassword/set", { "create": { "n": login } }, "0"]]))?;
-        let made = &resp[0]["created"]["n"];
-        match (made["id"].as_str(), made["secret"].as_str()) {
-            (Some(id), Some(secret)) => Ok((Self::new(&self.base, &self.username()?, secret), id.to_string())),
-            _ => Err(format!("x:AppPassword/set create refused: {}", resp[0]["notCreated"]["n"])),
-        }
+        let made = self.set(AppPassword::NAME, Change::Create(login))?;
+        let secret = made["secret"].as_str().ok_or("x:AppPassword/set create: no secret")?;
+        Ok((Self::new(&self.base, &self.username()?, secret), id_in(AppPassword::NAME, &made)?))
     }
 
     /// WebDAV request against `/dav/...`; returns the status code.
@@ -204,8 +459,9 @@ impl Stalwart {
         }
     }
 
-    /// Sends method calls and returns each response's arguments, in order.
-    pub fn call(&self, calls: Value) -> Result<Vec<Value>> {
+    /// Sends method calls and returns each response's arguments, in order:
+    /// one for each call, or an error.
+    fn call(&self, calls: Value) -> Result<Vec<Value>> {
         self.try_call(calls).map_err(|e| e.to_string())
     }
 
@@ -219,80 +475,89 @@ impl Stalwart {
             .agent
             .post(&self.api)
             .set("Authorization", &self.auth)
-            .send_json(body)
+            .send_json(&body)
             .map_err(|e| match e {
                 ureq::Error::Status(code @ (401 | 403), _) => CallError::Denied(code),
                 e => CallError::Other(format!("JMAP request failed: {e}")),
             })?
             .into_json()
             .map_err(|e| CallError::Other(format!("JMAP response is not JSON: {e}")))?;
-        let mut out = Vec::new();
-        for r in resp["methodResponses"].as_array().ok_or_else(|| CallError::Other("no methodResponses".into()))? {
-            if r[0] == "error" {
-                return Err(CallError::Method(r[1].clone()));
-            }
-            out.push(r[1].clone());
-        }
-        Ok(out)
+        answers(&body["methodCalls"], resp)
     }
 
-    /// `x:<object>/get` for all objects, each parsed into `T`.
-    pub fn get<T: DeserializeOwned + Serialize>(&self, object: &str) -> Result<Vec<Obj<T>>> {
-        let resp = self.call(json!([[format!("x:{object}/get"), {}, "0"]]))?;
-        let list = resp[0]["list"].as_array().ok_or_else(|| format!("x:{object}/get: no list"))?;
-        list.iter()
-            .map(|item| {
-                let id = item["id"].as_str().unwrap_or_default().to_string();
-                // The registry types borrow some strings (dates, IP addresses), so they
-                // parse from JSON text, not from an owned `Value`.
-                let text = item.to_string();
-                let value: T = serde_json::from_str(&text).map_err(|e| format!("x:{object} {id}: does not match the pinned types: {e}"))?;
-                let unknown = unknown_keys(item, &serde_json::to_value(&value).unwrap_or_default());
-                Ok(Obj { id, value, unknown })
-            })
-            .collect()
+    /// Every `T` in the registry. All of them parse, or it is an error: what
+    /// `apply` and `check` compare is never part of the truth.
+    pub fn get<T: Object + DeserializeOwned + Serialize>(&self) -> Result<Vec<Obj<T>>> {
+        objects_in(&self.call(json!([[format!("x:{}/get", T::NAME), {}, "0"]]))?)
+    }
+
+    /// The ids of every `T`, and nothing else of them, such as an ACME account's key.
+    pub fn ids<T: Object>(&self) -> Result<Vec<Id<T>>> {
+        let resp = self.call(json!([[format!("x:{}/get", T::NAME), {"properties": ["id"]}, "0"]]))?;
+        list_in(T::NAME, &resp)?.iter().map(|item| id_in(T::NAME, item)).collect()
+    }
+
+    pub fn create<T: Object + Serialize>(&self, value: &T) -> Result<Id<T>> {
+        id_in(T::NAME, &self.set(T::NAME, Change::Create(to_create(value)?))?)
+    }
+
+    /// Sets the properties in `patch`, and no others.
+    pub fn update<P: Patch>(&self, id: Id<P::Of>, patch: &P) -> Result<()> {
+        let patch = serde_json::to_value(patch).map_err(|e| e.to_string())?;
+        self.set(<P::Of as Object>::NAME, Change::Update(&id.to_string(), patch)).map(|_| ())
+    }
+
+    pub fn destroy<T: Object>(&self, id: Id<T>) -> Result<()> {
+        self.set(T::NAME, Change::Destroy(&id.to_string())).map(|_| ())
+    }
+
+    /// One change through `x:<object>/set`, and what the server says it made.
+    fn set(&self, object: &str, change: Change) -> Result<Value> {
+        let resp = self.call(json!([[format!("x:{object}/set"), change.arguments(), "0"]]))?;
+        change.confirmed(object, resp.first().unwrap_or(&Value::Null))
+    }
+
+    /// Where Stalwart's own backup task writes.
+    pub fn backup_target(&self) -> Result<BackupTarget> {
+        BackupTarget::parse(&self.singleton("DataRetention", &["backupTarget"])?["backupTarget"])
+    }
+
+    /// Has Stalwart's own backup task write into `directory`, uncompressed,
+    /// or turns it off.
+    pub fn set_backup_target(&self, directory: Option<&str>) -> Result<()> {
+        let patch = match directory {
+            Some(path) => json!({ "backupTarget": { "@type": "FileSystem", "path": path }, "backupCompression": "none" }),
+            None => json!({ "backupTarget": { "@type": "Disabled" } }),
+        };
+        self.set("DataRetention", Change::Update(SINGLETON, patch)).map(|_| ())
+    }
+
+    /// Those of `protocols` that Stalwart advertises, in SRV records and autoconfig.
+    pub fn advertised(&self, protocols: &[ServiceProtocol]) -> Result<Vec<ServiceProtocol>> {
+        let settings = self.singleton("SystemSettings", &["services"])?;
+        let services = settings["services"].as_object().ok_or("x:SystemSettings/get: no services")?;
+        Ok(protocols.iter().filter(|p| services.contains_key(&wire_name(*p))).copied().collect())
+    }
+
+    /// Takes `protocols` off the services Stalwart advertises. It reads them when it starts.
+    pub fn stop_advertising(&self, protocols: &[ServiceProtocol]) -> Result<()> {
+        let patch = protocols.iter().map(|p| (format!("services/{}", wire_name(p)), Value::Null)).collect();
+        self.set("SystemSettings", Change::Update(SINGLETON, Value::Object(patch))).map(|_| ())
     }
 
     /// `properties` of a singleton object, such as `SystemSettings`, as JSON.
-    pub fn singleton(&self, object: &str, properties: &[&str]) -> Result<Value> {
+    fn singleton(&self, object: &str, properties: &[&str]) -> Result<Value> {
         Self::singleton_of(object, &self.call(Self::singleton_call(object, properties))?)
     }
 
     fn singleton_call(object: &str, properties: &[&str]) -> Value {
-        json!([[format!("x:{object}/get"), {"ids": ["singleton"], "properties": properties}, "0"]])
+        json!([[format!("x:{object}/get"), {"ids": [SINGLETON], "properties": properties}, "0"]])
     }
 
     fn singleton_of(object: &str, resp: &[Value]) -> Result<Value> {
-        resp.first()
-            .and_then(|r| r["list"][0].as_object())
-            .map(|o| Value::Object(o.clone()))
-            .ok_or_else(|| format!("x:{object}/get: no singleton"))
-    }
-
-    pub fn create<T: Serialize>(&self, object: &str, value: &T) -> Result<String> {
-        let mut value = serde_json::to_value(value).map_err(|e| e.to_string())?;
-        strip_server_set(&mut value);
-        let resp = self.call(json!([[format!("x:{object}/set"), {"create": {"n": value}}, "0"]]))?;
-        resp[0]["created"]["n"]["id"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| format!("x:{object}/set create refused: {}", resp[0]["notCreated"]["n"]))
-    }
-
-    /// Partial update: `patch` maps property names to new values.
-    pub fn update(&self, object: &str, id: &str, patch: Value) -> Result<()> {
-        let resp = self.call(json!([[format!("x:{object}/set"), {"update": {id: patch}}, "0"]]))?;
-        match resp[0]["notUpdated"].get(id) {
-            None => Ok(()),
-            Some(err) => Err(format!("x:{object}/set update {id} refused: {err}")),
-        }
-    }
-
-    pub fn destroy(&self, object: &str, id: &str) -> Result<()> {
-        let resp = self.call(json!([[format!("x:{object}/set"), {"destroy": [id]}, "0"]]))?;
-        match resp[0]["notDestroyed"].get(id) {
-            None => Ok(()),
-            Some(err) => Err(format!("x:{object}/set destroy {id} refused: {err}")),
+        match list_in(object, resp)?.as_slice() {
+            [one] if one.is_object() => Ok(one.clone()),
+            _ => Err(format!("x:{object}/get: no singleton")),
         }
     }
 
@@ -301,22 +566,150 @@ impl Stalwart {
     pub fn bootstrap(&self, settings: &registry::schema::structs::Bootstrap) -> Result<AdminCredential> {
         let mut value = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         strip_server_set(&mut value);
-        let resp = self.call(json!([["x:Bootstrap/set", {"update": {"singleton": value}}, "0"]]))?;
-        let made = &resp[0]["updated"]["singleton"];
+        let made = self.set("Bootstrap", Change::Update(SINGLETON, value))?;
         match (made["username"].as_str(), made["secret"].as_str()) {
             (Some(username), Some(secret)) => Ok(AdminCredential { username: username.into(), secret: secret.into() }),
-            _ => Err(format!("x:Bootstrap/set refused: {}", resp[0]["notUpdated"])),
+            _ => Err("x:Bootstrap/set: no administrator in the answer".into()),
         }
     }
 
-    /// Runs a registry action, such as `UpdateApps`.
-    pub fn action(&self, kind: &str) -> Result<()> {
-        let resp = self.call(json!([["x:Action/set", {"create": {"a": {"@type": kind}}}, "0"]]))?;
-        match resp[0]["created"].get("a") {
-            Some(_) => Ok(()),
-            None => Err(format!("action {kind} refused: {}", resp[0]["notCreated"])),
+    /// Has Stalwart load its web applications again.
+    pub fn update_apps(&self) -> Result<()> {
+        self.set("Action", Change::Create(json!({ "@type": "UpdateApps" }))).map(|_| ())
+    }
+}
+
+/// The id JMAP gives an object there is only one of.
+const SINGLETON: &str = "singleton";
+
+/// One change in a `/set` call.
+enum Change<'a> {
+    Create(Value),
+    Update(&'a str, Value),
+    Destroy(&'a str),
+}
+
+impl Change<'_> {
+    fn arguments(&self) -> Value {
+        match self {
+            Change::Create(value) => json!({ "create": { "n": value } }),
+            Change::Update(id, patch) => json!({ "update": { *id: patch } }),
+            Change::Destroy(id) => json!({ "destroy": [id] }),
         }
     }
+
+    /// What the answer lists under this change. A change the answer does not
+    /// confirm did not happen, whether or not it says why.
+    fn confirmed(&self, object: &str, answer: &Value) -> Result<Value> {
+        let (what, refused, made) = match self {
+            Change::Create(_) => ("create".to_string(), &answer["notCreated"]["n"], answer["created"].get("n").cloned()),
+            Change::Update(id, _) => (format!("update {id}"), &answer["notUpdated"][*id], answer["updated"].get(*id).cloned()),
+            Change::Destroy(id) => {
+                let gone = answer["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|d| d == id));
+                (format!("destroy {id}"), &answer["notDestroyed"][*id], gone.then_some(Value::Null))
+            }
+        };
+        match made {
+            _ if !refused.is_null() => Err(format!("x:{object}/set {what} refused: {refused}")),
+            Some(made) => Ok(made),
+            None => Err(format!("x:{object}/set {what}: the answer does not confirm it")),
+        }
+    }
+}
+
+/// The arguments of each call's response, in order. Every call has exactly one
+/// response, under its own name and id; anything else is not an answer to
+/// these calls, and reading it as one would take missing data for none.
+fn answers(calls: &Value, resp: Value) -> std::result::Result<Vec<Value>, CallError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope {
+        method_responses: Vec<(String, Value, String)>,
+    }
+    let bad = |why: String| CallError::Other(format!("JMAP response: {why}"));
+    let envelope: Envelope = serde_json::from_value(resp).map_err(|e| bad(e.to_string()))?;
+    let calls = calls.as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = Vec::with_capacity(calls.len());
+    for (i, (name, arguments, id)) in envelope.method_responses.into_iter().enumerate() {
+        let Some(call) = calls.get(i) else {
+            return Err(bad(format!("{name} answers no call")));
+        };
+        if call[2].as_str() != Some(id.as_str()) {
+            return Err(bad(format!("{name} answers call {id:?}, not {}", call[2])));
+        }
+        if name == "error" {
+            return Err(CallError::Method(arguments));
+        }
+        if call[0].as_str() != Some(name.as_str()) {
+            return Err(bad(format!("{name} answers {}", call[0])));
+        }
+        out.push(arguments);
+    }
+    if out.len() != calls.len() {
+        return Err(bad(format!("{} answers to {} calls", out.len(), calls.len())));
+    }
+    Ok(out)
+}
+
+/// The `list` of an `x:<object>/get` answer.
+fn list_in<'a>(object: &str, resp: &'a [Value]) -> Result<&'a Vec<Value>> {
+    let answer = resp.first().ok_or_else(|| format!("x:{object}/get: no answer"))?;
+    match answer["notFound"].as_array() {
+        Some(missing) if !missing.is_empty() => Err(format!("x:{object}/get: not found: {}", answer["notFound"])),
+        _ => answer["list"].as_array().ok_or_else(|| format!("x:{object}/get: no list")),
+    }
+}
+
+/// The id an object in an answer carries.
+fn id_in<T>(object: &str, item: &Value) -> Result<Id<T>> {
+    let id = item["id"].as_str().ok_or_else(|| format!("x:{object}: an object without an id"))?;
+    Id::parse(id).map_err(|e| format!("x:{object}: {e}"))
+}
+
+fn objects_in<T: Object + DeserializeOwned + Serialize>(resp: &[Value]) -> Result<Vec<Obj<T>>> {
+    let object = T::NAME;
+    let mut seen = BTreeSet::new();
+    list_in(object, resp)?
+        .iter()
+        .map(|item| {
+            let id: Id<T> = id_in(object, item)?;
+            if !seen.insert(id.to_string()) {
+                return Err(format!("x:{object}/get: {id} listed twice"));
+            }
+            // The registry types borrow some strings (dates, IP addresses), so they
+            // parse from JSON text, not from an owned `Value`.
+            let mismatch = |e: serde_json::Error| format!("x:{object} {id}: does not match the pinned types: {e}");
+            let value: T = serde_json::from_str(&item.to_string()).map_err(mismatch)?;
+            let unknown = unknown_keys(item, &serde_json::to_value(&value).map_err(mismatch)?);
+            Ok(Obj { id, value, unknown })
+        })
+        .collect()
+}
+
+/// A new object as `create` sends it: without what only the server may set.
+fn to_create<T: Object + Serialize>(value: &T) -> Result<Value> {
+    let mut value = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    if let Some(properties) = value.as_object_mut() {
+        properties.retain(|k, _| !T::SERVER_SET.contains(&k.as_str()));
+    }
+    strip_server_set(&mut value);
+    Ok(value)
+}
+
+/// The registry's name for a value it carries as a string: an enum's
+/// variant, such as `smtp`, or an id. Empty for anything else.
+pub fn wire_name<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// A registry set holding `key` alone.
+pub fn set_of<T: DeserializeOwned>(key: &str) -> Result<T> {
+    serde_json::from_value(json!({ key: true })).map_err(|e| format!("{key}: {e}"))
+}
+
+/// Whether a registry set holds `key`.
+pub fn set_contains<T: Serialize>(set: &T, key: &str) -> bool {
+    serde_json::to_value(set).is_ok_and(|s| s.get(key).is_some())
 }
 
 /// The registry types also carry properties only the server may set; a create
@@ -325,13 +718,13 @@ const SERVER_SET: [&str; 2] = ["createdAt", "credentialId"];
 
 /// A registry id from the string JMAP carries it as. The one conversion.
 /// Through JSON text: `Id` deserializes only from borrowed input.
-pub fn id(s: &str) -> Result<registry::schema::prelude::Id> {
+pub fn id(s: &str) -> Result<RegistryId> {
     serde_json::from_str(&Value::String(s.to_string()).to_string()).map_err(|e| format!("invalid Stalwart id {s:?}: {e}"))
 }
 
 /// The string JMAP carries a registry id as.
-pub fn id_str(id: &registry::schema::prelude::Id) -> String {
-    serde_json::to_value(id).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+pub fn id_str(id: &RegistryId) -> String {
+    wire_name(id)
 }
 
 fn strip_server_set(v: &mut Value) {
@@ -408,5 +801,138 @@ mod tests {
     #[test]
     fn ids_round_trip() {
         assert_eq!(id_str(&id("b").unwrap()), "b");
+        let domain: Id<Domain> = Id::parse("b").unwrap();
+        assert_eq!((domain.to_string(), id_str(&domain.raw())), ("b".to_string(), "b".to_string()));
+        assert!(Id::<Domain>::parse("").is_err());
+    }
+
+    fn two_calls() -> Value {
+        json!([["x:Domain/get", {}, "a"], ["x:MailingList/get", {}, "b"]])
+    }
+
+    #[test]
+    fn every_call_has_its_own_answer() {
+        let read = |responses: Value| answers(&two_calls(), json!({ "methodResponses": responses, "sessionState": "0" }));
+        let whole = json!([["x:Domain/get", { "list": [] }, "a"], ["x:MailingList/get", { "list": [1] }, "b"]]);
+        assert_eq!(read(whole).unwrap(), [json!({ "list": [] }), json!({ "list": [1] })]);
+        for partial in [
+            json!([]),
+            json!([["x:Domain/get", {}, "a"]]),
+            // Out of order, another method's, one too many, not a triple.
+            json!([["x:MailingList/get", {}, "b"], ["x:Domain/get", {}, "a"]]),
+            json!([["x:Domain/get", {}, "a"], ["x:Account/get", {}, "b"]]),
+            json!([["x:Domain/get", {}, "a"], ["x:MailingList/get", {}, "b"], ["x:Domain/get", {}, "c"]]),
+            json!([["x:Domain/get", {}], ["x:MailingList/get", {}, "b"]]),
+            Value::Null,
+        ] {
+            assert!(matches!(read(partial.clone()), Err(CallError::Other(_))), "{partial}");
+        }
+        // One call's error fails the whole read; an error for no call of ours is no answer.
+        let failed = json!([["x:Domain/get", {}, "a"], ["error", { "type": "forbidden" }, "b"]]);
+        assert!(matches!(read(failed), Err(CallError::Method(_))));
+        assert!(matches!(read(json!([["error", {}, "z"]])), Err(CallError::Other(_))));
+    }
+
+    /// `T`'s defaults as the server would send them, under `id`.
+    fn sent<T: Default + Serialize>(id: &str) -> Value {
+        let mut v = serde_json::to_value(T::default()).unwrap();
+        v["id"] = json!(id);
+        v
+    }
+
+    #[test]
+    fn objects_are_read_whole_or_not_at_all() {
+        let read = |list: Value| objects_in::<MailingList>(&[json!({ "list": list })]);
+        let mut newer = sent::<MailingList>("c");
+        newer["fromTheFuture"] = json!(1);
+        let got = read(json!([sent::<MailingList>("b"), newer.clone()])).unwrap();
+        assert_eq!(got.iter().map(|o| o.id.to_string()).collect::<Vec<_>>(), ["b", "c"]);
+        assert!(got[0].unknown.is_empty());
+        assert_eq!(got[1].unknown, ["fromTheFuture"]);
+
+        let mut nameless = newer.clone();
+        nameless.as_object_mut().unwrap().remove("id");
+        assert!(read(json!([newer.clone(), nameless])).is_err());
+        assert!(read(json!([newer.clone(), newer])).is_err());
+        assert!(read(Value::Null).is_err());
+        assert!(objects_in::<MailingList>(&[json!({ "list": [], "notFound": ["b"] })]).is_err());
+        assert!(objects_in::<MailingList>(&[]).is_err());
+    }
+
+    #[test]
+    fn a_change_counts_only_when_confirmed() {
+        let create = Change::Create(json!({}));
+        assert_eq!(create.confirmed("Domain", &json!({ "created": { "n": { "id": "b" } } })).unwrap()["id"], "b");
+        let refused = create.confirmed("Domain", &json!({ "notCreated": { "n": { "type": "invalidPatch" } } })).unwrap_err();
+        assert_eq!(refused, "x:Domain/set create refused: {\"type\":\"invalidPatch\"}");
+
+        let update = Change::Update("b", json!({ "x": 1 }));
+        assert_eq!(update.arguments(), json!({ "update": { "b": { "x": 1 } } }));
+        // JMAP confirms an update with null when the server changed nothing else.
+        assert!(update.confirmed("Domain", &json!({ "updated": { "b": null } })).is_ok());
+        assert!(update.confirmed("Domain", &json!({ "notUpdated": { "b": {} } })).is_err());
+
+        let destroy = Change::Destroy("b");
+        assert!(destroy.confirmed("Domain", &json!({ "destroyed": ["b"] })).is_ok());
+        assert!(destroy.confirmed("Domain", &json!({ "destroyed": ["c"] })).is_err());
+        for change in [create, update, destroy] {
+            assert!(change.confirmed("Domain", &json!({})).is_err());
+        }
+    }
+
+    #[test]
+    fn patches_name_only_the_properties_they_set() {
+        let dns = DnsManagement::Automatic(Default::default());
+        assert_eq!(serde_json::to_value(DomainPatch::DnsManagement(&dns)).unwrap(), json!({ "dnsManagement": dns }));
+        assert_eq!(serde_json::to_value(DomainPatch::CatchAllAddress("a@b.c")).unwrap(), json!({ "catchAllAddress": "a@b.c" }));
+        let list = Map::new(vec!["a@b.c".to_string()]);
+        assert_eq!(serde_json::to_value(MailingListPatch::Recipients(&list)).unwrap(), json!({ "recipients": { "a@b.c": true } }));
+        let strategy = MtaRoutePatch::IpLookupStrategy(&MtaIpStrategy::V4Only);
+        assert_eq!(serde_json::to_value(strategy).unwrap(), json!({ "ipLookupStrategy": MtaIpStrategy::V4Only }));
+        let ips: List<MtaConnectionIpHost> = List::default();
+        assert_eq!(serde_json::to_value(MtaConnectionStrategyPatch::LocalIps(&ips)).unwrap(), json!({ "localIps": ips }));
+        let app = ApplicationPatch { resource_url: "file:///x".into(), enable: true };
+        assert_eq!(serde_json::to_value(app).unwrap(), json!({ "resourceUrl": "file:///x", "enable": true }));
+        let listener =
+            NetworkListenerPatch::new(NetworkListenerProtocol::Http, "127.0.0.1:8443".parse().unwrap(), "127.0.0.1".parse().ok());
+        assert_eq!(
+            serde_json::to_value(listener).unwrap(),
+            json!({ "protocol": NetworkListenerProtocol::Http, "bind": { "127.0.0.1:8443": true }, "overrideProxyTrustedNetworks": { "127.0.0.1": true } })
+        );
+        let client = serde_json::to_value(OAuthClientPatch::public(&OAuthClient::default())).unwrap();
+        let mut names: Vec<&str> = client.as_object().unwrap().keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["description", "grantTypes", "redirectUris", "scopes", "secret"]);
+        assert!(client["secret"].is_null());
+    }
+
+    #[test]
+    fn differs_compares_only_what_the_patch_sets() {
+        let want = Map::new(vec!["a@b.c".to_string()]);
+        let mut have = MailingList { name: "postmaster".into(), recipients: Map::new(vec!["a@b.c".to_string()]), ..Default::default() };
+        assert!(!differs(&have, &MailingListPatch::Recipients(&want)));
+        have.name = "other".into();
+        assert!(!differs(&have, &MailingListPatch::Recipients(&want)));
+        have.recipients = Map::new(vec!["a@b.c".to_string(), "x@y.z".to_string()]);
+        assert!(differs(&have, &MailingListPatch::Recipients(&want)));
+    }
+
+    #[test]
+    fn a_new_acme_provider_leaves_the_account_to_stalwart() {
+        let value = to_create(&AcmeProvider { directory: "https://acme.test/dir".into(), ..Default::default() }).unwrap();
+        assert_eq!(value["directory"], "https://acme.test/dir");
+        for property in AcmeProvider::SERVER_SET {
+            assert!(value.get(property).is_none(), "{property}");
+        }
+    }
+
+    #[test]
+    fn backup_target_is_read_or_refused_never_guessed() {
+        assert_eq!(BackupTarget::parse(&json!({ "@type": "Disabled" })), Ok(BackupTarget::Disabled));
+        let directory = json!({ "@type": "FileSystem", "path": "/var/backups" });
+        assert_eq!(BackupTarget::parse(&directory), Ok(BackupTarget::Directory("/var/backups".into())));
+        assert_eq!(BackupTarget::parse(&json!({ "@type": "S3" })), Ok(BackupTarget::Other));
+        assert!(BackupTarget::parse(&json!({ "@type": "FileSystem" })).is_err());
+        assert!(BackupTarget::parse(&Value::Null).is_err());
     }
 }

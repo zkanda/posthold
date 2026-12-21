@@ -1,8 +1,19 @@
 //! Posthold's systemd units: their names, the one renderer for the files
 //! `apply` writes, and the `systemctl` questions asked about them. Every
 //! path in a unit comes from [`paths`].
+//!
+//! [`Kept`] is a unit as it should be. Its [`Difference`]s from what systemd
+//! has are what `check` reports and what `apply` repairs, one step each.
+//! What a running unit still needs after its files change is recorded in
+//! [`PENDING`] before they do, so an interrupted run is finished by the next.
 
-use crate::{config::Config, paths, system};
+use crate::{
+    config::Config,
+    paths,
+    system::{self, Result},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Where Posthold writes its units.
 const SYSTEMD_DIR: &str = "/etc/systemd/system";
@@ -10,6 +21,8 @@ const SYSTEMD_DIR: &str = "/etc/systemd/system";
 pub const STALWART: &str = "stalwart.service";
 pub const KNOT: &str = "knot.service";
 pub const NGINX: &str = "nginx.service";
+/// Debian's unit that loads /etc/nftables.conf at boot.
+pub const NFTABLES: &str = "nftables.service";
 pub const PANEL: &str = "posthold-panel.service";
 pub const BACKUP_SERVICE: &str = "posthold-backup.service";
 pub const BACKUP_TIMER: &str = "posthold-backup.timer";
@@ -49,6 +62,432 @@ pub fn enabled_state(unit: &str) -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// What running units still need, written before the change that needs it
+/// and cleared once it is done. In `/run`, since a reboot does all of it.
+const PENDING: &str = "/run/posthold-pending.json";
+
+/// One thing a change on disk asks for before it takes effect.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Activation {
+    /// systemd reads its unit files again.
+    DaemonReload,
+    Restart(String),
+    Reload(String),
+}
+
+fn pending() -> Result<BTreeSet<Activation>> {
+    match std::fs::read(PENDING) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{PENDING}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(format!("{PENDING}: {e}")),
+    }
+}
+
+fn save_pending(all: &BTreeSet<Activation>) -> Result<()> {
+    if all.is_empty() {
+        return system::remove_file(PENDING);
+    }
+    let text = serde_json::to_string(all).map_err(|e| e.to_string())?;
+    system::write_file(PENDING, &text, 0o644, system::ROOT).map(|_| ())
+}
+
+/// Records what the change about to be made needs.
+pub fn will_need(activations: impl IntoIterator<Item = Activation>) -> Result<()> {
+    let mut all = pending()?;
+    let before = all.len();
+    all.extend(activations);
+    if all.len() == before { Ok(()) } else { save_pending(&all) }
+}
+
+/// Forgets activations that are done, or that a stopped unit no longer needs.
+fn settle(done: &[Activation]) -> Result<()> {
+    let mut all = pending()?;
+    let before = all.len();
+    all.retain(|a| !done.contains(a));
+    if all.len() == before { Ok(()) } else { save_pending(&all) }
+}
+
+/// Has systemd read its unit files again.
+fn daemon_reload() -> Result<()> {
+    system::systemctl(&["daemon-reload"])?;
+    settle(&[Activation::DaemonReload])
+}
+
+/// Removes a unit's file, once the unit is stopped, and has systemd forget it.
+pub fn remove_unit_file(unit: &str) -> Result<()> {
+    will_need([Activation::DaemonReload])?;
+    system::remove_file(&file(unit))?;
+    daemon_reload()
+}
+
+/// A file Posthold writes whole: root's, and readable by everyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    pub text: String,
+}
+
+/// How a [`File`] on disk differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDrift {
+    /// Missing, a link, or other contents.
+    Contents,
+    /// The right contents with another mode or owner.
+    Access,
+}
+
+impl File {
+    const MODE: u32 = 0o644;
+
+    pub fn drift(&self) -> Option<FileDrift> {
+        if self.is_link() || std::fs::read_to_string(&self.path).ok().as_deref() != Some(self.text.as_str()) {
+            return Some(FileDrift::Contents);
+        }
+        match system::has_mode_owner(&self.path, Self::MODE, &system::ROOT) {
+            Ok(true) => None,
+            _ => Some(FileDrift::Access),
+        }
+    }
+
+    pub fn write(&self) -> Result<()> {
+        // Written through, a link would still be one.
+        if self.is_link() {
+            system::remove_file(&self.path)?;
+        }
+        system::write_file(&self.path, &self.text, Self::MODE, system::ROOT).map(|_| ())
+    }
+
+    fn is_link(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+}
+
+/// A unit Posthold keeps, with the files it writes for it.
+pub struct Kept {
+    /// The unit that runs: for a timer or a path, not the service it starts.
+    name: &'static str,
+    /// Each file, with the unit it belongs to.
+    files: Vec<(&'static str, File)>,
+    /// A change to the files takes a restart. A timer or a path takes it from systemd's reload.
+    restarts: bool,
+    /// Enabled and running. Stalwart is started by `install` and `restore` instead.
+    runs: bool,
+}
+
+/// What a server has of a [`Kept`] unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Observed {
+    files: Vec<(String, FileDrift)>,
+    /// systemd holds older files than the disk.
+    unread: bool,
+    enabled: Enabled,
+    active: bool,
+    pending: BTreeSet<Activation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enabled {
+    Yes,
+    No,
+    Masked,
+}
+
+/// One way a unit is not as Posthold keeps it. Each has one repair, in [`Kept::repair`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Difference {
+    /// The file is missing or holds something else.
+    File(String),
+    /// The file's mode or owner is another.
+    Access(String),
+    /// systemd has not read the files since they changed.
+    Unread,
+    Masked,
+    NotEnabled,
+    Stopped,
+    /// It runs with what its files said before they changed, and needs a restart.
+    NeedsRestart,
+    /// It runs with older settings or certificates, and needs a reload.
+    NeedsReload,
+}
+
+impl Difference {
+    /// About a file on disk: only [`Kept::write`] repairs it.
+    fn is_file(&self) -> bool {
+        matches!(self, Difference::File(_) | Difference::Access(_))
+    }
+}
+
+/// The answers of `systemctl show` Posthold asks for.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Shown {
+    active: bool,
+    unread: bool,
+}
+
+impl Shown {
+    fn read(unit: &str) -> Result<Shown> {
+        system::run("systemctl", &["show", "--property=LoadState", "--property=ActiveState", "--property=NeedDaemonReload", unit])
+            .map(|text| Shown::parse(&text))
+    }
+
+    fn parse(text: &str) -> Shown {
+        let mut shown = Shown::default();
+        for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
+            match key {
+                // As `systemctl is-active` counts them.
+                "ActiveState" => shown.active = matches!(value, "active" | "reloading" | "refreshing"),
+                // Asked about units whose files are there: not found means systemd has not looked since.
+                "LoadState" => shown.unread |= value == "not-found",
+                "NeedDaemonReload" => shown.unread |= value == "yes",
+                _ => {}
+            }
+        }
+        shown
+    }
+}
+
+impl Kept {
+    /// A timer or a path, and the service it starts.
+    fn starter(service: (&'static str, String), starter: (&'static str, String)) -> Kept {
+        let name = starter.0;
+        let files = [service, starter].map(|(unit, text)| (unit, File { path: file(unit), text }));
+        Kept { name, files: files.into(), restarts: false, runs: true }
+    }
+
+    fn observe(&self) -> Result<Observed> {
+        let mut unread = false;
+        for (unit, _) in &self.files {
+            unread |= Shown::read(unit)?.unread;
+        }
+        Ok(Observed {
+            files: self.files.iter().filter_map(|(_, f)| Some((f.path.clone(), f.drift()?))).collect(),
+            unread,
+            enabled: match enabled_state(self.name).as_str() {
+                "enabled" => Enabled::Yes,
+                "masked" | "masked-runtime" => Enabled::Masked,
+                _ => Enabled::No,
+            },
+            active: Shown::read(self.name)?.active,
+            pending: pending()?,
+        })
+    }
+
+    /// What `seen` lacks, in the order it is repaired.
+    fn compare(&self, seen: &Observed) -> Vec<Difference> {
+        let mut out: Vec<Difference> = seen
+            .files
+            .iter()
+            .map(|(path, drift)| match drift {
+                FileDrift::Contents => Difference::File(path.clone()),
+                FileDrift::Access => Difference::Access(path.clone()),
+            })
+            .collect();
+        // Files still to be written are read once they are.
+        let written = !seen.files.iter().any(|(_, d)| *d == FileDrift::Contents);
+        if written && (seen.unread || seen.pending.contains(&Activation::DaemonReload)) {
+            out.push(Difference::Unread);
+        }
+        if self.runs {
+            match seen.enabled {
+                Enabled::Yes => {}
+                Enabled::No => out.push(Difference::NotEnabled),
+                Enabled::Masked => out.extend([Difference::Masked, Difference::NotEnabled]),
+            }
+        }
+        if !seen.active {
+            if self.runs {
+                out.push(Difference::Stopped);
+            }
+        } else if seen.pending.contains(&self.restart()) {
+            out.push(Difference::NeedsRestart);
+        } else if seen.pending.contains(&self.reload()) {
+            out.push(Difference::NeedsReload);
+        }
+        out
+    }
+
+    /// What differs on this server now. Empty when nothing does.
+    pub fn differences(&self) -> Result<Vec<Difference>> {
+        Ok(self.compare(&self.observe()?))
+    }
+
+    fn restart(&self) -> Activation {
+        Activation::Restart(self.name.into())
+    }
+
+    fn reload(&self) -> Activation {
+        Activation::Reload(self.name.into())
+    }
+
+    /// Makes the files right and has systemd read them. `true` when one had
+    /// other contents; [`Kept::activate`] then brings the running unit up to date.
+    pub fn write(&self) -> Result<bool> {
+        let found = self.differences()?;
+        let changed = found.iter().any(|d| matches!(d, Difference::File(_)));
+        if changed {
+            will_need([Activation::DaemonReload].into_iter().chain(self.restarts.then(|| self.restart())))?;
+        }
+        for d in found.iter().filter(|d| d.is_file() || **d == Difference::Unread) {
+            self.repair(d)?;
+            match d {
+                Difference::Access(path) => println!("system: {path} is root's again, and writable only by root"),
+                Difference::Unread => println!("system: systemd read its units again, which had changed on disk"),
+                _ => {}
+            }
+        }
+        if changed {
+            daemon_reload()?;
+        }
+        Ok(changed)
+    }
+
+    /// Enables and starts the unit, or gives a running one the restart or
+    /// reload it still needs, from this run or an interrupted one. Returns
+    /// what it repaired.
+    pub fn activate(&self) -> Result<Vec<Difference>> {
+        self.repair_those(|d| !d.is_file())
+    }
+
+    /// Gives a running unit the restart or reload it still needs, and leaves
+    /// a stopped or disabled one as it is. Returns what it repaired.
+    pub fn catch_up(&self) -> Result<Vec<Difference>> {
+        // A restart takes the unit as systemd last read it, so that comes first.
+        self.repair_those(|d| matches!(d, Difference::Unread | Difference::NeedsRestart | Difference::NeedsReload))
+    }
+
+    fn repair_those(&self, which: impl Fn(&Difference) -> bool) -> Result<Vec<Difference>> {
+        let seen = self.observe()?;
+        if !seen.active {
+            // Whenever it starts, it starts with the files as they are now.
+            settle(&[self.restart(), self.reload()])?;
+        }
+        let mut found = self.compare(&seen);
+        found.retain(which);
+        for d in &found {
+            self.repair(d)?;
+        }
+        Ok(found)
+    }
+
+    /// [`Kept::write`], then [`Kept::activate`]. `true` when either changed something.
+    pub fn keep(&self) -> Result<bool> {
+        let changed = self.write()?;
+        Ok(!self.activate()?.is_empty() || changed)
+    }
+
+    /// The one place a difference is repaired.
+    fn repair(&self, d: &Difference) -> Result<()> {
+        match d {
+            Difference::File(path) | Difference::Access(path) => {
+                self.files.iter().filter(|(_, f)| f.path == *path).try_for_each(|(_, f)| f.write())
+            }
+            Difference::Unread => daemon_reload(),
+            Difference::Masked => system::systemctl(&["unmask", self.name]),
+            Difference::NotEnabled => system::systemctl(&["enable", self.name]),
+            Difference::Stopped => {
+                // After repeated failures a unit stays failed until reset, and so does
+                // the service that a path starts. An error means there is nothing to reset.
+                for unit in std::iter::once(self.name).chain(self.files.iter().map(|(unit, _)| *unit)) {
+                    let _ = system::systemctl(&["reset-failed", unit]);
+                }
+                system::systemctl(&["start", self.name])
+            }
+            Difference::NeedsRestart => {
+                system::systemctl(&["restart", self.name])?;
+                settle(&[self.restart(), self.reload()])
+            }
+            Difference::NeedsReload => {
+                system::systemctl(&["reload", self.name])?;
+                settle(&[self.reload()])
+            }
+        }
+    }
+
+    /// Whether any of the files is there.
+    pub fn installed(&self) -> bool {
+        self.files.iter().any(|(_, f)| std::fs::symlink_metadata(&f.path).is_ok())
+    }
+
+    /// Stops the unit and removes its files. `true` when there were any.
+    pub fn remove(&self) -> Result<bool> {
+        if !self.installed() {
+            return Ok(false);
+        }
+        will_need([Activation::DaemonReload])?;
+        // It fails for a unit whose file is already gone; what counts is that nothing runs.
+        let disabled = system::systemctl(&["disable", "--now", self.name]);
+        if is_active(self.name) {
+            disabled?;
+            return Err(format!("{} is still running after it was disabled", self.name));
+        }
+        for (_, f) in &self.files {
+            system::remove_file(&f.path)?;
+        }
+        daemon_reload()?;
+        Ok(true)
+    }
+
+    /// A difference in words, for `check`.
+    pub fn describe(&self, d: &Difference) -> String {
+        let name = self.name;
+        match d {
+            Difference::File(path) => format!("{path} is not as `posthold apply` writes it"),
+            Difference::Access(path) => format!("{path} is not {:o} root:root", File::MODE),
+            Difference::Unread => format!("systemd has not read the changed files of {name}"),
+            Difference::Masked => format!("{name} is masked"),
+            Difference::NotEnabled => format!("{name} is not enabled"),
+            Difference::Stopped => format!("{name} is not running"),
+            Difference::NeedsRestart => format!("{name} has not restarted since its settings changed"),
+            Difference::NeedsReload => format!("{name} has not loaded its changed settings"),
+        }
+    }
+}
+
+/// A running unit that reads the settings apart from its unit file, such as
+/// nginx its `nginx.conf`, needs a reload after they change.
+pub fn reload_of(unit: &str) -> Activation {
+    Activation::Reload(unit.into())
+}
+
+/// The nightly backup: its timer and service.
+pub fn keep_backup() -> Kept {
+    Kept::starter((BACKUP_SERVICE, backup_service()), (BACKUP_TIMER, backup_timer()))
+}
+
+/// The nightly status mail.
+pub fn keep_report() -> Kept {
+    Kept::starter((REPORT_SERVICE, report_service()), (REPORT_TIMER, report_timer()))
+}
+
+/// The hourly certificate renewal.
+pub fn keep_renew() -> Kept {
+    Kept::starter((RENEW_SERVICE, renew_service()), (RENEW_TIMER, renew_timer()))
+}
+
+/// Root's worker for the panel's requests.
+pub fn keep_queue() -> Kept {
+    Kept::starter((QUEUE_SERVICE, queue_service()), (QUEUE_PATH, queue_path()))
+}
+
+pub fn keep_panel() -> Kept {
+    Kept { name: PANEL, files: vec![(PANEL, File { path: file(PANEL), text: panel() })], restarts: true, runs: true }
+}
+
+/// The package owns Knot's unit. Posthold manages its configuration.
+pub fn keep_knot() -> Kept {
+    Kept { name: KNOT, files: vec![], restarts: true, runs: true }
+}
+
+/// Debian's unit with Posthold's drop-in.
+pub fn keep_nginx() -> Kept {
+    Kept { name: NGINX, files: vec![(NGINX, File { path: nginx_dropin_file(), text: nginx_dropin() })], restarts: true, runs: true }
+}
+
+pub fn keep_stalwart(cfg: &Config) -> Kept {
+    Kept { name: STALWART, files: vec![(STALWART, File { path: file(STALWART), text: stalwart(cfg) })], restarts: true, runs: false }
 }
 
 /// The section after `[Unit]`, which names a unit's type.
@@ -309,6 +748,93 @@ mod tests {
         }
         assert_eq!(file(BACKUP_TIMER), "/etc/systemd/system/posthold-backup.timer");
         assert_eq!(nginx_dropin_file(), "/etc/systemd/system/nginx.service.d/posthold.conf");
+    }
+
+    /// A unit with nothing to repair.
+    fn settled() -> Observed {
+        Observed { files: Vec::new(), unread: false, enabled: Enabled::Yes, active: true, pending: BTreeSet::new() }
+    }
+
+    #[test]
+    fn a_settled_unit_has_no_differences() {
+        for unit in [keep_backup(), keep_report(), keep_renew(), keep_queue(), keep_panel(), keep_nginx()] {
+            assert!(unit.compare(&settled()).is_empty(), "{}", unit.name);
+            // Another unit's activation is not this one's.
+            let pending = BTreeSet::from([Activation::Restart("other.service".into()), reload_of("other.service")]);
+            assert!(unit.compare(&Observed { pending, ..settled() }).is_empty(), "{}", unit.name);
+        }
+    }
+
+    #[test]
+    fn an_interrupted_change_is_finished_by_the_next_run() {
+        let nginx = keep_nginx();
+        let pending = BTreeSet::from([Activation::DaemonReload, nginx.restart()]);
+        // Stopped before the file was written: it is written, then read.
+        let file = nginx_dropin_file();
+        let before = Observed { files: vec![(file.clone(), FileDrift::Contents)], pending: pending.clone(), ..settled() };
+        assert_eq!(nginx.compare(&before), [Difference::File(file), Difference::NeedsRestart]);
+        // Stopped after: the file is right, and the reload and the restart are still due.
+        let after = Observed { pending, ..settled() };
+        assert_eq!(nginx.compare(&after), [Difference::Unread, Difference::NeedsRestart]);
+        // Stopped after the reload.
+        let reloaded = Observed { pending: BTreeSet::from([nginx.restart()]), ..settled() };
+        assert_eq!(nginx.compare(&reloaded), [Difference::NeedsRestart]);
+    }
+
+    #[test]
+    fn a_restart_does_for_a_reload_and_a_start_for_both() {
+        let nginx = keep_nginx();
+        let reload = BTreeSet::from([reload_of(NGINX)]);
+        assert_eq!(nginx.compare(&Observed { pending: reload, ..settled() }), [Difference::NeedsReload]);
+        let both = BTreeSet::from([nginx.restart(), nginx.reload()]);
+        assert_eq!(nginx.compare(&Observed { pending: both.clone(), ..settled() }), [Difference::NeedsRestart]);
+        assert_eq!(nginx.compare(&Observed { pending: both, active: false, ..settled() }), [Difference::Stopped]);
+    }
+
+    #[test]
+    fn units_are_enabled_and_started_except_stalwart() {
+        let off = Observed { enabled: Enabled::No, active: false, ..settled() };
+        assert_eq!(keep_renew().compare(&off), [Difference::NotEnabled, Difference::Stopped]);
+        let masked = Observed { enabled: Enabled::Masked, active: false, ..settled() };
+        assert_eq!(keep_nginx().compare(&masked), [Difference::Masked, Difference::NotEnabled, Difference::Stopped]);
+        let cfg: Config = toml::from_str(include_str!("../posthold.example.toml")).unwrap();
+        let stalwart = keep_stalwart(&cfg);
+        assert!(stalwart.compare(&off).is_empty());
+        assert_eq!(stalwart.compare(&Observed { pending: BTreeSet::from([stalwart.restart()]), ..settled() }), [Difference::NeedsRestart]);
+    }
+
+    #[test]
+    fn systemd_says_when_it_has_older_files() {
+        assert_eq!(Shown::parse("LoadState=loaded\nActiveState=active\nNeedDaemonReload=no\n"), Shown { active: true, unread: false });
+        assert_eq!(Shown::parse("LoadState=loaded\nActiveState=activating\nNeedDaemonReload=yes\n"), Shown { active: false, unread: true });
+        assert!(Shown::parse("LoadState=not-found\nActiveState=inactive\nNeedDaemonReload=no\n").unread);
+        assert_eq!(keep_queue().compare(&Observed { unread: true, ..settled() }), [Difference::Unread]);
+    }
+
+    #[test]
+    fn pending_activations_have_a_stable_form() {
+        let all = BTreeSet::from([Activation::DaemonReload, Activation::Restart(PANEL.into()), reload_of(NGINX)]);
+        let text = serde_json::to_string(&all).unwrap();
+        assert_eq!(text, r#"["daemon-reload",{"restart":"posthold-panel.service"},{"reload":"nginx.service"}]"#);
+        assert_eq!(serde_json::from_str::<BTreeSet<Activation>>(&text).unwrap(), all);
+    }
+
+    #[test]
+    fn a_file_differs_by_contents_before_access() {
+        let dir = std::env::temp_dir().join(format!("posthold-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = File { path: dir.join("a.service").to_string_lossy().into_owned(), text: "[Unit]\n".into() };
+        assert_eq!(f.drift(), Some(FileDrift::Contents));
+        std::fs::write(&f.path, "[Unit]\n# edited\n").unwrap();
+        assert_eq!(f.drift(), Some(FileDrift::Contents));
+        std::fs::write(&f.path, &f.text).unwrap();
+        std::fs::set_permissions(&f.path, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+        assert_eq!(f.drift(), Some(FileDrift::Access));
+        // A link to the right contents is still not the file.
+        let link = File { path: dir.join("b.service").to_string_lossy().into_owned(), ..f.clone() };
+        std::os::unix::fs::symlink(&f.path, &link.path).unwrap();
+        assert_eq!(link.drift(), Some(FileDrift::Contents));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

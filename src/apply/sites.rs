@@ -1,6 +1,7 @@
 //! nginx, the websites, their certificates and the panel.
 
 use super::*;
+use crate::units::Difference;
 
 /// What `posthold panel` reads, and the queue it writes, with the mode and
 /// owner each must have: root's, readable by its group; the queue is its
@@ -41,7 +42,7 @@ pub(super) fn panel_files() -> Vec<(String, u32, system::Owner)> {
 /// a server still running `posthold serve`, the daemon of earlier releases, that start fails, since the
 /// daemon holds ports 443 and 80. So nginx is masked first, and [`web`]
 /// unmasks it once Posthold's `nginx.conf` is in place.
-pub(super) fn nginx_packages() -> Result<()> {
+pub(super) fn nginx_packages(report: &mut ApplyReport) -> Result<()> {
     if [paths::NGINX_BIN, paths::NGINX_STREAM_MODULE, "/usr/sbin/logrotate"].iter().all(|f| std::path::Path::new(f).exists()) {
         return Ok(());
     }
@@ -54,7 +55,7 @@ pub(super) fn nginx_packages() -> Result<()> {
         system::systemctl(&["mask", units::NGINX])?;
     }
     install_nginx_packages()?;
-    println!("web: installed {}", release::NGINX_PACKAGES.join(", "));
+    report.changed(Component::Web, format!("installed {}", release::NGINX_PACKAGES.join(", ")));
     Ok(())
 }
 
@@ -74,13 +75,19 @@ pub(super) fn install_nginx_packages() -> Result<()> {
         )
 }
 
+/// Whether `nginx.conf` is what `posthold.toml` renders to.
+fn nginx_conf_is_current(cfg: &Config) -> bool {
+    std::fs::read_to_string(paths::NGINX_CONF).is_ok_and(|text| text == NginxConf::new(cfg).render())
+}
+
 /// Writes `nginx.conf` when it differs: to a file beside it first, which
-/// `nginx -t` must accept, then renamed into place. `true` when it changed.
-pub(super) fn nginx_conf(cfg: &Config) -> Result<bool> {
-    let text = NginxConf::new(cfg).render();
-    if std::fs::read_to_string(paths::NGINX_CONF).is_ok_and(|old| old == text) {
-        return Ok(false);
+/// `nginx -t` must accept, then renamed into place. The reload it needs is
+/// recorded before that, so a later failure can't leave nginx on the old one.
+pub(super) fn nginx_conf(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+    if nginx_conf_is_current(cfg) {
+        return Ok(());
     }
+    let text = NginxConf::new(cfg).render();
     let staged = format!("{}.posthold-check", paths::NGINX_CONF);
     system::write_file(&staged, &text, 0o644, system::ROOT)?;
     // `nginx -t` binds the socket between `stream` and `http`, so its directory
@@ -92,26 +99,56 @@ pub(super) fn nginx_conf(cfg: &Config) -> Result<bool> {
         system::remove_file(&staged)?;
         return Err(format!("generated nginx.conf rejected: {e}"));
     }
+    units::will_need([units::reload_of(units::NGINX)])?;
     std::fs::rename(&staged, paths::NGINX_CONF).map_err(|e| format!("{}: {e}", paths::NGINX_CONF))?;
-    println!("web: {} written", paths::NGINX_CONF);
-    Ok(true)
+    report.changed(Component::Web, format!("{} written", paths::NGINX_CONF));
+    Ok(())
+}
+
+/// The certificate stored for `domain`, a placeholder included, DER.
+fn stored_leaf(domain: &Fqdn) -> Option<Vec<u8>> {
+    std::fs::read(acme::files(domain).0).ok().and_then(|pem| probe::leaf_der(&pem))
+}
+
+/// Whether nginx presents another certificate than the stored one. An
+/// answer without a certificate, or nothing stored, says nothing.
+fn presents_another(presented: &[u8], stored: Option<&[u8]>) -> bool {
+    !presented.is_empty() && stored.is_some_and(|s| s != presented)
+}
+
+/// Records a reload when nginx runs with older certificates than the disk
+/// has: asked of nginx itself, so one stored by a run that was interrupted
+/// before its reload counts too. `stored` says this run stored one.
+fn certificates_need_reload(cfg: &Config, stored: bool) -> Result<()> {
+    let outdated = || {
+        web::routes(cfg).certs().iter().any(|plan| {
+            plan.names
+                .first()
+                .and_then(|name| probe::probe(name.as_str(), "/").ok())
+                .is_some_and(|p| presents_another(&p.leaf, stored_leaf(&plan.domain).as_deref()))
+        })
+    };
+    if units::is_active(units::NGINX) && (stored || outdated()) {
+        units::will_need([units::reload_of(units::NGINX)])?;
+    }
+    Ok(())
 }
 
 /// Websites and port 443: their directories and certificates, nginx, the
 /// panel and the renewal timer. On a server that ran `posthold serve`, this
 /// is also the move to nginx: websites and webmail are down for a second.
-pub fn web(cfg: &Config) -> Result<()> {
-    web_dirs(cfg)?;
-    caa(cfg)?;
-    let issued = certificates(cfg).0;
-    serve_web(cfg, issued)
+pub fn web(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+    web_dirs(cfg, report)?;
+    caa(cfg, report)?;
+    let issued = certificates(cfg, report).0;
+    serve_web(cfg, issued, report)
 }
 
 /// The panel's user and sign-in key, and the folders the websites and the
 /// panel use, with a folder for each site.
-pub(super) fn web_dirs(cfg: &Config) -> Result<()> {
+pub(super) fn web_dirs(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     if system::system_user(paths::PANEL_USER, "/nonexistent")? {
-        println!("web: created the {} user for the panel", paths::PANEL_USER);
+        report.changed(Component::Web, format!("created the {} user for the panel", paths::PANEL_USER));
     }
     for dir in [paths::WWW_DIR, paths::CERTS_DIR, paths::PANEL_DIR, paths::PANEL_QUEUE, paths::PANEL_SESSIONS] {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
@@ -128,10 +165,11 @@ pub(super) fn web_dirs(cfg: &Config) -> Result<()> {
         }
         system::write_file(paths::PANEL_KEY, &panel::new_key()?, 0o640, system::PANEL_READS)?;
         match key_existed {
-            true => println!(
-                "web: panel sign-in key replaced, since its record of sign-outs was missing or unreadable; everyone signs in again"
+            true => report.changed(
+                Component::Web,
+                "panel sign-in key replaced, since its record of sign-outs was missing or unreadable; everyone signs in again".to_string(),
             ),
-            false => println!("web: panel sign-in key created"),
+            false => report.changed(Component::Web, "panel sign-in key created".to_string()),
         }
     }
     if record_lost {
@@ -149,7 +187,7 @@ pub(super) fn web_dirs(cfg: &Config) -> Result<()> {
             if !dir.exists() {
                 std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 system::run("chmod", &["0755", &dir.to_string_lossy()])?;
-                println!("web: created {} for the {domain} website", dir.display());
+                report.changed(Component::Web, format!("created {} for the {domain} website", dir.display()));
             }
         }
     }
@@ -187,18 +225,18 @@ pub(super) fn new_sign_outs_record() -> Result<()> {
 /// ports: `web` without the CAA records and the certificate orders, which
 /// need Stalwart and Knot. The certificates already on disk serve, and a
 /// placeholder stands in for any missing one.
-pub(super) fn take_over_from_serve(cfg: &Config) -> Result<()> {
-    web_dirs(cfg)?;
-    serve_web(cfg, false)
+pub(super) fn take_over_from_serve(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+    web_dirs(cfg, report)?;
+    serve_web(cfg, false, report)
 }
 
 /// Writes what nginx and the panel serve, and starts or reloads them.
 /// `reload` says a certificate was just issued.
-pub(super) fn serve_web(cfg: &Config, mut reload: bool) -> Result<()> {
+pub(super) fn serve_web(cfg: &Config, mut reload: bool, report: &mut ApplyReport) -> Result<()> {
     // nginx loads every certificate it names, so each domain has a file before nginx.conf names it.
     for plan in web::routes(cfg).certs() {
         if acme::placeholder(&plan)? {
-            println!("web: {}: a self-signed certificate until Let's Encrypt issues one", plan.domain);
+            report.changed(Component::Web, format!("{}: a self-signed certificate until Let's Encrypt issues one", plan.domain));
             reload = true;
         }
     }
@@ -207,85 +245,81 @@ pub(super) fn serve_web(cfg: &Config, mut reload: bool) -> Result<()> {
         owned |= system::ensure_mode_owner(&file, mode, &owner)?;
     }
     if owned {
-        println!("web: certificates and panel files readable by {}, queue owned by it; keys root's alone", paths::PANEL_USER);
+        report.changed(
+            Component::Web,
+            format!("certificates and panel files readable by {}, queue owned by it; keys root's alone", paths::PANEL_USER),
+        );
     }
 
-    nginx_packages()?;
-    reload |= nginx_conf(cfg)?;
-
-    // nginx takes what was just written now, not at the end of this step: a
-    // later failure would leave the files right and nginx on the old ones, and
-    // the next run, finding nothing to write, would not reload it.
+    nginx_packages(report)?;
+    nginx_conf(cfg, report)?;
     // A changed drop-in takes effect at a restart, not a reload.
-    let dropin = system::write_file(&units::nginx_dropin_file(), &units::nginx_dropin(), 0o644, system::ROOT)?;
-    if dropin {
-        system::systemctl(&["daemon-reload"])?;
-    }
+    let nginx = units::keep_nginx();
+    nginx.write()?;
     // The daemon nginx replaces holds ports 443 and 80 until it stops.
     let daemon = std::path::Path::new(&units::file(units::OLD_SERVE)).exists();
     if daemon {
         let _ = system::systemctl(&["disable", "--now", units::OLD_SERVE]);
-        println!("web: posthold serve stopped; nginx takes ports 443 and 80");
+        report.changed(Component::Web, "posthold serve stopped; nginx takes ports 443 and 80".to_string());
     }
-    if units::enabled_state(units::NGINX) == "masked" {
-        system::systemctl(&["unmask", units::NGINX])?;
-    }
-    if units::enabled_state(units::NGINX) != "enabled" {
-        system::systemctl(&["enable", units::NGINX])?;
-    }
-    if !units::is_active(units::NGINX) {
-        // A failed start, such as after the ports were busy, stays failed until reset.
-        let _ = system::systemctl(&["reset-failed", units::NGINX]);
-        system::systemctl(&["start", units::NGINX])?;
-        println!("web: nginx started on ports 443 and 80");
-    } else if dropin {
-        system::systemctl(&["restart", units::NGINX])?;
-        println!("web: nginx restarted with {}", units::nginx_dropin_file());
-    } else if reload {
-        system::systemctl(&["reload", units::NGINX])?;
-        println!("web: nginx reloaded");
+    // nginx takes what was just written now, not at the end of this step, so a
+    // later failure doesn't leave it on the old files for longer than it must.
+    certificates_need_reload(cfg, reload)?;
+    for done in nginx.activate()? {
+        match done {
+            Difference::NotEnabled => report.changed(Component::Web, "nginx enabled at boot".to_string()),
+            Difference::Stopped => report.changed(Component::Web, "nginx started on ports 443 and 80".to_string()),
+            Difference::NeedsRestart => report.changed(Component::Web, format!("nginx restarted with {}", units::nginx_dropin_file())),
+            Difference::NeedsReload => report.changed(Component::Web, "nginx reloaded".to_string()),
+            _ => {}
+        }
     }
     system::wait_for("nginx on port 443", 30, || {
-        std::net::TcpStream::connect_timeout(&"127.0.0.1:443".parse().expect("valid address"), std::time::Duration::from_secs(2))
+        std::net::TcpStream::connect_timeout(&crate::services::Service::Https.local(), std::time::Duration::from_secs(2))
             .map(|_| ())
             .map_err(|e| e.to_string())
     })?;
     if daemon {
-        system::remove_file(&units::file(units::OLD_SERVE))?;
-        system::systemctl(&["daemon-reload"])?;
-        println!("web: removed {}", units::file(units::OLD_SERVE));
+        units::remove_unit_file(units::OLD_SERVE)?;
+        report.changed(Component::Web, format!("removed {}", units::file(units::OLD_SERVE)));
     }
 
-    let unit = system::write_file(&units::file(units::PANEL), &units::panel(), 0o644, system::ROOT)?;
-    let a = system::write_file(&units::file(units::RENEW_SERVICE), &units::renew_service(), 0o644, system::ROOT)?;
-    let b = system::write_file(&units::file(units::RENEW_TIMER), &units::renew_timer(), 0o644, system::ROOT)?;
-    let qs = system::write_file(&units::file(units::QUEUE_SERVICE), &units::queue_service(), 0o644, system::ROOT)?;
-    let qp = system::write_file(&units::file(units::QUEUE_PATH), &units::queue_path(), 0o644, system::ROOT)?;
-    if unit || a || b || qs || qp {
-        system::systemctl(&["daemon-reload"])?;
+    if units::keep_renew().keep()? {
+        report.changed(Component::Web, "hourly certificate renewal enabled".to_string());
     }
-    if a || b || !units::is_enabled(units::RENEW_TIMER) {
-        system::systemctl(&["enable", "--now", units::RENEW_TIMER])?;
-        println!("web: hourly certificate renewal enabled");
-    }
-    if qs || qp || !units::is_enabled(units::QUEUE_PATH) {
-        system::systemctl(&["enable", "--now", units::QUEUE_PATH])?;
-        println!("web: panel requests run as root through posthold-queue.path");
-    } else if !units::is_active(units::QUEUE_PATH) {
+    let queue = units::keep_queue();
+    let changed = queue.write()?;
+    let done = queue.activate()?;
+    if changed || done.contains(&Difference::NotEnabled) {
+        report.changed(Component::Web, "panel requests run as root through posthold-queue.path".to_string());
+    } else if done.contains(&Difference::Stopped) {
         // Stopped by systemd's start limit after failures.
-        system::systemctl(&["reset-failed", units::QUEUE_PATH, units::QUEUE_SERVICE])?;
-        system::systemctl(&["start", units::QUEUE_PATH])?;
-        println!("web: posthold-queue.path restarted after failing");
+        report.changed(Component::Web, "posthold-queue.path restarted after failing".to_string());
     }
 
-    if unit || !units::is_active(units::PANEL) {
-        system::systemctl(&["enable", units::PANEL])?;
-        system::systemctl(&["restart", units::PANEL])?;
-        println!("web: posthold panel started on {}", paths::PANEL_SOCKET);
+    let panel = units::keep_panel();
+    panel.write()?;
+    let done = panel.activate()?;
+    if done.contains(&Difference::NotEnabled) {
+        report.changed(Component::Web, "posthold panel enabled at boot".to_string());
+    }
+    if done.contains(&Difference::Stopped) || done.contains(&Difference::NeedsRestart) {
+        report.changed(Component::Web, format!("posthold panel started on {}", paths::PANEL_SOCKET));
     } else {
-        restart_panel_if_stale()?;
+        restart_panel_if_stale(report)?;
     }
     Ok(())
+}
+
+/// What differs from nginx's settings as `apply` keeps them, and whether it
+/// runs with them. That nginx is stopped is `check_web`'s own line.
+fn nginx_drift(cfg: &Config) -> Vec<String> {
+    let mut drift = Vec::new();
+    if !nginx_conf_is_current(cfg) {
+        drift.push(format!("{} is not as `posthold apply` writes it", paths::NGINX_CONF));
+    }
+    drift.extend(unit_drift(&units::keep_nginx(), &[Difference::Stopped]));
+    drift
 }
 
 /// What differs from what `apply` sets up for the panel: its unit, the user
@@ -296,9 +330,7 @@ pub(super) fn panel_drift() -> Vec<String> {
     if std::path::Path::new(&units::file(units::OLD_SERVE)).exists() {
         drift.push(format!("{} is still installed", units::file(units::OLD_SERVE)));
     }
-    if std::fs::read_to_string(units::file(units::PANEL)).ok().as_deref() != Some(units::panel().as_str()) {
-        drift.push(format!("{} is not this release's", units::file(units::PANEL)));
-    }
+    drift.extend(unit_drift(&units::keep_panel(), &[Difference::Stopped]));
     let Ok(uid) = system::uid(paths::PANEL_USER) else {
         drift.push(format!("no {} user", paths::PANEL_USER));
         return drift;
@@ -337,18 +369,18 @@ pub(super) fn panel_reads_current_config() -> bool {
 /// Restarts a running panel that reads an older `posthold.toml` than root's
 /// (see [`panel_reads_current_config`]). Run after anything that saves the
 /// file. `true` when it restarted it; a stopped panel is left to [`web`].
-pub fn restart_panel_if_stale() -> Result<bool> {
+pub fn restart_panel_if_stale(report: &mut ApplyReport) -> Result<bool> {
     if !units::is_active(units::PANEL) || panel_reads_current_config() {
         return Ok(false);
     }
     system::systemctl(&["restart", units::PANEL])?;
-    println!("web: posthold panel restarted to read the changed {}", paths::CONFIG);
+    report.changed(Component::Web, format!("posthold panel restarted to read the changed {}", paths::CONFIG));
     Ok(true)
 }
 
 /// Orders missing or due certificates and says what happened.
 /// Returns whether any was issued, and the domains that failed.
-pub(super) fn certificates(cfg: &Config) -> (bool, Vec<Fqdn>) {
+pub(super) fn certificates(cfg: &Config, report: &mut ApplyReport) -> (bool, Vec<Fqdn>) {
     let (mut issued, mut failed) = (false, Vec::new());
     let now = acme::now();
     for (domain, outcome) in acme::ensure(cfg) {
@@ -356,17 +388,21 @@ pub(super) fn certificates(cfg: &Config) -> (bool, Vec<Fqdn>) {
             acme::Outcome::Current => {}
             acme::Outcome::Issued(info) => {
                 issued = true;
-                println!(
-                    "web: {domain}: certificate issued for {}, valid {} days",
-                    info.names.iter().cloned().collect::<Vec<_>>().join(", "),
-                    info.days_left(now)
+                report.changed(
+                    Component::Web,
+                    format!(
+                        "{domain}: certificate issued for {}, valid {} days",
+                        info.names.iter().cloned().collect::<Vec<_>>().join(", "),
+                        info.days_left(now)
+                    ),
                 );
             }
-            acme::Outcome::NotDelegated => {
-                println!("web: {domain}: the certificate waits until resolvers see this server's nameservers; retried hourly")
-            }
+            acme::Outcome::NotDelegated => report.pending(
+                Component::Web,
+                format!("{domain}: the certificate waits until resolvers see this server's nameservers; retried hourly"),
+            ),
             acme::Outcome::Failed(e) => {
-                println!("web: {domain}: certificate not issued: {e}; retried hourly");
+                report.pending(Component::Web, format!("{domain}: certificate not issued: {e}; retried hourly"));
                 failed.push(domain);
             }
         }
@@ -374,17 +410,22 @@ pub(super) fn certificates(cfg: &Config) -> (bool, Vec<Fqdn>) {
     (issued, failed)
 }
 
-/// `posthold renew`, hourly: certificates only, then a reload if any is new.
-pub fn renew(cfg: &Config) -> Result<()> {
+/// `posthold renew`, hourly: certificates only, then a reload if nginx runs
+/// with older ones, or still needs one from a run that was interrupted.
+pub fn renew(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     // Stalwart may have registered its account since: pin it. A failure here
     // leaves the CAA records as they were, so ordering still goes ahead.
-    if let Err(e) = caa(cfg) {
-        println!("knot: CAA not updated: {e}");
+    if let Err(e) = caa(cfg, report) {
+        report.pending(Component::Knot, format!("CAA not updated: {e}"));
     }
-    let (issued, failed) = certificates(cfg);
-    if issued && units::is_active(units::NGINX) {
-        system::systemctl(&["reload", units::NGINX])?;
-        println!("web: nginx reloaded with the new certificates");
+    let (issued, failed) = certificates(cfg, report);
+    certificates_need_reload(cfg, issued)?;
+    for done in units::keep_nginx().catch_up()? {
+        match done {
+            Difference::NeedsRestart => report.changed(Component::Web, format!("nginx restarted with {}", units::nginx_dropin_file())),
+            Difference::NeedsReload => report.changed(Component::Web, "nginx reloaded with the new certificates".to_string()),
+            _ => {}
+        }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("{} certificate(s) not issued", failed.len())) }
 }
@@ -395,12 +436,16 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
     r.check(running, "web", "nginx running")
         .help("Port 443 is not answering", "nginx is stopped, so websites, webmail over HTTPS and this panel are down.")
         .fix(Fix::run("systemctl restart nginx"));
-    let conf = std::fs::read_to_string(paths::NGINX_CONF).ok().is_some_and(|text| text == NginxConf::new(cfg).render())
-        && std::fs::read_to_string(units::nginx_dropin_file()).ok().as_deref() == Some(units::nginx_dropin().as_str());
-    r.check(conf, "web", format!("{} and {} are as `posthold apply` writes them", paths::NGINX_CONF, units::nginx_dropin_file()))
+    let drift = nginx_drift(cfg);
+    let line = if drift.is_empty() {
+        format!("{} and {} are as `posthold apply` writes them", paths::NGINX_CONF, units::nginx_dropin_file())
+    } else {
+        format!("nginx: {}; `posthold apply` fixes it", drift.join("; "))
+    };
+    r.check(drift.is_empty(), "web", line)
         .help(
             "nginx's settings differ from posthold.toml",
-            "nginx.conf was edited by hand or not written since the last change, so websites or names may be served wrongly.",
+            "They were edited by hand, or nginx has not loaded them since the last change, so websites or names may be served wrongly.",
         )
         .fix(Fix::run("posthold apply"));
     let panel = units::is_active(units::PANEL);
@@ -427,7 +472,13 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
             .help("The panel has old settings", "It started before the last change to posthold.toml, so it shows the old domains.")
             .fix(Fix::run("posthold apply"));
     }
-    r.check(units::is_enabled(units::RENEW_TIMER), "web", "hourly certificate renewal enabled")
+    let drift = unit_drift(&units::keep_renew(), &[]);
+    let line = if drift.is_empty() {
+        "hourly certificate renewal enabled".into()
+    } else {
+        format!("hourly certificate renewal: {}; `posthold apply` fixes it", drift.join("; "))
+    };
+    r.check(drift.is_empty(), "web", line)
         .help("Website certificates are not renewing", "The hourly renewal is off, so certificates expire within 90 days.")
         .fix(Fix::run("posthold apply"));
     let routes = web::routes(cfg);
@@ -436,8 +487,9 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
     for plan in routes.certs() {
         let names = plan.names.iter().map(Fqdn::as_str).collect::<Vec<_>>().join(", ");
         match acme::read(&plan.domain) {
-            Ok(Some(info)) if !info.covers(&plan) => {
+            Ok(Some(info)) if info.state(&plan, now) == acme::CertificateState::WrongNames => {
                 r.check(false, "web", format!("{}: certificate does not cover {names}; `posthold renew` orders a new one", plan.domain))
+                    .certificate(&plan.domain)
                     .help(
                         format!("{}'s certificate misses a name", plan.domain),
                         format!("It must cover {names}. Visitors to a missing name see a warning."),
@@ -445,7 +497,7 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
                     .fix(Fix::run("posthold renew"));
             }
             Ok(Some(info)) => {
-                let ok = now < info.overdue_after();
+                let ok = matches!(info.state(&plan, now), acme::CertificateState::Current | acme::CertificateState::Due);
                 r.check(
                     ok,
                     "web",
@@ -456,6 +508,7 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
                         if ok { "" } else { "; renewal is failing, see `journalctl -u posthold-renew`" }
                     ),
                 )
+                .certificate(&plan.domain)
                 .help(
                     format!("{}'s certificate is not renewing", plan.domain),
                     format!("It has {} days left. Visitors see a warning once it expires.", info.days_left(now)),
@@ -466,6 +519,7 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
             Ok(None) => match acme::delegated(cfg, &plan.domain) {
                 true => {
                     r.check(false, "web", format!("{}: no certificate yet; see `journalctl -u posthold-renew`", plan.domain))
+                        .certificate(&plan.domain)
                         .help(
                             format!("{} has no certificate", plan.domain),
                             "Ordering one failed, so the site shows a self-signed certificate and visitors see a warning.",
@@ -474,11 +528,11 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
                 }
                 false => {
                     r.push(Level::Wait, "web", format!("{}: the certificate waits until resolvers see this server's nameservers", plan.domain))
-                        .help(format!("{}'s certificate waits for its nameservers", plan.domain), format!("Resolvers don't see this server as {}'s nameserver yet. Until they do, the site uses a self-signed certificate. That can take up to a day after changing nameservers at the registrar.", plan.domain));
+                        .certificate(&plan.domain).help(format!("{}'s certificate waits for its nameservers", plan.domain), format!("Resolvers don't see this server as {}'s nameserver yet. Until they do, the site uses a self-signed certificate. That can take up to a day after changing nameservers at the registrar.", plan.domain));
                 }
             },
             Err(e) => {
-                r.check(false, "web", format!("{}: {e}", plan.domain));
+                r.check(false, "web", format!("{}: {e}", plan.domain)).certificate(&plan.domain);
             }
         }
     }
@@ -491,8 +545,7 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
         Err(e) => r.check(false, "web", format!("{} through port 443: {e}", cfg.hostname)),
     };
     for plan in served {
-        let (crt, _) = acme::files(&plan.domain);
-        let want = std::fs::read(&crt).ok().and_then(|pem| probe::leaf_der(&pem));
+        let want = stored_leaf(&plan.domain);
         for name in &plan.names {
             let expect = match routes.route(Some(name.as_str())) {
                 web::Route::Site(_) => 200,
@@ -529,7 +582,7 @@ pub(super) fn check_panel(cfg: &Config, s: &Stalwart, r: &mut Report) {
         return;
     };
     let want = panel_client_value(&name);
-    match s.get::<OAuthClient>("OAuthClient") {
+    match s.get::<OAuthClient>() {
         Ok(clients) => {
             let ok = clients.iter().any(|c| c.value.client_id == panel::CLIENT_ID && same_panel_client(&c.value, &want));
             r.check(
@@ -555,31 +608,29 @@ pub(super) fn check_panel(cfg: &Config, s: &Stalwart, r: &mut Report) {
             )
             .fix(Fix::run("posthold apply")),
     };
-    let enabled = units::is_enabled(units::QUEUE_PATH);
-    let active = units::is_active(units::QUEUE_PATH);
-    r.check(
-        enabled && active,
-        "panel",
-        format!(
-            "requests run as root through posthold-queue.path{}",
-            if enabled && active { "" } else { "; `posthold apply` restarts it, see `journalctl -u posthold-queue`" }
-        ),
-    )
-    .help("\"Run check now\" won't run", "The panel hands checks to root through a queue, and nothing is reading it.")
-    .fix(Fix::run("posthold apply"));
-}
-
-/// The websites, port 443 and the panel.
-pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
-    // Websites and port 443.
-    check_web(cfg, r);
-    check_panel(cfg, s, r);
-    Ok(())
+    let drift = unit_drift(&units::keep_queue(), &[]);
+    let line = if drift.is_empty() {
+        "requests run as root through posthold-queue.path".into()
+    } else {
+        format!("requests: {}; `posthold apply` fixes it, see `journalctl -u posthold-queue`", drift.join("; "))
+    };
+    r.check(drift.is_empty(), "panel", line)
+        .help("\"Run check now\" won't run", "The panel hands checks to root through a queue, and nothing is reading it.")
+        .fix(Fix::run("posthold apply"));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nginx_reloads_only_for_a_certificate_it_does_not_present() {
+        assert!(presents_another(b"old", Some(b"new")));
+        assert!(!presents_another(b"new", Some(b"new")));
+        // No certificate on disk, or none in the answer: nothing a reload would change.
+        assert!(!presents_another(b"old", None));
+        assert!(!presents_another(b"", Some(b"new")));
+    }
 
     #[test]
     fn the_panel_owns_only_the_queue_and_its_sign_outs_and_reads_no_key() {

@@ -9,8 +9,9 @@
 //!   stalwart/  Stalwart's own backup (a StoreMaintenance task, uncompressed
 //!              so the repository can deduplicate between nights)
 //!   knot/      `knotc zone-backup +journal`: records, DNSSEC keys, timers
-//!   posthold/  posthold.toml, the TSIG key, the Stalwart admin credentials
-//!              and Stalwart's config.json
+//!   posthold/  the files in [`STATE_FILES`]: posthold.toml, the TSIG key, the
+//!              Stalwart admin credentials, Stalwart's config.json and what
+//!              Posthold remembers; and the websites
 //!
 //! The bucket must have S3 object lock: every object is locked for 30 days
 //! and the lock is extended while the object is still in use, so a stolen
@@ -22,13 +23,13 @@
 use crate::rustic_s3::S3Repo;
 use crate::{
     apply::{self, Result},
-    config::{Backup, BackupTarget, Bucket, Config, PublicIpv4, PublicIpv6, S3Endpoint},
+    config::{BackupTarget, Bucket, Config, ConfigEdit, PublicIpv4, PublicIpv6, S3Endpoint},
     install,
-    knot::{self, Knot, KnotConf, TsigKey},
+    knot::{Knot, SnapshotZones},
     paths,
     s3::{self, Lock, LockState},
     stalwart::Stalwart,
-    system::{self, ROOT},
+    system::{self, Owner, ROOT},
     units,
 };
 use rustic_backend::local::LocalBackend;
@@ -38,8 +39,11 @@ use rustic_core::{
     jiff::{ToSpan, Zoned},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::{path::Path, sync::Arc};
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Kept snapshots: one a day for a week, one a week for a month, one a month for a year.
 pub const KEEP_DAILY: i32 = 7;
@@ -179,6 +183,77 @@ fn open_or_init(store: &Store, secrets: &BackupSecrets) -> Result<Repository<Ope
     Ok(repo)
 }
 
+// ---------- what a snapshot holds of Posthold ----------
+
+/// One of Posthold's own files in a snapshot, under `posthold/` by its file
+/// name. `backup` and `restore` both go by [`STATE_FILES`], so a file one
+/// keeps is a file the other brings back.
+struct StateFile {
+    path: &'static str,
+    need: Need,
+    back: Back,
+}
+
+/// Whether a server always has the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Always,
+    /// Written only once there is something to remember, and missing from
+    /// snapshots made by releases that did not keep it yet.
+    IfThere,
+}
+
+/// How `restore` puts the file back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Back {
+    /// `posthold.toml`: with the new server's addresses, through [`Config`].
+    AsConfig,
+    /// As it was, with this owner and mode.
+    AsIs(Owner, u32),
+}
+
+const STATE_FILES: [StateFile; 7] = [
+    StateFile { path: paths::CONFIG, need: Need::Always, back: Back::AsConfig },
+    StateFile { path: paths::TSIG_KEY, need: Need::Always, back: Back::AsIs(ROOT, 0o600) },
+    StateFile { path: paths::STALWART_ADMIN, need: Need::Always, back: Back::AsIs(ROOT, 0o600) },
+    // The one file Stalwart's bootstrap wrote.
+    StateFile { path: paths::STALWART_CONF, need: Need::Always, back: Back::AsIs(Owner("stalwart", "stalwart"), 0o640) },
+    // Challenge values that could not be removed before the zones were taken
+    // are in them: with their record, the restored server removes them.
+    StateFile { path: paths::ACME_CHALLENGES, need: Need::IfThere, back: Back::AsIs(ROOT, 0o600) },
+    // Which values in the zones came from `[[record]]` tables: without it, one
+    // that later leaves posthold.toml would stay in Knot for good.
+    StateFile { path: paths::RECORDS_STATE, need: Need::IfThere, back: Back::AsIs(ROOT, 0o600) },
+    // Without it, a repeat `migrate` would bring back what users deleted or moved.
+    StateFile { path: paths::MIGRATED_STATE, need: Need::IfThere, back: Back::AsIs(ROOT, 0o600) },
+];
+
+impl StateFile {
+    /// Where the file is in a snapshot's `posthold` directory, `dir`.
+    fn within(&self, dir: &Path) -> PathBuf {
+        dir.join(Path::new(self.path).file_name().unwrap_or_default())
+    }
+
+    /// Copies the file from this server into `dir`.
+    fn stage(&self, dir: &Path) -> Result<()> {
+        let fail = |e: std::io::Error| format!("{}: {e}", self.path);
+        if self.need == Need::IfThere && !Path::new(self.path).try_exists().map_err(fail)? {
+            return Ok(());
+        }
+        std::fs::copy(self.path, self.within(dir)).map(|_| ()).map_err(fail)
+    }
+
+    /// The file's text in a snapshot's `dir`. `None` only for one that may be missing.
+    fn read(&self, dir: &Path) -> Result<Option<String>> {
+        let file = self.within(dir);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.need == Need::IfThere => Ok(None),
+            Err(e) => Err(format!("{} in the backup: {e}", file.file_name().unwrap_or_default().to_string_lossy())),
+        }
+    }
+}
+
 // ---------- setup ----------
 
 /// `posthold backup setup`: asks for the bucket and keys, checks its object
@@ -190,14 +265,14 @@ pub fn setup(cfg: &Config) -> Result<()> {
     let endpoint: S3Endpoint =
         install::ask_typed("S3 endpoint, e.g. https://fsn1.your-objectstorage.com", old.map(|t| t.endpoint.to_string()).as_deref())?;
     let (target, (access, secret)) = ask_target(endpoint, old)?;
+    let cfg = cfg.edited(&ConfigEdit::OffSiteBackup(target.clone()))?;
     let secrets = BackupSecrets { access_key_id: Some(access), secret_access_key: Some(secret), ..BackupSecrets::load()? };
     lock_bucket(&target, &secrets)?;
     open_or_init(&Store::S3(&target), &secrets)?;
     secrets.save()?;
-    let cfg = Config { backup: Backup { s3: Some(target), ..cfg.backup.clone() }, ..cfg.clone() };
     cfg.save()?;
-    apply::system_files(&cfg)?;
-    apply::restart_panel_if_stale()?;
+    apply::system_files(&cfg, &mut crate::changes::ApplyReport::echoing())?;
+    apply::restart_panel_if_stale(&mut crate::changes::ApplyReport::echoing())?;
     println!("\nKeep the bucket's keys with the repository password, outside this server: a restore needs both.\n");
     run(&cfg)
 }
@@ -379,6 +454,20 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
+const SNAPSHOT_ZONES: &str = "zones.json";
+
+fn snapshot_zones(dir: &Path, cfg: &Config) -> Result<SnapshotZones> {
+    let desired: Vec<_> = cfg.zones().cloned().collect();
+    let path = dir.join(SNAPSHOT_ZONES);
+    let names = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?,
+        // Older versions required every requested zone to be backed up.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => desired.clone(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    SnapshotZones::from_snapshot(names, &desired)
+}
+
 /// Writes the three parts into the staging directory.
 fn stage(cfg: &Config) -> Result<()> {
     state_dirs()?;
@@ -403,21 +492,17 @@ fn stage(cfg: &Config) -> Result<()> {
     crate::acme::remove_leftovers();
     std::fs::create_dir_all(paths::STAGED_KNOT_PARENT).map_err(|e| e.to_string())?;
     system::run("chown", &["knot:knot", paths::STAGED_KNOT_PARENT])?;
-    let zones: Vec<_> = cfg.zones().cloned().collect();
-    Knot.backup(&zones, paths::STAGED_KNOT)?;
-    println!("backup: knot zones {}", zones.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", "));
-
-    // Posthold's own files, and the one file Stalwart's bootstrap wrote.
-    for file in [paths::CONFIG, paths::TSIG_KEY, paths::STALWART_ADMIN, paths::STALWART_CONF] {
-        let name = Path::new(file).file_name().unwrap_or_default();
-        std::fs::copy(file, Path::new(paths::STAGED_POSTHOLD).join(name)).map_err(|e| format!("{file}: {e}"))?;
+    let zones = Knot.backup(apply::knot_conf(cfg)?, paths::STAGED_KNOT)?;
+    let path = Path::new(paths::STAGED_POSTHOLD).join(SNAPSHOT_ZONES);
+    std::fs::write(&path, serde_json::to_vec(&zones).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))?;
+    for zone in cfg.zones().filter(|z| !zones.names().contains(z)) {
+        println!("backup: {zone} is pending. Saved its configuration only. Run `posthold apply`");
     }
-    // Challenge values that could not be removed above are in the zones just
-    // taken: their record goes with them, so the restored server removes them.
-    if Path::new(paths::ACME_CHALLENGES).exists() {
-        let name = Path::new(paths::ACME_CHALLENGES).file_name().unwrap_or_default();
-        std::fs::copy(paths::ACME_CHALLENGES, Path::new(paths::STAGED_POSTHOLD).join(name))
-            .map_err(|e| format!("{}: {e}", paths::ACME_CHALLENGES))?;
+    println!("backup: knot zones {}", zones.names().iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", "));
+
+    // Posthold's own files, after the zones: they say which of the zones' values are Posthold's.
+    for file in &STATE_FILES {
+        file.stage(Path::new(paths::STAGED_POSTHOLD))?;
     }
     // The websites, as uploaded. Certificates are not kept: a restored server orders its own.
     if Path::new(paths::WWW_DIR).is_dir() {
@@ -433,26 +518,11 @@ fn stalwart_backup() -> Result<()> {
     // Uncompressed, so the repository deduplicates between nights. The target
     // is set only for this run: Stalwart also runs its own scheduled backup,
     // which must not write into a directory nobody uploads.
-    let target = json!({ "@type": "FileSystem", "path": paths::STAGED_STALWART });
-    s.update("DataRetention", "singleton", json!({ "backupTarget": target, "backupCompression": "none" }))?;
+    s.set_backup_target(Some(paths::STAGED_STALWART))?;
     let result = (|| {
-        let resp = s.call(json!([["x:Task/set", {"create": {"b": {"@type": "StoreMaintenance", "maintenanceType": "backup"}}}, "0"]]))?;
-        let id = resp[0]["created"]["b"]["id"]
-            .as_str()
-            .ok_or_else(|| format!("stalwart: backup task refused: {}", resp[0]["notCreated"]["b"]))?
-            .to_string();
-        // A task that succeeds leaves the queue; one that fails for good stays,
-        // with `failedAt`. Retries in between keep it queued.
-        let failed = system::wait_for("Stalwart's backup", 6 * 3600, || {
-            let r = s.call(json!([["x:Task/get", {"ids": [id]}, "0"]]))?;
-            match r[0]["list"].get(0) {
-                None => Ok(None),
-                Some(t) if !t["status"]["failedAt"].is_null() => Ok(Some(t["status"]["failureReason"].to_string())),
-                Some(_) => Err("running".to_string()),
-            }
-        })?;
-        if let Some(reason) = failed {
-            let _ = s.destroy("Task", &id);
+        let id = s.start_backup()?;
+        if let crate::stalwart::TaskOutcome::Failed(reason) = s.wait_for_backup(id)? {
+            let _ = s.destroy(id);
             return Err(format!("stalwart: the backup task failed: {reason}"));
         }
         stalwart_backup_dir()
@@ -460,21 +530,15 @@ fn stalwart_backup() -> Result<()> {
             .map(|d| println!("backup: stalwart {}", d.file_name().unwrap_or_default().to_string_lossy()))
             .ok_or_else(|| format!("stalwart: the backup task ended without a backup in {}; see /var/log/stalwart", paths::STAGED_STALWART))
     })();
-    s.update("DataRetention", "singleton", json!({ "backupTarget": { "@type": "Disabled" } }))?;
+    s.set_backup_target(None)?;
     result
 }
 
 /// Removes backup tasks the restored database brought along: the one that
 /// made the snapshot, failed now that its target is gone.
 fn remove_backup_tasks(s: &Stalwart) -> Result<()> {
-    let r = s.call(json!([["x:Task/get", {"ids": null}, "0"]]))?;
-    for t in r[0]["list"].as_array().into_iter().flatten() {
-        if t["@type"] == "StoreMaintenance"
-            && t["maintenanceType"] == "backup"
-            && let Some(id) = t["id"].as_str()
-        {
-            s.destroy("Task", id)?;
-        }
+    for id in s.backup_tasks()? {
+        s.destroy(id)?;
     }
     Ok(())
 }
@@ -596,7 +660,9 @@ pub fn bucket_lifecycle(target: &BackupTarget) -> Result<bool> {
 
 /// `posthold restore`: on a fresh Debian 13 server, brings back the newest
 /// snapshot: same DNSSEC keys (the DS record stays valid), same mail, same
-/// configuration. Asks for this server's public IPv4, which may be new.
+/// configuration. Asks for this server's public addresses, which may be new.
+/// Everything the snapshot holds goes back first; then `apply` brings the
+/// server in line with `posthold.toml`.
 pub fn restore() -> Result<()> {
     install::preflight()?;
     println!("Posthold will restore a server from its backup. Where is it?\n");
@@ -653,42 +719,27 @@ pub fn restore() -> Result<()> {
     let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false).map_err(rustic_err("planning the download"))?;
     repo.restore(plan, &opts, ls, &dest).map_err(rustic_err("downloading the backup"))?;
 
-    // Posthold's files first: everything else derives from posthold.toml.
-    let from = |name: &str| format!("{}/posthold/{name}", paths::BACKUP_RESTORE);
-    std::fs::create_dir_all(paths::SECRETS_DIR).map_err(|e| e.to_string())?;
-    system::run("chmod", &["0700", paths::SECRETS_DIR])?;
-    for (file, mode) in [(paths::TSIG_KEY, 0o600), (paths::STALWART_ADMIN, 0o600)] {
-        let name = Path::new(file).file_name().unwrap_or_default().to_string_lossy().to_string();
-        let text = std::fs::read_to_string(from(&name)).map_err(|e| format!("{name} in the backup: {e}"))?;
-        system::write_file(file, &text, mode, ROOT)?;
-    }
-    let challenges = Path::new(paths::ACME_CHALLENGES).file_name().unwrap_or_default().to_string_lossy().to_string();
-    if let Ok(text) = std::fs::read_to_string(from(&challenges)) {
-        system::write_file(paths::ACME_CHALLENGES, &text, 0o600, ROOT)?;
-    }
-    let text = std::fs::read_to_string(from("posthold.toml")).map_err(|e| format!("posthold.toml in the backup: {e}"))?;
-    let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("posthold.toml in the backup: {e}"))?;
+    // Posthold's files first: everything else derives from posthold.toml. All
+    // are read before any is written, so a snapshot without one changes nothing.
+    let own = Path::new(paths::BACKUP_RESTORE).join("posthold");
+    let files = STATE_FILES.iter().map(|f| f.read(&own).map(|text| (f, text))).collect::<Result<Vec<_>>>()?;
+    let (text, old) = backed_up_config(&own.join("posthold.toml"))?;
+    let zones = snapshot_zones(&own, &old)?;
     // From a directory, the bucket's keys are unknown: off-site backups stay
     // off until `posthold backup setup`.
-    cfg.backup.s3 = target.clone();
-    let old_ip = cfg.ipv4;
-    let detected = install::detect_ipv4().and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok());
-    cfg.ipv4 = install::ask_typed("This server's public IPv4 address", Some(&detected.unwrap_or(old_ip).to_string()))?;
-    // The old server's IPv6 address is never the default: on another host it
-    // would publish AAAA records for a machine this is not.
-    let old_ipv6 = cfg.ipv6;
-    if let Some(ip) = old_ipv6 {
-        println!("  The backed-up server's IPv6 address was {ip}.");
-    }
-    loop {
-        cfg.ipv6 = install::ask_ipv6(install::detect_ipv6())?;
-        match cfg.validate() {
-            Ok(()) => break,
-            // A `[[record]]` from before IPv6 may hold an AAAA Posthold would now publish.
-            Err(e) if cfg.ipv6.is_some() => {
-                println!("  {e}\n  Answer none, then remove that [[record]] and add ipv6 to posthold.toml after the restore.")
+    let cfg = ask_addresses(&old, target.clone())?;
+
+    std::fs::create_dir_all(paths::SECRETS_DIR).map_err(|e| e.to_string())?;
+    system::run("chmod", &["0700", paths::SECRETS_DIR])?;
+    install::stalwart_user()?;
+    for (file, text) in files {
+        match (file.back, text) {
+            (Back::AsConfig, _) => {}
+            (Back::AsIs(owner, mode), Some(text)) => {
+                system::write_file(file.path, &text, mode, owner)?;
             }
-            Err(e) => return Err(e),
+            // Left by an earlier try with another snapshot: it does not describe this one.
+            (Back::AsIs(..), None) => system::remove_file(file.path)?,
         }
     }
     secrets.save()?;
@@ -696,24 +747,19 @@ pub fn restore() -> Result<()> {
     install::step("Installing Stalwart");
     install::stalwart_binary_step()?;
     install::step("Firewall, security updates and services");
-    apply::system_files(&cfg)?;
+    apply::system_files(&cfg, &mut crate::changes::ApplyReport::echoing())?;
 
     install::step("Restoring Knot DNS");
-    let conf = KnotConf {
-        stalwart_key: TsigKey { id: "stalwart", secret: apply::tsig_secret()? },
-        zones: cfg.zones().cloned().collect(),
-        ipv6: knot::host_has_ipv6(),
-    };
+    let conf = apply::knot_conf(&cfg)?;
     Knot.write_conf(&conf)?;
     let zones_dir = format!("{}/knot/zones", paths::BACKUP_RESTORE);
     system::run("chown", &["-R", "knot:knot", &format!("{}/knot", paths::BACKUP_RESTORE)])?;
-    Knot.restore(&conf.zones, &zones_dir)?;
-    apply::knot(&cfg)?;
+    Knot.restore(&zones, &zones_dir)?;
+    // Before Stalwart starts: the zones still hold the old server's addresses,
+    // which resolvers would cache.
+    apply::knot(&cfg, &mut crate::changes::ApplyReport::echoing())?;
 
     install::step("Restoring Stalwart");
-    install::stalwart_user()?;
-    let conf_json = std::fs::read_to_string(from("config.json")).map_err(|e| format!("config.json in the backup: {e}"))?;
-    system::write_file(paths::STALWART_CONF, &conf_json, 0o640, system::Owner("stalwart", "stalwart"))?;
     let backup_dir = format!("{}/stalwart", paths::BACKUP_RESTORE);
     system::run("chown", &["-R", "stalwart:stalwart", &backup_dir])?;
     std::fs::create_dir_all(paths::STALWART_DATA).map_err(|e| e.to_string())?;
@@ -728,11 +774,10 @@ pub fn restore() -> Result<()> {
     s.wait_ready(90)?;
     // The restored database holds the backup task that made this snapshot,
     // and its target; Stalwart runs it again on start. It cannot write (the
-    // staging directory does not exist and its parent is root's); `apply`
-    // turns the target off and the failed task is removed.
-    apply::stalwart(&cfg)?;
+    // staging directory does not exist and its parent is root's). The target
+    // goes off first, so nothing queues another.
+    s.set_backup_target(None)?;
     remove_backup_tasks(&s)?;
-    cfg.save()?;
 
     install::step("Restoring the websites");
     let www = format!("{}/posthold/www", paths::BACKUP_RESTORE);
@@ -740,23 +785,26 @@ pub fn restore() -> Result<()> {
         let _ = std::fs::remove_dir_all(paths::WWW_DIR);
         system::run("cp", &["-a", &www, paths::WWW_DIR])?;
     }
-    apply::web(&cfg)?;
+    // Everything is in place. The downloaded copy holds every mailbox, so it
+    // goes now, whatever `apply` says.
     let _ = std::fs::remove_dir_all(paths::BACKUP_RESTORE);
     let _ = std::fs::remove_dir_all(paths::BACKUP_STAGING);
+    cfg.save_over(&text)?;
+    install::finish(&cfg)?;
 
     install::step("Done");
-    if cfg.ipv4 != old_ip {
-        println!("This server's address changed from {old_ip} to {}.", cfg.ipv4);
+    if cfg.ipv4 != old.ipv4 {
+        println!("This server's address changed from {} to {}.", old.ipv4, cfg.ipv4);
     }
-    if cfg.ipv6 != old_ipv6 {
+    if cfg.ipv6 != old.ipv6 {
         let show = |ip: Option<PublicIpv6>| ip.map_or("none".to_string(), |ip| ip.to_string());
-        println!("This server's IPv6 address changed from {} to {}.", show(old_ipv6), show(cfg.ipv6));
+        println!("This server's IPv6 address changed from {} to {}.", show(old.ipv6), show(cfg.ipv6));
     }
-    let ns_glue = cfg.zones().any(|z| cfg.hostname.child("ns1").is_in(z));
-    if cfg.ipv4 != old_ip || (cfg.ipv6 != old_ipv6 && ns_glue) {
+    let ns_glue = cfg.zones().any(|z| cfg.desired().nameservers[0].is_in(z));
+    if cfg.ipv4 != old.ipv4 || (cfg.ipv6 != old.ipv6 && ns_glue) {
         println!("At your registrar, update:");
         install::print_delegation(&cfg);
-        if old_ipv6.is_some() && cfg.ipv6.is_none() && ns_glue {
+        if old.ipv6.is_some() && cfg.ipv6.is_none() && ns_glue {
             println!("    and remove the IPv6 glue records of ns1 and ns2.");
         }
         println!("The DS record stays as it is: the DNSSEC keys came back with the backup.\n");
@@ -772,9 +820,101 @@ pub fn restore() -> Result<()> {
     apply::check(&cfg)
 }
 
+/// The snapshot's `posthold.toml` and its text. A release that refuses what
+/// an older one accepted must not make the backup useless: the admin corrects
+/// the downloaded copy and goes on.
+fn backed_up_config(file: &Path) -> Result<(String, Config)> {
+    loop {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("posthold.toml in the backup: {e}"))?;
+        match Config::parse(&text) {
+            Ok(cfg) => return Ok((text, cfg)),
+            Err(e) => {
+                println!("\nposthold.toml in the backup: {e}");
+                println!("Correct {} in another terminal.", file.display());
+                install::prompt("Then type retry", None)?;
+            }
+        }
+    }
+}
+
+/// `old` with this server's addresses, as the admin gives them, and the
+/// bucket the backup came from.
+fn ask_addresses(old: &Config, s3: Option<BackupTarget>) -> Result<Config> {
+    let detected = install::detect_ipv4().and_then(|ip| PublicIpv4::try_from(ip.to_string()).ok());
+    let ipv4 = install::ask_typed("This server's public IPv4 address", Some(&detected.unwrap_or(old.ipv4).to_string()))?;
+    // The old server's IPv6 address is never the default: on another host it
+    // would publish AAAA records for a machine this is not.
+    if let Some(ip) = old.ipv6 {
+        println!("  The backed-up server's IPv6 address was {ip}.");
+    }
+    loop {
+        let ipv6 = install::ask_ipv6(install::detect_ipv6())?;
+        match old.edited(&ConfigEdit::MoveTo { ipv4, ipv6, s3: s3.clone() }) {
+            // A `[[record]]` from before IPv6 may hold an AAAA Posthold would now publish.
+            Err(e) if ipv6.is_some() => {
+                println!("  {e}\n  Answer none, then remove that [[record]] and add ipv6 to posthold.toml after the restore.")
+            }
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::BackupSecrets;
+    use super::{Back, BackupSecrets, Need, STATE_FILES};
+    use crate::paths;
+
+    #[test]
+    fn a_snapshot_keeps_what_posthold_remembers() {
+        let need = |path: &str| STATE_FILES.iter().find(|f| f.path == path).map(|f| f.need);
+        for path in [paths::CONFIG, paths::TSIG_KEY, paths::STALWART_ADMIN, paths::STALWART_CONF] {
+            assert_eq!(need(path), Some(Need::Always), "{path}");
+        }
+        for path in [paths::ACME_CHALLENGES, paths::RECORDS_STATE, paths::MIGRATED_STATE] {
+            assert_eq!(need(path), Some(Need::IfThere), "{path}");
+        }
+        // The backup's own secrets are asked for, never in it.
+        assert_eq!(need(paths::BACKUP_SECRETS), None);
+        // One directory holds them all, so no two share a name.
+        let names: std::collections::BTreeSet<_> = STATE_FILES.iter().map(|f| f.within("".as_ref())).collect();
+        assert_eq!(names.len(), STATE_FILES.len());
+        // Only posthold.toml is changed on the way back, and nothing but it is readable by everyone.
+        for f in &STATE_FILES {
+            match f.back {
+                Back::AsConfig => assert_eq!(f.path, paths::CONFIG),
+                Back::AsIs(_, mode) => assert_eq!(mode & 0o007, 0, "{}", f.path),
+            }
+        }
+    }
+
+    #[test]
+    fn older_snapshots_lack_only_what_may_be_missing() {
+        let dir = std::env::temp_dir().join(format!("posthold-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::Config::hosting("mail.example.org", &["example.org", "pending.test"]);
+        let restored = || super::snapshot_zones(&dir, &cfg);
+        assert!(restored().unwrap().names().iter().eq(cfg.zones()));
+        let path = dir.join(super::SNAPSHOT_ZONES);
+        std::fs::write(&path, r#"["example.org"]"#).unwrap();
+        assert_eq!(restored().unwrap().names(), std::slice::from_ref(cfg.primary()));
+        for bad in ["invalid", "[]", r#"["example.org","example.org"]"#, r#"["other.test"]"#] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(restored().is_err(), "{bad}");
+        }
+        for f in &STATE_FILES {
+            match (f.need, f.read(&dir)) {
+                (Need::Always, Err(e)) => assert!(e.contains("in the backup"), "{e}"),
+                (Need::IfThere, Ok(None)) => {}
+                (need, got) => panic!("{}: {need:?} {got:?}", f.path),
+            }
+            std::fs::write(f.within(&dir), f.path).unwrap();
+            assert_eq!(f.read(&dir).unwrap().as_deref(), Some(f.path));
+            // There but unreadable is an error, never "nothing to remember".
+            std::fs::write(f.within(&dir), [0xff]).unwrap();
+            assert!(f.read(&dir).is_err(), "{}", f.path);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn secrets_file() {

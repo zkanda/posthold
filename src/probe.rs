@@ -40,7 +40,7 @@ pub fn probe(name: &str, path: &str) -> Result<Probe> {
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
-        let tcp = TcpStream::connect("127.0.0.1:443").await.map_err(|e| format!("connect: {e}"))?;
+        let tcp = TcpStream::connect(crate::services::Service::Https.local()).await.map_err(|e| format!("connect: {e}"))?;
         let mut tls =
             tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp).await.map_err(|e| format!("TLS handshake: {e}"))?;
         let leaf = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()).unwrap_or_default();
@@ -81,7 +81,7 @@ pub fn tls_chain(addr: &str, name: &str) -> Result<(Vec<Vec<u8>>, Result<()>)> {
 /// `GET http://<name>/` on port 80: the redirect's target.
 pub fn probe_http(name: &str) -> Result<String> {
     run(async {
-        let mut tcp = TcpStream::connect("127.0.0.1:80").await.map_err(|e| format!("connect: {e}"))?;
+        let mut tcp = TcpStream::connect(crate::services::Service::Http.local()).await.map_err(|e| format!("connect: {e}"))?;
         let (status, location) = get(&mut tcp, name, "/").await?;
         if (300..400).contains(&status) { Ok(location) } else { Err(format!("answered {status}, not a redirect")) }
     })

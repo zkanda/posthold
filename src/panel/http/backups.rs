@@ -140,6 +140,7 @@ fn last(outcomes: &[Outcome], now: u64) -> Option<Last> {
         Some(_) if o.request == Request::Backup => {
             Last { ok: false, text: format!("Backing up failed, {when}. Why is under Recent runs.") }
         }
+        Some(e) if o.applied.is_some() => Last { ok: false, text: format!("Saved, {when}. {e}") },
         Some(e) => Last { ok: false, text: format!("Not changed, {when}: {e}") },
     })
 }
@@ -347,8 +348,13 @@ mod tests {
         r.push(Level::Fail, "backup", "S3: no snapshot yet").help("There is no off-site copy yet", "The first one is made at 03:30.");
         r.push(Level::Fail, "dns", "something else");
         let status = panel::Status { at: now, by: None, report: r };
-        let outcomes =
-            [Outcome { at: now - 120, user: "a".into(), request: Request::SetLocalBackup { on: false }, error: Some("no".into()) }];
+        let outcomes = [Outcome {
+            applied: None,
+            at: now - 120,
+            user: "a".into(),
+            request: Request::SetLocalBackup { on: false },
+            error: Some("no".into()),
+        }];
         let page = BackupsPage::new("a".into(), "t".into(), &c, None, &outcomes, Some(&status), &runs, now);
         assert_eq!(page.problems.len(), 1);
         assert_eq!(page.problems[0].title, "There is no off-site copy yet");
@@ -358,12 +364,12 @@ mod tests {
         let html = page.render().unwrap();
         assert!(html.contains("Back up now") && html.contains("Turn off") && html.contains(paths::LOCAL_REPO));
 
-        let failed = [Outcome { at: now - 60, user: "a".into(), request: Request::Backup, error: Some("exit status 1".into()) }];
+        let failed =
+            [Outcome { applied: None, at: now - 60, user: "a".into(), request: Request::Backup, error: Some("exit status 1".into()) }];
         assert_eq!(last(&failed, now).map(|l| l.text), Some("Backing up failed, 1 minute ago. Why is under Recent runs.".into()));
 
         // The only copy: no Turn off.
-        let mut alone = c.clone();
-        alone.backup.s3 = None;
+        let alone = c.with(|f| f.backup.s3 = None);
         let page = BackupsPage::new("a".into(), "t".into(), &alone, None, &[], None, &[], now);
         assert!(!page.can_turn_off && !page.render().unwrap().contains("Turn off"));
 

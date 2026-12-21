@@ -6,8 +6,14 @@
 //! The mail goes through Stalwart as Posthold's administrator, over JMAP, so
 //! it is DKIM-signed like any other mail from this server.
 
-use crate::{apply, config::Config, findings::Report, panel, paths, stalwart::Stalwart, system};
-use serde_json::{Value, json};
+use crate::{
+    apply,
+    config::Config,
+    findings::Report,
+    panel, paths,
+    stalwart::{Id, Keyword, NewMessage, Role, Stalwart},
+    system,
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -76,22 +82,12 @@ fn fingerprint(problems: &[String]) -> String {
 fn send(cfg: &Config, subject: &str, body: &str) -> Result<()> {
     let s = Stalwart::local()?;
     let (account, from) = s.mail_account()?;
+    let mail = s.mail(Id::parse(&account)?);
     let to = cfg.admin_email.to_string();
 
-    let identities = s.call(json!([["Identity/get", {"accountId": account}, "0"]]))?;
-    let identity = match find(&identities[0]["list"], |i| i["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(&from))) {
-        Some(i) => i["id"].as_str().unwrap_or_default().to_string(),
-        None => {
-            let created =
-                s.call(json!([["Identity/set", {"accountId": account, "create": {"p": {"name": "Posthold", "email": from}}}, "0"]]))?;
-            created[0]["created"]["p"]["id"].as_str().ok_or_else(|| format!("Identity/set: {}", created[0]["notCreated"]))?.to_string()
-        }
-    };
-    let mailboxes = s.call(json!([["Mailbox/get", {"accountId": account, "properties": ["role"]}, "0"]]))?;
-    let sent = find(&mailboxes[0]["list"], |m| m["role"] == "sent")
-        .and_then(|m| m["id"].as_str())
-        .ok_or("the administrator's account has no Sent mailbox")?
-        .to_string();
+    let identity = mail.identity("Posthold", &from)?;
+    let sent =
+        mail.mailboxes()?.into_iter().find(|m| m.role == Some(Role::Sent)).ok_or("the administrator's account has no Sent mailbox")?;
 
     let message = mail_builder::MessageBuilder::new()
         .from(("Posthold", from.as_str()))
@@ -100,23 +96,9 @@ fn send(cfg: &Config, subject: &str, body: &str) -> Result<()> {
         .text_body(body)
         .write_to_vec()
         .map_err(|e| e.to_string())?;
-    let blob = s.upload(&account, "message/rfc822", &message)?;
-    let mut mailbox_ids = serde_json::Map::new();
-    mailbox_ids.insert(sent, Value::Bool(true));
-    let imported = s.call(json!([["Email/import", {"accountId": account, "emails": {"m": {"blobId": blob, "mailboxIds": mailbox_ids, "keywords": {"$seen": true}}}}, "0"]]))?;
-    let email =
-        imported[0]["created"]["m"]["id"].as_str().ok_or_else(|| format!("Email/import: {}", imported[0]["notCreated"]))?.to_string();
-
-    let submitted = s.call(json!([["EmailSubmission/set", {"accountId": account, "create": {"s": {
-        "identityId": identity,
-        "emailId": email,
-        "envelope": {"mailFrom": {"email": from}, "rcptTo": [{"email": to}]},
-    }}}, "0"]]))?;
-    if submitted[0]["created"]["s"].is_object() { Ok(()) } else { Err(format!("EmailSubmission/set: {}", submitted[0]["notCreated"])) }
-}
-
-fn find(list: &Value, pred: impl Fn(&Value) -> bool) -> Option<&Value> {
-    list.as_array()?.iter().find(|v| pred(v))
+    let stored = NewMessage { blob: mail.upload(&message)?, mailbox: sent.id, keywords: [Keyword::Seen].into(), received_at: None };
+    let email = mail.import(&[stored])?.pop().ok_or("Email/import: no answer")??;
+    mail.submit(&identity, &email, &from, &to)
 }
 
 #[cfg(test)]

@@ -147,7 +147,7 @@ pub(super) fn bucket_problem(target: &crate::config::BackupTarget, e: &backup::B
 }
 
 /// A snapshot from the last night, here and in the bucket.
-pub(super) fn check(cfg: &Config, _: &Stalwart, r: &mut Report) -> Result<()> {
+pub(super) fn check(cfg: &Config, r: &mut Report) -> Result<()> {
     // Backups: a snapshot from the last night, here and in the bucket.
     if cfg.backup.is_off() {
         r.push(Level::Warn, "backup", "off; set `local = true` under [backup] or run `posthold backup setup`")

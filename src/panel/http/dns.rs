@@ -213,6 +213,7 @@ fn last(outcomes: &[Outcome], cfg: &Config, zone: &Fqdn, now: u64) -> Option<Las
             let done = if verb == "add" { "Added" } else { "Deleted" };
             Last { ok: true, text: format!("{done} {shown}, {when}.") }
         }
+        Some(e) if o.applied.is_some() => Last { ok: false, text: format!("Saved, {when}. {e}") },
         Some(e) => Last { ok: false, text: format!("Could not {verb} {shown}, {when}: {e}") },
     })
 }
@@ -237,7 +238,7 @@ impl DnsPage {
                 name: relative(r.name.as_str(), zone),
                 rtype: r.data.rtype(),
                 value: r.data.rdata().text(),
-                ttl: ttl_label(r.ttl),
+                ttl: ttl_label(r.ttl.into()),
                 json: serde_json::to_string(r).expect("a record serializes"),
             })
             .collect();
@@ -442,8 +443,14 @@ mod tests {
         let zone = pick(&c, Some("example.org")).clone();
         let record = c.records[1].clone();
         let outcomes = vec![
-            Outcome { at: 100, user: "a".into(), request: Request::RemoveRecord { record: record.clone() }, error: Some("boom".into()) },
-            Outcome { at: 50, user: "a".into(), request: Request::AddRecord { record }, error: None },
+            Outcome {
+                applied: None,
+                at: 100,
+                user: "a".into(),
+                request: Request::RemoveRecord { record: record.clone() },
+                error: Some("boom".into()),
+            },
+            Outcome { applied: None, at: 50, user: "a".into(), request: Request::AddRecord { record }, error: None },
         ];
         let page = DnsPage::new("a".into(), "t".into(), &c, &zone, None, &outcomes, None, 160);
         assert_eq!(page.records.len(), 1);

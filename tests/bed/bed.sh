@@ -108,8 +108,8 @@ server() {
   podman run -d --name "$name" --privileged --systemd=always \
     --network $pub_net:ip=$pub_prefix.$octet,ip=$pub6_prefix:$octet --network $priv_net:ip=$priv_prefix.$octet \
     --hostname mail.example.test --dns $fakenet_ip "${acme_env[@]/#/--env=}" posthold-deb13
-  # example.test now goes to this server alone.
-  printf 'stub-zone:\n  name: "example.test."\n  stub-addr: %s.%s\n' $pub_prefix "$octet" |
+  # Both zones go to this server alone, including one first applied on restore.
+  printf 'stub-zone:\n  name: "%s."\n  stub-addr: %s.%s\n' example.test "$pub_prefix" "$octet" pending.test "$pub_prefix" "$octet" |
     podman exec -i fakenet tee /etc/unbound/example-test.conf >/dev/null
   podman kill -s HUP fakenet >/dev/null
   podman cp "$bin" "$name:/usr/local/bin/posthold"
@@ -180,7 +180,7 @@ migrate() {
     podman cp "$here/migrate.sh" "$name:/root/migrate.sh" || fail "copying the fixture"
   rm -rf "$tmp"
   # The fixture's second domain.
-  podman exec "$name" sed -i 's/^domains = .*/domains = ["example.test", "example.org"]/' /etc/posthold/posthold.toml
+  podman exec "$name" sed -i '/"example.org"/!s/^domains = \(.*\)\]$/domains = \1, "example.org"]/' /etc/posthold/posthold.toml
   out "$name" posthold apply >/dev/null || fail "apply with example.org"
   out "$name" bash /root/migrate.sh || fail "migrate"
 }
@@ -203,8 +203,75 @@ test_all() {
   again=$(out ph1 posthold apply) || fail "apply: $again"
   [ "$again" = "apply: done" ] || fail "second apply printed more than 'apply: done':"$'\n'"$again"
 
+  say "ph1: validate"
+  out ph1 posthold validate | grep -q 'is valid' || fail "validate on ph1"
+
   say "ph1: check"
   out ph1 posthold check || fail "check on ph1"
+
+  say "ph1: repair live firewall drift with the file still correct"
+  out ph1 nft add counter inet posthold bed_unused >/dev/null
+  # The extra rule leaves accepted traffic unchanged.
+  out ph1 nft add rule inet posthold input counter name bed_unused >/dev/null
+  local report
+  if report=$(out ph1 posthold check); then fail "check missed live firewall drift"; fi
+  grep -q '^FAIL firewall:' <<<"$report" || fail "expected a firewall finding"
+  out ph1 posthold apply || fail "repair live firewall drift"
+  out ph1 posthold check || fail "firewall still differs after apply"
+
+  say "ph1: change a custom TTL and back up a TXT beside SPF"
+  # A value already in the zone stays with its original writer.
+  out ph1 knotc zone-begin example.test
+  out ph1 knotc zone-set example.test external.example.test. 900 TXT '"external"'
+  out ph1 knotc zone-commit example.test
+  run ph1 tee -a /etc/posthold/posthold.toml >/dev/null <<'RECORDS'
+
+[[record]]
+name = "external.example.test"
+type = "TXT"
+value = "external"
+ttl = 300
+
+[[record]]
+name = "ttl.example.test"
+type = "TXT"
+value = "ttl-test"
+ttl = 300
+
+[[record]]
+name = "example.test"
+type = "TXT"
+value = "posthold-bed-verify"
+RECORDS
+  out ph1 posthold apply || fail "adding test records"
+  out ph1 sed -i 's/^ttl = 300$/ttl = 600/' /etc/posthold/posthold.toml
+  if report=$(out ph1 posthold check); then fail "check missed TTL drift"; fi
+  grep -q '^FAIL dns:' <<<"$report" || fail "expected TTL drift"
+  out ph1 posthold apply || fail "changing TTL"
+  out ph1 knotc zone-read example.test ttl.example.test. TXT | grep -Eq '[[:space:]]600[[:space:]]+TXT' || fail "TTL still differs"
+
+  say "ph1: restore a missing SPF through Stalwart, preserving its neighbor"
+  out ph1 knotc zone-begin example.test
+  out ph1 knotc zone-unset example.test example.test. TXT
+  out ph1 knotc zone-set example.test example.test. 300 TXT '"posthold-bed-verify"'
+  out ph1 knotc zone-commit example.test
+  if report=$(out ph1 posthold check); then fail "check missed missing SPF"; fi
+  grep -q '^FAIL dns:' <<<"$report" || fail "expected a DNS finding"
+  local repaired published
+  repaired=$(out ph1 posthold apply) || fail "SPF publication: $repaired"
+  # apply waits for Stalwart's task, so the SPF is back when it returns.
+  grep -q '^stalwart: published example.test TXT again' <<<"$repaired" || fail "apply did not report the SPF:"$'\n'"$repaired"
+  published=$(out ph1 knotc zone-read example.test example.test. TXT)
+  [[ $published == *v=spf1* && $published == *posthold-bed-verify* ]] || fail "SPF or custom TXT missing"
+  repaired=$(out ph1 posthold apply) || fail "apply after the SPF: $repaired"
+  [ "$repaired" = "apply: done" ] || fail "apply after the SPF printed more than 'apply: done':"$'\n'"$repaired"
+
+  say "ph1: finish a Knot reload interrupted after writing its configuration"
+  printf '%s\n' '[{"reload":"knot.service"}]' | run ph1 tee /run/posthold-pending.json >/dev/null
+  if report=$(out ph1 posthold check); then fail "check missed a pending reload"; fi
+  grep -q '^FAIL dns: .*knot.service' <<<"$report" || fail "expected a pending reload"
+  out ph1 posthold apply || fail "retry Knot reload"
+  out ph1 posthold check || fail "check after reload"
 
   # A new bucket each run: moto keeps buckets for as long as it runs.
   local bucket=phbackup-$(date +%s) answers
@@ -212,7 +279,14 @@ test_all() {
   say "ph1: backup setup and a backup into $bucket"
   out ph1 curl -fsS -X PUT -H 'x-amz-bucket-object-lock-enabled: true' "http://$moto_ip:5000/$bucket" >/dev/null || fail "creating $bucket"
   printf '%s\n' "$answers" | run ph1 posthold backup setup || fail "backup setup"
-  out ph1 posthold backup || fail "backup"
+  local signing_key
+  signing_key=$(out ph1 knotc zone-read example.test example.test. DNSKEY | awk '/DNSKEY[[:space:]]+257 /{print $NF}' | sort)
+  [ -n "$signing_key" ] || fail "no signing key before backup"
+  say "ph1: a saved domain addition has not reached Knot yet"
+  out ph1 sed -i 's/^domains = .*/domains = ["example.test", "pending.test"]/' /etc/posthold/posthold.toml
+  if out ph1 knotc zone-status pending.test >/dev/null; then fail "pending zone already exists"; fi
+  report=$(out ph1 posthold backup) || fail "backup with pending zone: $report"
+  grep -q '^backup: pending.test is pending' <<<"$report" || fail "pending zone not reported"
 
   # The old server stops before the restore, as on a real move.
   local password
@@ -224,10 +298,27 @@ test_all() {
   say "ph2: restore"
   printf '%s\n%s\n%s.11\n\n' "$answers" "$password" $pub_prefix | run ph2 posthold restore || fail "restore"
 
+  [ "$(out ph2 knotc zone-read example.test example.test. DNSKEY | awk '/DNSKEY[[:space:]]+257 /{print $NF}' | sort)" = "$signing_key" ] || fail "signing key changed across restore"
+  out ph2 knotc zone-read pending.test pending.test. SOA | grep -q 'SOA' || fail "restore did not apply pending zone"
   say "ph2: a second apply changes nothing, and check"
   again=$(out ph2 posthold apply) || fail "apply on ph2: $again"
   [ "$again" = "apply: done" ] || fail "apply on ph2 printed more than 'apply: done':"$'\n'"$again"
   out ph2 posthold check || fail "check on ph2"
+
+  say "ph2: ownership survived restore, removing a TXT preserves SPF"
+  local txt
+  txt=$(out ph2 knotc zone-read example.test example.test. TXT)
+  [[ $txt == *posthold-bed-verify* && $txt == *v=spf1* ]] || fail "shared TXT before removal"
+  # All record tables are test fixtures. The restored TOML may contain later sections.
+  out ph2 awk '/^\[/{drop=($0=="[[record]]")} !drop' /etc/posthold/posthold.toml | run ph2 tee /tmp/without-records >/dev/null
+  out ph2 cp /tmp/without-records /etc/posthold/posthold.toml
+  if report=$(out ph2 posthold check); then fail "check missed pending withdrawal"; fi
+  grep -q '^FAIL dns: .*custom record awaiting removal' <<<"$report" || fail "expected a pending withdrawal"
+  out ph2 posthold apply || fail "withdraw restored TXT"
+  txt=$(out ph2 knotc zone-read example.test example.test. TXT)
+  [[ $txt != *posthold-bed-verify* && $txt == *v=spf1* ]] || fail "shared TXT after removal"
+  out ph2 knotc zone-read example.test external.example.test. TXT | grep -Eq '[[:space:]]900[[:space:]]+TXT.*external' || fail "pre-existing value or TTL changed"
+  out ph2 posthold check || fail "check after removing restored TXT"
 
   # Last: it adds a domain fakenet doesn't delegate.
   say "ph2: migrate from Mail-in-a-Box"
