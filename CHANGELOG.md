@@ -13,6 +13,9 @@ request renames that section to the new version.
 
 ### Changed
 
+- Install is shorter and ends with what to do next: the panel's address and sign-in, the backup password to store, the registrar's records and the DS record. apt's output shows only if it fails, and the closing check prints a count and only what needs you.
+- Install lists the reverse DNS each address needs from your hosting provider beside the registrar's records, and says whether it is already set.
+- The backup password is printed once, at the end of install, instead of in the middle of its output.
 - HTTP backup endpoints must use private, loopback or shared IPv4 addresses. Tailscale addresses still work. Switch other HTTP endpoints, including link-local addresses, to HTTPS before upgrading.
 - After a panel change is saved, a failed apply leaves the requested settings in place. Correct the error and run `posthold apply` again.
 - Configuration now rejects duplicate domains, unknown record fields and conflicting TTLs in one DNS record set.

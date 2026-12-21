@@ -102,16 +102,15 @@ impl BackupSecrets {
 }
 
 /// Creates the repository password on first use (install, or the first
-/// `apply` after an upgrade) and prints it once.
-pub fn ensure_secrets() -> Result<()> {
+/// `apply` after an upgrade). `true` when it did. Install shows the password
+/// at its end, beside the other things to keep; nothing else prints it.
+pub fn ensure_secrets() -> Result<bool> {
     if Path::new(paths::BACKUP_SECRETS).exists() {
-        return Ok(());
+        return Ok(false);
     }
     let secrets = BackupSecrets { password: system::random_password()?, access_key_id: None, secret_access_key: None };
     secrets.save()?;
-    println!("backup: repository password created (also in {}):\n\n    {}\n", paths::BACKUP_SECRETS, secrets.password);
-    println!("Store it outside this server: a restore onto a new server needs it.\n");
-    Ok(())
+    Ok(true)
 }
 
 /// Where a repository is.
@@ -330,7 +329,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     }
     let at = crate::panel::now();
     let mut copies = Vec::new();
-    let result = ensure_secrets().and_then(|()| BackupSecrets::load()).and_then(|secrets| {
+    let result = ensure_secrets().and_then(|_| BackupSecrets::load()).and_then(|secrets| {
         stage(cfg)?;
         // Both copies are attempted; either failing fails the run.
         let local = cfg.backup.local.then(|| {

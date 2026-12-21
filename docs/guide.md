@@ -82,12 +82,13 @@ nothing.
 2. Asks: hostname, primary domain, admin email, public IPv4 (a private,
    shared or reserved address is refused), and public IPv6 (the one this
    server has, if any, is the default; `none` for IPv4 only; see IPv6).
-   Reports a missing or wrong PTR record for each address.
    Prints the glue records and nameservers to set at the registrar right away,
-   and waits for Enter: delegating later leaves the registrar's placeholder
-   records in resolver caches, which delays DKIM and Let's Encrypt.
+   and the reverse DNS (PTR) each address needs from the hosting provider,
+   with whether it is already set. Then waits for Enter: delegating later
+   leaves the registrar's placeholder records in resolver caches, which
+   delays DKIM and Let's Encrypt.
 3. Copies itself to `/usr/local/bin/posthold`, then installs Debian packages:
-   knot, nftables, unattended-upgrades.
+   knot, nftables, unattended-upgrades. apt's output shows only if it fails.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
 5. Downloads Stalwart 1.3.1 and verifies its pinned SHA-256.
 6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports)
@@ -115,9 +116,12 @@ nothing.
     orders the websites' certificates, installs nginx, writes
     `/etc/nginx/nginx.conf`, and starts nginx, the panel and the hourly
     renewal timer (see Websites).
-11. Repeats the delegation steps, prints the DS record with when to add it
-    (24 to 48 hours after the nameserver change), waits up to a minute for a
-    DKIM key to become active, and runs `check`.
+11. Waits up to a minute for a DKIM key to become active, takes the first
+    backup, and runs `check`, printing a count and only what needs you
+    (`posthold check` prints every line).
+12. Ends with the next steps: the panel's address and how to sign in, the
+    backup password to store, the delegation again, and the DS record with
+    when to add it (24 to 48 hours after the nameserver change).
 
 Every step is idempotent: a failed install can be run again.
 
@@ -381,8 +385,8 @@ Each repository keeps 7 daily, 4 weekly and 12 monthly snapshots. `check`
 fails when either one's newest snapshot is older than 26 hours, and warns
 while there is no off-site copy.
 
-Install creates the repository password, prints it once, and takes the first
-backup. **Store the password outside this server**: without it the backups
+Install creates the repository password, takes the first backup, and prints
+the password once, among its next steps at the end. **Store the password outside this server**: without it the backups
 cannot be read. It stays in `/etc/posthold/backup.toml` (root only).
 
 The local copy is on the same disk as the mail: it helps when data is lost or
