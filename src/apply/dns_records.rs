@@ -48,14 +48,18 @@ impl Rrset {
 /// The RRsets Stalwart publishes in each zone: each hosted domain's computed
 /// zone file, which lists every type, narrowed to the domain's
 /// `publishRecords` and to names inside the domain, and gathered by the zone
-/// that serves the domain. The one place that reads it. An error unless every
-/// hosted domain's file was read whole: what this leaves out, `apply` removes.
+/// that serves the domain. The one place that reads it. A domain Stalwart
+/// does not hold yet is left out: it has published nothing, the mail part of
+/// `apply` creates it and `check` reports it. Otherwise an error unless the
+/// domain's file was read whole: what this leaves out, `apply` removes.
 pub fn stalwart_intended(cfg: &Config, s: &Stalwart) -> Result<Vec<(Fqdn, Vec<Rrset>)>> {
     let files = s.zone_files()?;
     let domains = s.get::<Domain>()?;
     let mut zones: Vec<(Fqdn, Vec<Rrset>)> = cfg.zones().map(|z| (z.clone(), Vec::new())).collect();
     for name in &cfg.domains {
-        let domain = domains.iter().find(|d| d.value.name == name.as_str()).ok_or_else(|| format!("Stalwart has no domain {name}"))?;
+        let Some(domain) = domains.iter().find(|d| d.value.name == name.as_str()) else {
+            continue;
+        };
         let file = files.get(name).filter(|text| !text.trim().is_empty()).ok_or_else(|| format!("Stalwart lists no records for {name}"))?;
         let sets = domain_rrsets(name, file, |t| match &domain.value.dns_management {
             DnsManagement::Automatic(p) => p.publish_records.contains(t),
@@ -119,11 +123,22 @@ fn merged(sets: Vec<Rrset>) -> Vec<Rrset> {
     out.into_values().collect()
 }
 
+/// A domain whose records Knot does not serve as Stalwart intends: its zone,
+/// the record types to publish again, and the RRsets that differ.
+struct Repair<'a> {
+    zone: &'a Fqdn,
+    kinds: Vec<DnsRecordType>,
+    keys: Vec<&'a RrsetKey>,
+}
+
 /// Compare the complete observations before making any change. An
-/// interrupted publication is observed again on the next run.
+/// interrupted publication is observed again on the next run. A change is
+/// reported only when the publication changed what Knot serves: a
+/// difference Stalwart leaves in place is `check`'s to report, so a second
+/// `apply` stays quiet.
 fn repair_mail(cfg: &Config, s: &Stalwart, intended: &[(Fqdn, Vec<Rrset>)], report: &mut ApplyReport) -> Result<()> {
     let custom = records::ownership(cfg)?.keys;
-    let mut repairs: BTreeMap<Fqdn, Vec<DnsRecordType>> = BTreeMap::new();
+    let mut repairs: BTreeMap<Fqdn, Repair> = BTreeMap::new();
     let mut stale = Vec::new();
     for (zone, sets) in intended {
         let served = Knot.observe(zone)?;
@@ -132,10 +147,11 @@ fn repair_mail(cfg: &Config, s: &Stalwart, intended: &[(Fqdn, Vec<Rrset>)], repo
             if let Some((domain, kind)) = &set.publisher
                 && (set.missing(rr).is_some() || !set.extra(rr, &records::custom_values(cfg, &set.key)).is_empty())
             {
-                let updates = repairs.entry(domain.clone()).or_default();
-                if !updates.contains(kind) {
-                    updates.push(*kind);
+                let repair = repairs.entry(domain.clone()).or_insert_with(|| Repair { zone, kinds: Vec::new(), keys: Vec::new() });
+                if !repair.kinds.contains(kind) {
+                    repair.kinds.push(*kind);
                 }
+                repair.keys.push(&set.key);
             }
         }
         let actions = stale_srv_in(cfg, &served, sets, &custom)
@@ -147,10 +163,16 @@ fn repair_mail(cfg: &Config, s: &Stalwart, intended: &[(Fqdn, Vec<Rrset>)], repo
     }
     if !repairs.is_empty() {
         let domains = s.get::<Domain>()?;
-        for (domain, kinds) in repairs {
+        for (domain, repair) in repairs {
             let d = domains.iter().find(|o| o.value.name == domain.as_str()).ok_or_else(|| format!("missing domain {domain}"))?;
-            s.publish(d.id, kinds)?;
-            report.changed(Component::Stalwart, format!("requested DNS publication for {domain}"));
+            let before = Knot.observe(repair.zone)?;
+            s.publish(d.id, &domain, repair.kinds)?;
+            let after = Knot.observe(repair.zone)?;
+            let changed: Vec<String> =
+                repair.keys.iter().filter(|k| before.get(k).texts() != after.get(k).texts()).map(|k| k.to_string()).collect();
+            if !changed.is_empty() {
+                report.changed(Component::Stalwart, format!("published {} again", changed.join(", ")));
+            }
         }
     }
     for (zone, actions) in stale {
@@ -163,24 +185,33 @@ fn repair_mail(cfg: &Config, s: &Stalwart, intended: &[(Fqdn, Vec<Rrset>)], repo
     Ok(())
 }
 
-/// Only the POP services removed by Posthold are candidates for cleanup.
+/// Only the POP services removed by Posthold are candidates for cleanup:
+/// Stalwart's value, priority 0, weight 1 and the service's port, at any target.
 fn stale_srv_in<'a>(
     cfg: &'a Config,
     served: &'a Zone,
     intended: &'a [Rrset],
     custom: &'a BTreeSet<RrsetKey>,
 ) -> impl Iterator<Item = (&'a DnsName, Rdata)> {
-    served.keys().filter_map(|k| {
-        if k.kind != Kind::Srv || custom.contains(k) || intended.iter().any(|i| i.key == *k) {
-            return None;
-        }
-        let port = cfg.domains.iter().find_map(|d| {
-            [("_pop3s", 995), ("_pop3", 110)]
-                .into_iter()
-                .find_map(|(p, port)| (k.owner.as_str() == format!("{p}._tcp.{d}")).then_some(port))
-        })?;
-        let data = Rdata::Srv { priority: 0, weight: 1, port, target: cfg.hostname.clone() };
-        served.get(k).contains(&data.value()).then_some((&k.owner, data))
+    served.keys().flat_map(move |k| {
+        let pop = (k.kind == Kind::Srv && !custom.contains(k) && !intended.iter().any(|i| i.key == *k))
+            .then(|| {
+                cfg.domains.iter().find_map(|d| {
+                    [("_pop3s", 995), ("_pop3", 110)]
+                        .into_iter()
+                        .find_map(|(p, port)| (k.owner.as_str() == format!("{p}._tcp.{d}")).then_some(port))
+                })
+            })
+            .flatten();
+        // Stalwart's value at any target: it may name a hostname from before a change.
+        let values = served.get(k).values().filter_map(move |v| match v {
+            Value::Srv { priority: 0, weight: 1, port: p, target } if Some(*p) == pop => {
+                let target = Fqdn::try_from(target.as_str().to_string()).ok()?;
+                Some((&k.owner, Rdata::Srv { priority: 0, weight: 1, port: *p, target }))
+            }
+            _ => None,
+        });
+        values.collect::<Vec<_>>()
     })
 }
 
@@ -243,6 +274,7 @@ fn dns_checks(cfg: &Config, s: &Stalwart, intended: Option<&[(Fqdn, Vec<Rrset>)]
         }
     }
     if intended.is_some() {
+        stale.dedup();
         let note = if stale.is_empty() { String::new() } else { format!(" (stale: {})", stale.join(", ")) };
         r.check(stale.is_empty(), "dns", format!("no SRV records Stalwart no longer intends{note}"));
     }
@@ -567,14 +599,17 @@ www.notexample.com. IN TXT \"elsewhere\"\n";
         let served = Zone::parse(
             "_imaps._tcp.example.com. 300 SRV 0 1 993 mail.example.com.\n\
              _pop3s._tcp.example.com. 300 SRV 0 1 995 mail.example.com.\n\
-             _pop3._tcp.example.com. 300 SRV 0 1 110 other.example.com.\n\
+             _pop3._tcp.example.com. 300 SRV 0 1 110 old-host.example.com.\n\
+             _pop3._tcp.example.com. 300 SRV 10 5 110 legacy.example.com.\n\
              _sip._tcp.example.com. 300 SRV 0 1 5060 sip.example.com.\n\
              example.com. 300 TXT \"x\"",
         )
         .unwrap();
         let custom = BTreeSet::from([key("_sip._tcp.example.com", Kind::Srv)]);
         let cfg = Config::example();
-        let stale: Vec<&str> = stale_srv_in(&cfg, &served, &intended, &custom).map(|(name, _)| name.as_str()).collect();
-        assert_eq!(stale, ["_pop3s._tcp.example.com"]);
+        // Stalwart's form at any target, the old hostname's too; not another writer's value.
+        let stale: Vec<String> =
+            stale_srv_in(&cfg, &served, &intended, &custom).map(|(name, rdata)| format!("{name} {}", rdata.text())).collect();
+        assert_eq!(stale, ["_pop3._tcp.example.com 0 1 110 old-host.example.com.", "_pop3s._tcp.example.com 0 1 995 mail.example.com."]);
     }
 }

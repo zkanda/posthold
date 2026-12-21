@@ -203,6 +203,9 @@ test_all() {
   again=$(out ph1 posthold apply) || fail "apply: $again"
   [ "$again" = "apply: done" ] || fail "second apply printed more than 'apply: done':"$'\n'"$again"
 
+  say "ph1: validate"
+  out ph1 posthold validate | grep -q 'is valid' || fail "validate on ph1"
+
   say "ph1: check"
   out ph1 posthold check || fail "check on ph1"
 
@@ -254,14 +257,14 @@ RECORDS
   out ph1 knotc zone-commit example.test
   if report=$(out ph1 posthold check); then fail "check missed missing SPF"; fi
   grep -q '^FAIL dns:' <<<"$report" || fail "expected a DNS finding"
-  out ph1 posthold apply || fail "request SPF publication"
-  local published
-  for _ in {1..60}; do
-    published=$(out ph1 knotc zone-read example.test example.test. TXT)
-    [[ $published == *v=spf1* ]] && break
-    sleep 1
-  done
+  local repaired published
+  repaired=$(out ph1 posthold apply) || fail "SPF publication: $repaired"
+  # apply waits for Stalwart's task, so the SPF is back when it returns.
+  grep -q '^stalwart: published example.test TXT again' <<<"$repaired" || fail "apply did not report the SPF:"$'\n'"$repaired"
+  published=$(out ph1 knotc zone-read example.test example.test. TXT)
   [[ $published == *v=spf1* && $published == *posthold-bed-verify* ]] || fail "SPF or custom TXT missing"
+  repaired=$(out ph1 posthold apply) || fail "apply after the SPF: $repaired"
+  [ "$repaired" = "apply: done" ] || fail "apply after the SPF printed more than 'apply: done':"$'\n'"$repaired"
 
   say "ph1: finish a Knot reload interrupted after writing its configuration"
   printf '%s\n' '[{"reload":"knot.service"}]' | run ph1 tee /run/posthold-pending.json >/dev/null

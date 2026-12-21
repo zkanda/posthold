@@ -149,6 +149,7 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 | `posthold apply` | Reconciles the system with `posthold.toml` |
 | `posthold domain add example.org` | Planned: edits `posthold.toml`, then `apply` |
 | `posthold check` | Runs every status check and prints the report |
+| `posthold validate` | Reads `posthold.toml` and says whether this release accepts it; changes nothing |
 | `posthold backup` / `posthold restore` | Back up to this server and the bucket, or rebuild a fresh server from either |
 | `posthold upgrade` | Installs the newest Posthold release, backing up first, then runs its `apply` |
 | `posthold backup setup` | Adds the S3 bucket with object lock, then backs up |
@@ -165,8 +166,9 @@ Upgrades move the whole server from one release to the next. A Posthold release 
 1. It reads the newest version from the latest release's `version` file. If this binary is that version, it stops.
 2. It downloads the binary and its signature (`.sig`), and checks the signature against the release key compiled into it (`release::SIGNING_KEY`).
 3. It stages the binary beside `/usr/local/bin/posthold` and runs its `--version`, which must name the expected version.
-4. It takes a backup. If the backup fails, it stops.
-5. It renames the staged binary over the old one and runs the new binary's `apply`.
+4. It runs the staged binary's `validate`. A release can refuse settings an older one accepted; installed anyway, every command would then fail at the file, the nightly backup and report included. The operator corrects the file and upgrades again. Upgrades from 0.0.19 and older skip this step: their `upgrade` predates it, so the new `apply` reports the file's error instead.
+5. It takes a backup. If the backup fails, it stops.
+6. It renames the staged binary over the old one and runs the new binary's `apply`.
 
 Releases are the repository's GitHub releases: `releases/latest/download/version` holds the newest version, and `releases/download/v<version>/` the binary and its signature. The address lives in one place, `release.rs`. GitHub only delivers them: the signature, not the host, decides what a server installs, so moving them takes one release that changes the address. They were static files on posthold.org until 0.0.16; GitHub took them so that installs and upgrades don't depend on one mail server, and the manual upload went away. The workflow publishes a draft, so no release is the latest before its signature is attached.
 
@@ -269,7 +271,13 @@ configuration, Posthold forgets its custom history without editing that zone.
 `check` compares the generated mail values with Knot's answers. A
 verification TXT cannot satisfy an SPF claim. To repair missing or changed
 mail records, `apply` asks Stalwart to run a DNS management task for the
-affected domain and record types. Publication is asynchronous.
+affected domain and record types, and waits up to two minutes for the task
+to finish. It reports a change only when Knot then serves something
+different, so a value Stalwart leaves in place, such as a second SPF value
+beside its own, is `check`'s warning and a second `apply` stays quiet. A
+domain in `posthold.toml` that Stalwart does not hold yet has published
+nothing: its records are left out until the mail step creates it, rather than
+blocking record changes for every zone.
 
 Nameservers: `ns1` and `ns2` under the server hostname both point to the server, which meets the registrar requirement for two nameservers, as Mail-in-a-Box does. Both names are one machine, so when it is down every hosted domain stops resolving, and senders eventually bounce mail instead of queueing it. An external secondary is planned; see the next section.
 
@@ -323,7 +331,7 @@ The split of ownership is strict. Posthold owns the hostname, domains, DNS, cert
 
 A fresh Stalwart opens seven listeners: 25, 465, 993, 443, plus POP3 on 995, ManageSieve on 4190 and plain HTTP on 8080 on all interfaces. `posthold apply` removes POP3 and ManageSieve and moves HTTP to `127.0.0.1:8080`, then restarts Stalwart. In the prototype, a second `apply` made no changes.
 
-Stalwart builds SRV records and autoconfig from the `services` list in `x:SystemSettings`, not from its listeners, and that list includes POP3 and ManageSieve by default. `apply` removes both and restarts Stalwart, which reads the list at start. Stalwart rewrites the RRsets it generates but never deletes one it stopped generating, so `apply` removes the old POP SRV values only when the target, port, priority and weight match and no current writer claims the record. `check` reports both.
+Stalwart builds SRV records and autoconfig from the `services` list in `x:SystemSettings`, not from its listeners, and that list includes POP3 and ManageSieve by default. `apply` removes both and restarts Stalwart, which reads the list at start. Stalwart rewrites the RRsets it generates but never deletes one it stopped generating, so `apply` removes the old POP SRV values only when they have Stalwart's form (priority 0, weight 1, the service's port) and no current writer claims the record. The target may be any name: a hostname changed since keeps its old target there. `check` reports both.
 
 `check` also compares the rest of what `apply` sets in Stalwart's registry: the listeners (`listener_drift`), the MX routes' address families (`outbound`, compared by `outbound_changes` in `check_outbound`), the webmail `Application` (`webmail_drift`) and `DataRetention.backupTarget` (`own_backup`). Each comparison is the function `apply` decides with, so the two cannot disagree. `apply` does not create listeners, so a deleted one is reported without the `apply` fix. While `posthold-backup.service` runs, the backup target pointing at Posthold's staging is a `wait`, not a failure.
 

@@ -521,7 +521,7 @@ fn stalwart_backup() -> Result<()> {
     s.set_backup_target(Some(paths::STAGED_STALWART))?;
     let result = (|| {
         let id = s.start_backup()?;
-        if let crate::stalwart::BackupOutcome::Failed(reason) = s.wait_for_backup(id)? {
+        if let crate::stalwart::TaskOutcome::Failed(reason) = s.wait_for_backup(id)? {
             let _ = s.destroy(id);
             return Err(format!("stalwart: the backup task failed: {reason}"));
         }

@@ -32,7 +32,7 @@ mod mailbox;
 pub use mailbox::*;
 mod tasks;
 
-pub use tasks::BackupOutcome;
+pub use tasks::TaskOutcome;
 
 /// A kind of registry object, bound to the name its `x:` methods carry.
 pub trait Object {

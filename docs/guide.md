@@ -22,6 +22,7 @@ posthold.org.
 posthold install              set up this server; asks five questions
 posthold apply                make the system match /etc/posthold/posthold.toml
 posthold check                report drift, DNS, delegation, reachability and disk
+posthold validate             check posthold.toml after editing it; changes nothing
 posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
 posthold backup setup         add an off-site copy in an S3 bucket with object lock
 posthold backup               back up now (the nightly timer runs this)

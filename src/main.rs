@@ -43,6 +43,7 @@ usage: posthold <command>
   install              set up this server; asks five questions
   apply                make the system match /etc/posthold/posthold.toml
   check                report drift, DNS and firewall status
+  validate             check /etc/posthold/posthold.toml; changes nothing
   backup setup         choose the S3 bucket; turns on nightly backups
   backup               take a backup now
   restore              rebuild a fresh server from its backup
@@ -63,6 +64,7 @@ enum Command<'a> {
     Install,
     Apply,
     Check,
+    Validate,
     Backup,
     BackupSetup,
     Restore,
@@ -82,6 +84,7 @@ impl<'a> Command<'a> {
             ["install"] => Self::Install,
             ["apply"] => Self::Apply,
             ["check"] => Self::Check,
+            ["validate"] => Self::Validate,
             ["backup"] => Self::Backup,
             ["backup", "setup"] => Self::BackupSetup,
             ["restore"] => Self::Restore,
@@ -108,7 +111,7 @@ impl<'a> Command<'a> {
             | Self::Upgrade
             | Self::Migrate(_) => true,
             // Queue takes the lock per edit, and waits for services that take their own lock.
-            Self::Queue | Self::Check | Self::Panel | Self::Report | Self::Help | Self::Version => false,
+            Self::Queue | Self::Check | Self::Validate | Self::Panel | Self::Report | Self::Help | Self::Version => false,
         }
     }
 
@@ -118,6 +121,7 @@ impl<'a> Command<'a> {
             Self::Install => install::install(),
             Self::Apply => apply::apply(&Config::load()?),
             Self::Check => apply::check(&Config::load()?),
+            Self::Validate => Config::load().map(|_| println!("validate: {} is valid", paths::CONFIG)),
             Self::Backup => backup::run(&Config::load()?),
             Self::BackupSetup => backup::setup(&Config::load()?),
             Self::Restore => backup::restore(),

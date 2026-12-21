@@ -39,14 +39,18 @@ impl Stalwart {
         }
         Ok(files)
     }
-    /// Request only the families that differ. Stalwart retains ownership
-    /// and preserves unrelated TXT values when publishing via RFC 2136.
-    pub fn publish(&self, domain: Id<Domain>, families: Vec<DnsRecordType>) -> Result<()> {
-        self.create(&Task::DnsManagement(TaskDnsManagement {
+    /// Request only the families that differ, and wait until Stalwart has
+    /// sent them. Stalwart retains ownership and preserves unrelated TXT
+    /// values when publishing via RFC 2136.
+    pub fn publish(&self, domain: Id<Domain>, name: &Fqdn, families: Vec<DnsRecordType>) -> Result<()> {
+        let id = self.create(&Task::DnsManagement(TaskDnsManagement {
             domain_id: domain.raw(),
             update_records: Map::new(families),
             ..Default::default()
-        }))
-        .map(|_| ())
+        }))?;
+        match self.wait_for_task(id, &format!("Stalwart's DNS publication for {name}"), 120)? {
+            TaskOutcome::Finished => Ok(()),
+            TaskOutcome::Failed(reason) => Err(format!("Stalwart's DNS publication for {name} failed: {reason}")),
+        }
     }
 }

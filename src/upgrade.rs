@@ -2,7 +2,8 @@
 //! own `apply` bring the server, Stalwart included, to what it pins.
 //!
 //! Nothing changes until the download carries a valid signature from the
-//! release key, reports the expected version, and a backup has been taken.
+//! release key, reports the expected version, accepts the current
+//! `posthold.toml`, and a backup has been taken.
 
 use crate::{backup, config::Config, install, paths, release, sshsig, system};
 use std::{fmt, os::unix::process::CommandExt, process::Command};
@@ -70,6 +71,16 @@ pub fn run(cfg: &Config) -> Result<()> {
         .and_then(|out| match reported_version(&out) {
             Some(v) if v == latest => Ok(()),
             _ => Err(format!("the downloaded posthold reports {:?}, not {latest}; nothing changed", out.trim())),
+        })
+        // A release may refuse settings an older one accepted: then every
+        // command after the swap would fail, the nightly backup included.
+        .and_then(|()| {
+            system::run(&staged, &["validate"]).map(|_| ()).map_err(|e| {
+                format!(
+                    "posthold {latest} does not accept {}: {e}\nnothing changed; correct the file, then run `posthold upgrade` again",
+                    paths::CONFIG
+                )
+            })
         });
     if let Err(e) = checked {
         system::remove_file(&staged)?;
