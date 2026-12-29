@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.22] - 2026-12-29
+
 ### Changed
 
 - Stalwart 1.4.0, with the security fixes of 1.3.2 and 1.4.0. Among them: the TLS handshake signature is checked on DANE deliveries, OAuth clients that register themselves can no longer get full access through the device sign-in, and one message can no longer use up the server's memory through a Sieve script. `apply` restarts Stalwart once. Stalwart's new public calendar links need permissions that its upgrade doesn't add to existing servers; see its [release notes](https://github.com/stalwartlabs/stalwart/releases/tag/v1.4.0).
@@ -250,7 +252,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.21...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.22...HEAD
+[0.0.22]: https://github.com/zkanda/posthold/compare/v0.0.21...v0.0.22
 [0.0.21]: https://github.com/zkanda/posthold/compare/v0.0.20...v0.0.21
 [0.0.20]: https://github.com/zkanda/posthold/compare/v0.0.19...v0.0.20
 [0.0.19]: https://github.com/zkanda/posthold/compare/v0.0.18...v0.0.19
