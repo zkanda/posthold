@@ -170,20 +170,29 @@ mod tests {
     fn names_a_record_points_here() {
         let c = cfg("mail.example.org", &["example.org", "sub.example.org"]).with(|f| {
             let here = f.ipv4;
+            let alias = |name: &str, to: &str| toml::from_str(&format!("name = \"{name}\"\ntype = \"CNAME\"\nvalue = \"{to}\"")).unwrap();
             let add = |name: &str, ip: String| toml::from_str(&format!("name = \"{name}\"\ntype = \"A\"\nvalue = \"{ip}\"")).unwrap();
             f.records = vec![
                 add("box.example.org", here.to_string()),
                 add("box.sub.example.org", here.to_string()),
                 add("home.example.org", "203.0.113.24".into()),
                 add("*.example.org", here.to_string()),
-                toml::from_str("name = \"alias.example.org\"\ntype = \"CNAME\"\nvalue = \"mail.example.org\"").unwrap(),
+                alias("alias.example.org", "mail.example.org"),
+                alias("second.example.org", "box.example.org"),
+                alias("apex.example.org", "example.org"),
+                alias("away.example.org", "home.example.org"),
+                alias("loop.example.org", "loop.example.org"),
             ];
         });
         let r = routes(&c);
         assert_eq!(r.route(Some("box.example.org")), Some(&Route::OldName(name("example.org"))));
         assert_eq!(r.route(Some("box.sub.example.org")), Some(&Route::OldName(name("sub.example.org"))));
         assert_eq!(r.route(Some("alias.example.org")), Some(&Route::OldName(name("example.org"))));
-        assert_eq!(r.route(Some("home.example.org")), None);
+        assert_eq!(r.route(Some("second.example.org")), Some(&Route::OldName(name("example.org"))));
+        assert_eq!(r.route(Some("apex.example.org")), Some(&Route::OldName(name("example.org"))));
+        for refused in ["away.example.org", "loop.example.org", "home.example.org"] {
+            assert_eq!(r.route(Some(refused)), None, "{refused}");
+        }
         assert_eq!(r.route(Some("other.example.org")), None);
         // On the domain's certificate, but its address is the record's to publish.
         assert!(r.certs().iter().any(|p| p.names.contains(&name("box.example.org"))));

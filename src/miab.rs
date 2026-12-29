@@ -382,6 +382,12 @@ fn keep_old_name(cfg: &Config, root: &Path, report: &mut Report) {
         Ok(OldName::Here) => {
             if cfg.domains.contains(&old) && old != *host {
                 println!("{old}: a hosted domain with its own website now, so webmail is at https://{host}/webmail/ only");
+                // The policy is public: it doesn't list the domains hosted here.
+                if cfg.zones().any(|z| *z == old) {
+                    problem(format!(
+                        "{old}: strict senders, such as Gmail, that still know it as the mail server wait until they learn {host}, within a day or so"
+                    ));
+                }
             }
         }
         Ok(OldName::Conflict(record)) => problem(format!(

@@ -10,7 +10,7 @@
 
 use crate::{
     changes::{ApplyReport, Component},
-    config::{Config, ConfigFile, Fqdn, RecordName, TxtValue},
+    config::{Config, ConfigFile, Fqdn, HostLabel, RecordName, TxtValue},
     knot::{Action, Kind, Knot, Rdata, Retime, RrsetKey, STALWART_TTL, Ttl, Value, Zone},
     paths, system,
 };
@@ -82,12 +82,25 @@ fn is_default_ttl(t: &CustomTtl) -> bool {
 }
 
 impl DnsRecord {
-    /// Whether it leads to this very server: one of its addresses, or an alias of its hostname.
+    /// Whether it leads to this very server: one of its addresses, or an alias
+    /// of a name that does.
     pub fn points_at(&self, cfg: &ConfigFile) -> bool {
+        // An alias of an alias is followed a few steps, so a loop ends.
+        self.leads_to(cfg, 8)
+    }
+
+    fn leads_to(&self, cfg: &ConfigFile, steps: u8) -> bool {
         match self.data {
             RecordData::A { value } => value == cfg.ipv4.addr(),
             RecordData::Aaaa { value } => cfg.ipv6.is_some_and(|ip| ip.addr() == value),
-            RecordData::Cname { ref value } => *value == cfg.hostname,
+            RecordData::Cname { ref value } => {
+                *value == cfg.hostname
+                    || cfg
+                        .domains
+                        .iter()
+                        .any(|d| d == value || HostLabel::MAIL.iter().chain([&HostLabel::WWW]).any(|l| d.child(*l) == *value))
+                    || steps > 0 && cfg.records.iter().any(|r| r.name.as_str() == value.as_str() && r.leads_to(cfg, steps - 1))
+            }
             _ => false,
         }
     }

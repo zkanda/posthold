@@ -91,7 +91,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 want "a name that is gone" "$gone" 000
 curl -sk --resolve box.elsewhere.example:443:127.0.0.1 https://box.elsewhere.example/cloud/remote.php/carddav/ && fail "a name from elsewhere was answered"
-want "a website's /cloud" "$(curl -sk -o /dev/null -w '%{http_code}' --resolve example.test:443:127.0.0.1 https://example.test/cloud/remote.php/carddav/)" 503
+want "a website's /cloud" "$(curl -sk -X PROPFIND -o /dev/null -w '%{http_code}' --resolve example.test:443:127.0.0.1 https://example.test/cloud/remote.php/carddav/)" 503
 grep -ah 'security.scan-ban' /var/log/stalwart/* && fail "a refused name's requests reached Stalwart"
 echo | openssl s_client -connect 127.0.0.1:443 -noservername 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q 'example.test' || fail "no certificate without a name"
 

@@ -222,15 +222,13 @@ impl NginxConf {
                              # No symlinks at all, so none leads out of the site.\n        \
                              disable_symlinks on;\n        \
                              add_header X-Content-Type-Options nosniff always;\n        \
+                             # The domain may have been a Mail-in-a-Box server's own name: see its old name below.\n        \
+                             # Before the method check: devices send PROPFIND and POST.\n        \
+                             if ($uri ~ ^/(cloud/remote\\.php|Microsoft-Server-ActiveSync)) {{\n            \
+                                 return 503;\n        \
+                             }}\n        \
                              if ($request_method !~ ^(GET|HEAD)$) {{\n            \
                                  return 405;\n        \
-                             }}\n        \
-                             # The domain may have been a Mail-in-a-Box server's own name: see its old name below.\n        \
-                             location ^~ /cloud/remote.php {{\n            \
-                                 return 503;\n        \
-                             }}\n        \
-                             location ^~ /Microsoft-Server-ActiveSync {{\n            \
-                                 return 503;\n        \
                              }}\n        \
                              # Dotfiles and dot-folders, such as .git and .env.\n        \
                              location ~ /\\. {{\n            \
@@ -384,6 +382,8 @@ mod tests {
         ] {
             assert!(site.contains(&want), "{want} missing from {site:#?}");
         }
+        let at = |line: &str| site.iter().position(|l| l.starts_with(line)).unwrap();
+        assert!(at("if ($uri ~ ^/(cloud/remote\\.php|") < at("if ($request_method"));
         assert!(site.iter().any(|l| l.starts_with("return 200 \"<!DOCTYPE html>") && l.contains("<h1>example.org</h1>")));
         // The page sits in a double-quoted string: no quote or `$` of its own.
         let page = super::placeholder_page(&Fqdn::try_from("example.org".to_string()).unwrap());
