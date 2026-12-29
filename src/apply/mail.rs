@@ -884,11 +884,16 @@ impl Encryption {
         // Resolvers can hold an old MX record for a day after a move. A sender
         // that has it delivers only if the policy names that server too.
         // It may be a hosted domain itself, such as box.example.org beside
-        // example.org. A name without a certificate would promise too much.
+        // example.org. A name no certificate will cover is left out. This does
+        // not wait for the certificate: with it, the policy can be read at once.
         let old_names = web::routes(cfg).iter().filter(|(_, r)| matches!(r, web::Route::OldName(_))).map(|(n, _)| n);
         let below = cfg.domains.iter().filter(|d| !cfg.zones().any(|z| z == *d));
-        let covered = |n: &&Fqdn| valid.iter().any(|c| c.names.iter().any(|name| covers(name, n)));
-        let mut old = old_names.chain(below).filter(covered).map(|n| n.to_string()).filter(|n| !exchangers.contains(n)).peekable();
+        let mut old = old_names
+            .chain(below)
+            .filter(|n| cfg.mail_certificate_covers(n))
+            .map(|n| n.to_string())
+            .filter(|n| !exchangers.contains(n))
+            .peekable();
         let own_only = old.peek().is_none();
         let served = StsPolicy { mode, mx: exchangers.iter().cloned().chain(old).collect() };
         // With none, the list stays empty and Stalwart fills in its own names.
@@ -1382,9 +1387,7 @@ mod tests {
         // An old name is in the policy as long as a record points it here.
         let old = Fqdn::try_from("box.example.com".to_string()).unwrap();
         let moved = config().with(|f| f.records = crate::records::DnsRecord::pointing_here(&config(), &old).unwrap());
-        let wildcard = cert("b", &["*.example.com", "example.com"], 200);
-        let compare =
-            |cfg: &Config, policies| Encryption::compare(cfg, &[], std::slice::from_ref(&wildcard), None, &own, policies, 100).policy;
+        let compare = |cfg: &Config, policies| Encryption::compare(cfg, &[], &[], None, &own, policies, 100).policy;
         let named = |cfg: &Config| compare(cfg, policies(Enforce, Enforce)).map(|p| p.mx.into_iter().collect::<Vec<_>>());
         let both = StsPolicy { mode: Enforce, mx: [config().hostname.to_string(), old.to_string()].into() };
         assert_eq!(compare(&moved, policies(Enforce, Enforce)), Some(both.clone()));

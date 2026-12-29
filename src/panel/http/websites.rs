@@ -174,7 +174,7 @@ impl WebsitesPage {
         let sites = routes
             .certs()
             .into_iter()
-            .filter(|plan| routes.route(Some(plan.domain.as_str())) == &Route::Site(plan.domain.clone()))
+            .filter(|plan| routes.route(Some(plan.domain.as_str())) == Some(&Route::Site(plan.domain.clone())))
             .map(|plan| {
                 let folder = www.join(plan.domain.as_str());
                 let also = plan
@@ -183,8 +183,8 @@ impl WebsitesPage {
                     .filter(|n| **n != plan.domain)
                     .map(|n| {
                         let what = match routes.route(Some(n.as_str())) {
-                            Route::RedirectToApex(_) => "Redirects here",
-                            Route::Panel(_) => "This panel",
+                            Some(Route::RedirectToApex(_)) => "Redirects here",
+                            Some(Route::Panel(_)) => "This panel",
                             _ => "Website",
                         };
                         (n.clone(), what)

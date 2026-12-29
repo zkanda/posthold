@@ -14,7 +14,8 @@ request renames that section to the new version.
 
 ### Changed
 
-- A name that one of your address records points at this server is now answered by nginx: webmail moves to the hostname, and devices that still sync with Mail-in-a-Box there are turned away. Before, one such request made Stalwart block their address.
+- A name that one of your A, AAAA or CNAME records points at this server is now answered by nginx: webmail moves to the hostname, and devices that still sync with Mail-in-a-Box there are turned away. Before, one such request made Stalwart block their address.
+- Port 443 refuses names Posthold doesn't know, such as those of a wildcard record or another DNS host. They used to reach Stalwart. Give a name you use its own `[[record]]`.
 
 ### Fixed
 

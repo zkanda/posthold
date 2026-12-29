@@ -549,7 +549,11 @@ At the old name:
 - **Contacts and calendars** stop syncing until they are set up again. Nothing
   is deleted from the devices by this server.
 
-Any name an address `[[record]]` points at this server is answered this way.
+Any name an A, AAAA or CNAME `[[record]]` points at this server is answered
+this way. Port 443 refuses every other name it doesn't know.
+
+If the old name is itself one of your mail domains, it has a website here
+instead, and webmail is only at the hostname.
 
 ### Contacts and calendars
 

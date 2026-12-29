@@ -81,6 +81,20 @@ applied=$(posthold apply) || fail "apply without the old name: $applied"
 want "MTA-STS policy after" "$(policy)" "enforce mail.example.test"
 [ "$(dig +short TXT _mta-sts.example.test @127.0.0.1)" != "$moved_id" ] || fail "the policy changed and its id did not"
 
+# Gone, or never known here: refused before Stalwart sees it, so nobody is blocked. No name at all still reaches it.
+# nginx finishes a reload just after apply returns; until then its old rules answer.
+gone=
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  gone=$(old /cloud/remote.php/carddav/ '%{http_code}')
+  [ "$gone" = 000 ] && break
+  sleep 0.5
+done
+want "a name that is gone" "$gone" 000
+curl -sk --resolve box.elsewhere.example:443:127.0.0.1 https://box.elsewhere.example/cloud/remote.php/carddav/ && fail "a name from elsewhere was answered"
+want "a website's /cloud" "$(curl -sk -o /dev/null -w '%{http_code}' --resolve example.test:443:127.0.0.1 https://example.test/cloud/remote.php/carddav/)" 503
+grep -ah 'security.scan-ban' /var/log/stalwart/* && fail "a refused name's requests reached Stalwart"
+echo | openssl s_client -connect 127.0.0.1:443 -noservername 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q 'example.test' || fail "no certificate without a name"
+
 # The same request at the hostname blocks the address it comes from; `unblock` lifts it at once.
 here=$(dig +short A mail.example.test @127.0.0.1)
 mail() { curl -sk -o /dev/null -w '%{http_code}' --interface "$here" --resolve "mail.example.test:443:$here" "https://mail.example.test$1"; }

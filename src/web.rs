@@ -19,7 +19,7 @@ pub enum Route {
     /// `admin.<primary domain>`: the Posthold panel. Its certificate is the
     /// primary domain's.
     Panel(Fqdn),
-    /// A name an address `[[record]]` points at this server, such as the name
+    /// A name an A, AAAA or CNAME `[[record]]` points at this server, such as the name
     /// a server had before a move, with the hosted domain that covers it.
     /// Webmail and discovery are redirected to the hostname; nothing else
     /// reaches Stalwart, which would block devices that still ask for what
@@ -44,7 +44,10 @@ pub struct CertPlan {
     pub names: Vec<Fqdn>,
 }
 
-/// Every hostname with its route. A name not listed, or no name at all, goes to Stalwart.
+/// Every hostname with its route. No name at all goes to Stalwart, for mail
+/// clients that send none. A name not listed is refused: devices ask an old
+/// server's names for paths Stalwart blocks an address for, and a name can
+/// lead here before `apply` knows it, after it is gone, or from another's DNS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routes(BTreeMap<Fqdn, Route>);
 
@@ -81,7 +84,7 @@ pub(crate) fn compile(cfg: &crate::config::ConfigFile, primary: &Fqdn) -> Routes
         m.entry(panel).or_insert_with(|| Route::Panel(primary.clone()));
     }
     for r in cfg.records.iter().filter(|r| r.points_at(cfg)) {
-        // A wildcard is no single name; it stays with the unknown ones.
+        // A wildcard is no single name; what it covers is refused.
         let Ok(name) = Fqdn::try_from(r.name.to_string()) else { continue };
         let covering = cfg.domains.iter().filter(|d| name.is_in(d)).max_by_key(|d| d.as_str().len());
         if let Some(domain) = covering {
@@ -92,9 +95,12 @@ pub(crate) fn compile(cfg: &crate::config::ConfigFile, primary: &Fqdn) -> Routes
 }
 
 impl Routes {
-    /// The route for a TLS server name as the client sent it.
-    pub fn route(&self, sni: Option<&str>) -> &Route {
-        sni.and_then(|s| Fqdn::try_from(s.to_string()).ok()).and_then(|n| self.0.get(&n)).unwrap_or(&STALWART)
+    /// The route for a TLS server name as the client sent it; `None` refuses it.
+    pub fn route(&self, sni: Option<&str>) -> Option<&Route> {
+        match sni {
+            None => Some(&STALWART),
+            Some(name) => self.0.get(&Fqdn::try_from(name.to_string()).ok()?),
+        }
     }
 
     /// Every name and its route, in name order.
@@ -142,20 +148,15 @@ mod tests {
     fn sites_redirects_and_stalwart() {
         let c = cfg("mail.example.org", &["example.org", "example.net"]);
         let r = routes(&c);
-        assert_eq!(r.route(Some("example.org")), &Route::Site(name("example.org")));
-        assert_eq!(r.route(Some("WWW.Example.Net.")), &Route::RedirectToApex(name("example.net")));
-        for stalwart in [
-            Some("mail.example.org"),
-            Some("mta-sts.example.net"),
-            Some("autoconfig.example.org"),
-            Some("unknown.example.org"),
-            Some("not a name"),
-            None,
-        ] {
-            assert_eq!(r.route(stalwart), &Route::Stalwart, "{stalwart:?}");
+        assert_eq!(r.route(Some("example.org")), Some(&Route::Site(name("example.org"))));
+        assert_eq!(r.route(Some("WWW.Example.Net.")), Some(&Route::RedirectToApex(name("example.net"))));
+        for stalwart in [Some("mail.example.org"), Some("mta-sts.example.net"), Some("autoconfig.example.org"), None] {
+            assert_eq!(r.route(stalwart), Some(&Route::Stalwart), "{stalwart:?}");
         }
-        assert_eq!(r.route(Some("admin.example.org")), &Route::Panel(name("example.org")));
-        assert_eq!(r.route(Some("admin.example.net")), &Route::Stalwart);
+        assert_eq!(r.route(Some("admin.example.org")), Some(&Route::Panel(name("example.org"))));
+        for refused in ["admin.example.net", "unknown.example.org", "not a name", "box.elsewhere.test"] {
+            assert_eq!(r.route(Some(refused)), None, "{refused}");
+        }
         assert_eq!(r.panel(), Some(&name("admin.example.org")));
         let names: Vec<String> = r.published_names().map(|n| n.to_string()).collect();
         assert_eq!(names, ["admin.example.org", "example.net", "example.org", "www.example.net", "www.example.org"]);
@@ -175,13 +176,15 @@ mod tests {
                 add("box.sub.example.org", here.to_string()),
                 add("home.example.org", "203.0.113.24".into()),
                 add("*.example.org", here.to_string()),
+                toml::from_str("name = \"alias.example.org\"\ntype = \"CNAME\"\nvalue = \"mail.example.org\"").unwrap(),
             ];
         });
         let r = routes(&c);
-        assert_eq!(r.route(Some("box.example.org")), &Route::OldName(name("example.org")));
-        assert_eq!(r.route(Some("box.sub.example.org")), &Route::OldName(name("sub.example.org")));
-        assert_eq!(r.route(Some("home.example.org")), &Route::Stalwart);
-        assert_eq!(r.route(Some("other.example.org")), &Route::Stalwart);
+        assert_eq!(r.route(Some("box.example.org")), Some(&Route::OldName(name("example.org"))));
+        assert_eq!(r.route(Some("box.sub.example.org")), Some(&Route::OldName(name("sub.example.org"))));
+        assert_eq!(r.route(Some("alias.example.org")), Some(&Route::OldName(name("example.org"))));
+        assert_eq!(r.route(Some("home.example.org")), None);
+        assert_eq!(r.route(Some("other.example.org")), None);
         // On the domain's certificate, but its address is the record's to publish.
         assert!(r.certs().iter().any(|p| p.names.contains(&name("box.example.org"))));
         assert!(!r.published_names().any(|n| n.as_str().starts_with("box.")));
@@ -193,14 +196,14 @@ mod tests {
         // The hostname is a hosted domain's apex: that domain has no website, and no www redirect to one.
         let c = cfg("example.org", &["example.org"]);
         let r = routes(&c);
-        assert_eq!(r.route(Some("example.org")), &Route::Stalwart);
-        assert_eq!(r.route(Some("www.example.org")), &Route::Stalwart);
+        assert_eq!(r.route(Some("example.org")), Some(&Route::Stalwart));
+        assert_eq!(r.route(Some("www.example.org")), None);
         // The panel still gets its own certificate, under the primary domain.
         assert_eq!(r.certs()[0].names, [name("admin.example.org")]);
         // A server named admin.<primary> keeps its name: no panel.
         let c = cfg("admin.example.org", &["example.org"]);
         let r = routes(&c);
-        assert_eq!(r.route(Some("admin.example.org")), &Route::Stalwart);
+        assert_eq!(r.route(Some("admin.example.org")), Some(&Route::Stalwart));
         assert_eq!(r.panel(), None);
         // A custom record at admin.<primary> keeps it too: the config stays valid.
         let c = cfg("mail.example.org", &["example.org"]);
@@ -208,13 +211,13 @@ mod tests {
             .with(|f| f.records.push(toml::from_str("name = \"Admin.example.org\"\ntype = \"CNAME\"\nvalue = \"x.example.net\"").unwrap()));
         let r = routes(&c);
         assert_eq!(r.panel(), None);
-        assert_eq!(r.route(Some("admin.example.org")), &Route::Stalwart);
+        assert_eq!(r.route(Some("admin.example.org")), None);
         assert!(crate::records::validate(&c).is_ok());
         // The hostname is www.<domain>: the apex keeps its website, www stays Stalwart's.
         let c = cfg("www.example.org", &["example.org"]);
         let r = routes(&c);
-        assert_eq!(r.route(Some("example.org")), &Route::Site(name("example.org")));
-        assert_eq!(r.route(Some("www.example.org")), &Route::Stalwart);
+        assert_eq!(r.route(Some("example.org")), Some(&Route::Site(name("example.org"))));
+        assert_eq!(r.route(Some("www.example.org")), Some(&Route::Stalwart));
         assert_eq!(r.certs()[0].names, [name("admin.example.org"), name("example.org")]);
     }
 }

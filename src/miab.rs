@@ -322,6 +322,10 @@ fn old_name(cfg: &Config, old: &Fqdn) -> Result<OldName> {
     let wanted = DnsRecord::pointing_here(cfg, old)?;
     let there: Vec<&DnsRecord> = cfg.records.iter().filter(|r| r.name.as_str() == old.as_str()).collect();
     let address = |r: &DnsRecord| matches!(r.data, RecordData::A { .. } | RecordData::Aaaa { .. } | RecordData::Cname { .. });
+    // An alias of the hostname needs no addresses, and can't have any beside it.
+    if there.iter().any(|r| matches!(r.data, RecordData::Cname { .. }) && r.points_at(cfg)) {
+        return Ok(OldName::Records(vec![]));
+    }
     if let Some(other) = there.iter().find(|r| address(r) && !r.points_at(cfg)) {
         return Ok(OldName::Conflict((*other).clone()));
     }
@@ -368,15 +372,18 @@ fn keep_old_name(cfg: &Config, root: &Path, report: &mut Report) {
                      Remove its [[record]] tables once nobody uses it; keep them for a week at least."
                 );
             }
-            // Stalwart's certificates cover a hosted domain and one label below it.
-            if !old.as_str().split_once('.').is_some_and(|(_, parent)| cfg.domains.iter().any(|d| d.as_str() == parent)) {
+            if !cfg.mail_certificate_covers(&old) {
                 problem(format!(
                     "{old}: no certificate here covers this name, so mail apps that use it show a warning, and strict senders wait until \
                      they learn the new name, within a day or so"
                 ));
             }
         }
-        Ok(OldName::Here) => {}
+        Ok(OldName::Here) => {
+            if cfg.domains.contains(&old) && old != *host {
+                println!("{old}: a hosted domain with its own website now, so webmail is at https://{host}/webmail/ only");
+            }
+        }
         Ok(OldName::Conflict(record)) => problem(format!(
             "{old}: posthold.toml has `{record}`, so mail sent to the old server's name doesn't arrive here. Point it at {} and run `posthold apply`",
             cfg.ipv4
@@ -1111,6 +1118,7 @@ mod tests {
             toml::from_str(&format!("name = \"box.example.org\"\ntype = \"{rtype}\"\nvalue = \"{value}\"")).unwrap()
         };
         assert_eq!(plan(&with(&[other("TXT", "hello")]), "box.example.org"), OldName::Records(records));
+        assert_eq!(plan(&with(&[other("CNAME", "mail.example.com")]), "box.example.org"), OldName::Records(vec![]));
         let away = other("A", "203.0.113.9");
         assert_eq!(plan(&with(std::slice::from_ref(&away)), "box.example.org"), OldName::Conflict(away));
     }

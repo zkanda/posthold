@@ -82,11 +82,12 @@ fn is_default_ttl(t: &CustomTtl) -> bool {
 }
 
 impl DnsRecord {
-    /// Whether it is an address record for this very server.
+    /// Whether it leads to this very server: one of its addresses, or an alias of its hostname.
     pub fn points_at(&self, cfg: &ConfigFile) -> bool {
         match self.data {
             RecordData::A { value } => value == cfg.ipv4.addr(),
             RecordData::Aaaa { value } => cfg.ipv6.is_some_and(|ip| ip.addr() == value),
+            RecordData::Cname { ref value } => *value == cfg.hostname,
             _ => false,
         }
     }

@@ -680,6 +680,13 @@ impl Config {
         self.zones().find(|z| name.is_in(z))
     }
 
+    /// Whether Stalwart's certificates cover `name`: each holds a hosted
+    /// domain and the names one label below it.
+    pub fn mail_certificate_covers(&self, name: &Fqdn) -> bool {
+        let below = |d: &Fqdn| name.as_str().split_once('.').is_some_and(|(_, parent)| parent == d.as_str());
+        self.domains.iter().any(|d| d == name || below(d))
+    }
+
     /// What `zone`'s registrar needs so resolvers ask this server: install
     /// prints it, and the panel shows it for a domain not delegated yet.
     pub fn delegation(&self, zone: &Fqdn) -> Delegation {
