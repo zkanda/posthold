@@ -20,6 +20,10 @@ pub const POSTHOLD_BIN: &str = "/usr/local/bin/posthold";
 /// Written by Stalwart's bootstrap; holds only the data store location.
 pub const STALWART_CONF: &str = "/etc/stalwart/config.json";
 pub const STALWART_DATA: &str = "/var/lib/stalwart/data/";
+/// Stalwart's `TMPDIR`: it unpacks its web apps here on every start and reads
+/// them for as long as it runs. Not `/tmp`, where systemd-tmpfiles deletes
+/// what nobody has used for 10 days.
+pub const STALWART_TMP: &str = "/var/lib/stalwart/tmp";
 pub const STALWART_LOGS: &str = "/var/log/stalwart/";
 /// Posthold reaches Stalwart only here; the listener is bound to loopback.
 pub fn stalwart_url() -> String {

@@ -609,6 +609,26 @@ fn check_outbound(cfg: &Config, o: &Observed, r: &mut Report) {
 
 const WEBMAIL_PREFIX: &str = "/webmail";
 
+/// A page Stalwart reads from the folder it unpacked the webmail into. The
+/// start page would not do: Stalwart keeps that one in memory.
+const WEBMAIL_PAGE: &str = "/webmail/en/index.html";
+
+/// Whether Stalwart can still read the webmail it unpacked. It unpacks just
+/// after it opens its ports, and until then answers 404: that gets 15 seconds.
+fn webmail_page(s: &Stalwart) -> Result<()> {
+    let mut tries = 15;
+    loop {
+        match s.page(WEBMAIL_PAGE)? {
+            200 => return Ok(()),
+            404 if tries > 0 => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            status => return Err(format!("{WEBMAIL_PAGE} answers {status}")),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum WebmailDrift {
     Missing,
@@ -634,7 +654,7 @@ fn apply_webmail(s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
     // A new copy of the same file: Stalwart loads it again only when told.
     let reload = install::webmail_bundle()?;
     let drift = webmail_drift(&s.get::<Application>()?);
-    if drift.is_none() && !reload {
+    if drift.is_none() && !reload && webmail_page(s).is_ok() {
         return Ok(());
     }
     // Owed from here until `webmail_loaded`, should this run stop in between.
@@ -661,7 +681,7 @@ fn apply_webmail(s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
     Ok(())
 }
 
-fn check_webmail(o: &Observed, r: &mut Report) {
+fn check_webmail(s: &Stalwart, o: &Observed, r: &mut Report) {
     let line = match webmail_drift(&o.apps) {
         Some(WebmailDrift::Missing) => Err(format!("no webmail at {WEBMAIL_PREFIX}")),
         Some(WebmailDrift::Off(_)) => Err(format!("webmail at {WEBMAIL_PREFIX} is turned off")),
@@ -674,11 +694,17 @@ fn check_webmail(o: &Observed, r: &mut Report) {
             None if std::path::Path::new(release::BULWARK_RELOAD).exists() => {
                 Err(format!("webmail at {WEBMAIL_PREFIX}: a new copy is saved but Stalwart has not loaded it"))
             }
-            None => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release, checked")),
+            None => match webmail_page(s) {
+                Ok(()) => Ok(format!("webmail at {WEBMAIL_PREFIX} is the pinned Bulwark release, checked")),
+                Err(e) => Err(format!("webmail: {e}")),
+            },
         },
     };
     r.check(line.is_ok(), "stalwart", line.unwrap_or_else(|e| e))
-        .help("The webmail is not as Posthold sets it", format!("Users may find no webmail at {WEBMAIL_PREFIX}, or an older one."))
+        .help(
+            "The webmail is not as Posthold sets it",
+            format!("Users may find no webmail at {WEBMAIL_PREFIX}, an older one, or one that does not load."),
+        )
         .fix(Fix::run("posthold apply"));
 }
 
@@ -999,7 +1025,7 @@ pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
         .help("Stalwart advertises services that are not served", "Mail clients that set themselves up may pick one and fail to connect.")
         .fix(Fix::run("posthold apply"));
     check_listeners(&o, r);
-    check_webmail(&o, r);
+    check_webmail(s, &o, r);
     check_backup_target(&o, r);
     check_dkim(cfg, &o, r);
     check_outbound(cfg, &o, r);

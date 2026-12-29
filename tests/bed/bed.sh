@@ -273,6 +273,15 @@ RECORDS
   out ph1 posthold apply || fail "retry Knot reload"
   out ph1 posthold check || fail "check after reload"
 
+  say "ph1: load the webmail again after its unpacked files are gone"
+  out ph1 sh -c 'test -n "$(find /var/lib/stalwart/tmp -type f | head -1)"' || fail "Stalwart did not unpack into /var/lib/stalwart/tmp"
+  out ph1 find /var/lib/stalwart/tmp -type f -delete
+  if report=$(out ph1 posthold check); then fail "check missed the webmail's missing files"; fi
+  grep -q '^FAIL stalwart: webmail: ' <<<"$report" || fail "expected a webmail finding"
+  repaired=$(out ph1 posthold apply) || fail "webmail reload: $repaired"
+  grep -q '^stalwart: webmail reloaded' <<<"$repaired" || fail "apply did not reload the webmail:"$'\n'"$repaired"
+  out ph1 posthold check || fail "check after the webmail reload"
+
   # A new bucket each run: moto keeps buckets for as long as it runs.
   local bucket=phbackup-$(date +%s) answers
   answers=$(printf 'http://%s:5000\nus-east-1\n%s\ntest\ntest\n' $moto_ip "$bucket")
