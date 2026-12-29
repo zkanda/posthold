@@ -131,6 +131,20 @@ struct Repair<'a> {
     keys: Vec<&'a RrsetKey>,
 }
 
+/// The zone as Knot serves it, once the TLSA records Stalwart intends had a
+/// moment to arrive: it publishes them just after it gets a certificate.
+fn settled(zone: &Fqdn, sets: &[Rrset]) -> Result<Zone> {
+    let mut served = Knot.observe(zone)?;
+    for _ in 0..15 {
+        if !sets.iter().any(|set| set.key.kind == Kind::Tlsa && set.missing(served.get(&set.key)).is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        served = Knot.observe(zone)?;
+    }
+    Ok(served)
+}
+
 /// Compare the complete observations before making any change. An
 /// interrupted publication is observed again on the next run. A change is
 /// reported only when the publication changed what Knot serves: a
@@ -141,7 +155,7 @@ fn repair_mail(cfg: &Config, s: &Stalwart, intended: &[(Fqdn, Vec<Rrset>)], repo
     let mut repairs: BTreeMap<Fqdn, Repair> = BTreeMap::new();
     let mut stale = Vec::new();
     for (zone, sets) in intended {
-        let served = Knot.observe(zone)?;
+        let served = settled(zone, sets)?;
         for set in sets {
             let rr = served.get(&set.key);
             if let Some((domain, kind)) = &set.publisher
@@ -238,8 +252,8 @@ fn dns_checks(cfg: &Config, s: &Stalwart, intended: Option<&[(Fqdn, Vec<Rrset>)]
     let ownership = records::ownership(cfg)?;
     let mut stale = Vec::new();
     for zone in cfg.zones() {
-        let served = Knot.observe(zone)?;
         let theirs = intended.and_then(|all| all.iter().find(|(z, _)| z == zone)).map(|(_, sets)| sets.as_slice());
+        let served = settled(zone, theirs.unwrap_or_default())?;
         for record in ownership.served(zone, &served) {
             r.check(false, "dns", format!("{zone}: custom record awaiting removal {record}"));
         }

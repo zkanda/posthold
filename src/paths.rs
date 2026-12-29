@@ -35,6 +35,10 @@ pub const AUTO_UPGRADES: &str = "/etc/apt/apt.conf.d/20auto-upgrades";
 /// Present only where cloud-init runs; keeps it from resetting the hostname at boot.
 pub const CLOUD_INIT_DIR: &str = "/etc/cloud/cloud.cfg.d";
 pub const CLOUD_INIT_HOSTNAME: &str = "/etc/cloud/cloud.cfg.d/99-posthold-hostname.cfg";
+/// Made by unattended-upgrades' kernel hook, and gone after a reboot.
+pub const REBOOT_REQUIRED: &str = "/run/reboot-required";
+/// Turns SSH password sign-in off; written once, by `install` and `restore`.
+pub const SSHD_KEYS_ONLY: &str = "/etc/ssh/sshd_config.d/00-posthold.conf";
 pub const ETC_HOSTS: &str = "/etc/hosts";
 
 /// Backup: S3 keys and the repository password, root-only.

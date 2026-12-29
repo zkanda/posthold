@@ -9,8 +9,8 @@ use super::*;
 use crate::{
     services::Service,
     stalwart::{
-        ApplicationPatch, BackupTarget, DomainPatch, Id, MailingListPatch, MtaConnectionStrategyPatch, MtaRoutePatch, NetworkListenerPatch,
-        OAuthClientPatch, Obj, Object, differs, wire_name,
+        AcmeProviderPatch, ApplicationPatch, BackupTarget, DomainPatch, Id, MailingListPatch, MtaConnectionStrategyPatch, MtaRoutePatch,
+        NetworkListenerPatch, OAuthClientPatch, Obj, Object, StoredCertificate, differs, wire_name,
     },
 };
 use std::{
@@ -29,12 +29,13 @@ fn knot_server(servers: &[Obj<DnsServer>]) -> Option<Id<DnsServer>> {
 }
 
 /// The records Stalwart publishes for a domain: its own default set without
-/// CAA, which Posthold writes (see [`caa_records`]). `origin` is the zone
+/// CAA, which Posthold writes (see [`caa_records`]), and with TLSA (DANE). `origin` is the zone
 /// they go into when the domain is inside another hosted domain; Stalwart
 /// otherwise uses the domain itself.
 fn wanted_dns(server: Id<DnsServer>, origin: Option<&Fqdn>) -> DnsManagementProperties {
     let mut p = DnsManagementProperties { dns_server_id: server.raw(), origin: origin.map(|z| z.to_string()), ..Default::default() };
     p.publish_records.inner_mut().retain(|r| *r != DnsRecordType::Caa);
+    p.publish_records.inner_mut().push(DnsRecordType::Tlsa);
     p
 }
 
@@ -802,6 +803,7 @@ fn stalwart_certificates(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], re
                 contact: Map::new(vec![format!("postmaster@{}", host_domain(cfg).unwrap_or(host))]),
                 description: format!("Posthold: {}", acme::caa_issuer(&directory)),
                 directory,
+                reuse_key: true,
                 ..Default::default()
             };
             match s.create(&provider) {
@@ -834,7 +836,128 @@ fn stalwart_certificates(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], re
 /// `posthold renew`, hourly: the domains delegated here since the last `apply`.
 pub(super) fn renew_stalwart_certificates(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     let s = Stalwart::local()?;
-    stalwart_certificates(cfg, &s, &s.get::<Domain>()?, report)
+    stalwart_certificates(cfg, &s, &s.get::<Domain>()?, report)?;
+    apply_encryption(cfg, &s, report)
+}
+
+// ---------- encryption between mail servers ----------
+
+/// What makes other servers refuse to deliver here without encryption to
+/// this very server: DANE (the TLSA records) and MTA-STS. Both also refuse a
+/// wrong certificate, so what they promise must stay true.
+#[derive(Debug, PartialEq, Eq)]
+struct Encryption {
+    /// Providers that make a new key at each renewal. A TLSA record names the
+    /// key: with a new one, mail would wait until resolvers drop the old record.
+    new_keys: Vec<Id<AcmeProvider>>,
+    /// The hostname's certificate, when it is not the default and another
+    /// domain has one too: Stalwart then picks any for a sender that names no server.
+    default: Option<Id<Certificate>>,
+    /// The MTA-STS mode to set.
+    mode: Option<PolicyEnforcement>,
+}
+
+impl Encryption {
+    fn read(cfg: &Config, s: &Stalwart) -> Result<Self> {
+        // As in effect: set but not loaded yet counts as not set.
+        let default = s.default_certificate()?.filter(|_| cfg.domains.len() < 2 || presented_by_default(cfg));
+        let modes = [s.mta_sts()?, s.served_mta_sts()?];
+        Ok(Self::compare(cfg, &s.acme_providers()?, &s.certificates()?, default, modes, acme::now()))
+    }
+
+    fn compare(
+        cfg: &Config,
+        providers: &[(Id<AcmeProvider>, bool)],
+        certificates: &[StoredCertificate],
+        default: Option<Id<Certificate>>,
+        modes: [PolicyEnforcement; 2],
+        now: i64,
+    ) -> Self {
+        let valid: Vec<_> = certificates.iter().filter(|c| c.expires > now).collect();
+        let hosts = valid.iter().filter(|c| c.names.iter().any(|n| covers(n, &cfg.hostname))).max_by_key(|c| c.expires).map(|c| c.id);
+        // Another domain's certificate serves the policy even when the
+        // hostname has none: enforced, it would then stop all mail there.
+        // With no certificate at all, nobody can read the policy.
+        let want = if hosts.is_some() || valid.is_empty() { PolicyEnforcement::Enforce } else { PolicyEnforcement::Testing };
+        Encryption {
+            new_keys: providers.iter().filter(|(_, reuse)| !reuse).map(|(id, _)| *id).collect(),
+            default: hosts.filter(|id| cfg.domains.len() > 1 && default != Some(*id)),
+            mode: modes.iter().any(|m| *m != want).then_some(want),
+        }
+    }
+}
+
+/// Whether a certificate's `name` covers `host`. A wildcard stands for one label.
+fn covers(name: &str, host: &Fqdn) -> bool {
+    let host = host.as_str();
+    name == host || name.strip_prefix("*.").is_some_and(|d| host.split_once('.').is_some_and(|(_, parent)| parent == d))
+}
+
+/// Whether a client that asks for a name Stalwart has no certificate for is
+/// shown the hostname's.
+fn presented_by_default(cfg: &Config) -> bool {
+    probe::tls_chain(&Service::Imaps.local().to_string(), "unknown.invalid")
+        .and_then(|(chain, _)| acme::parse_der(chain.first().ok_or("no certificate presented")?))
+        .is_ok_and(|info| info.names.iter().any(|n| covers(n, &cfg.hostname)))
+}
+
+/// Before any TLSA record is published: the certificate's key stays.
+fn keep_certificate_keys(s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
+    for (id, _) in s.acme_providers()?.into_iter().filter(|(_, reuse)| !reuse) {
+        s.update(id, &AcmeProviderPatch::ReuseKey(true))?;
+        report.changed(Component::Stalwart, "certificates keep their key when they renew, so DANE records stay valid".to_string());
+    }
+    Ok(())
+}
+
+fn apply_encryption(cfg: &Config, s: &Stalwart, report: &mut ApplyReport) -> Result<()> {
+    keep_certificate_keys(s, report)?;
+    let todo = Encryption::read(cfg, s)?;
+    // The certificate first: the policy must not promise what is not there yet.
+    if let Some(id) = todo.default {
+        s.set_default_certificate(id)?;
+        report.changed(Component::Stalwart, format!("the certificate for {} is the default", cfg.hostname));
+    }
+    if let Some(mode) = todo.mode {
+        s.set_mta_sts(mode)?;
+        report.changed(
+            Component::Stalwart,
+            match mode {
+                PolicyEnforcement::Enforce => "MTA-STS enforced: other servers deliver here only over verified encryption".to_string(),
+                _ => format!("MTA-STS in testing mode, because {} has no certificate", cfg.hostname),
+            },
+        );
+    }
+    Ok(())
+}
+
+fn check_encryption(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
+    let found = Encryption::read(cfg, s)?;
+    let host = &cfg.hostname;
+    let mut wrong = Vec::new();
+    if !found.new_keys.is_empty() {
+        wrong.push("certificates get a new key at each renewal, which breaks their DANE records".to_string());
+    }
+    if found.default.is_some() {
+        wrong.push(format!("the certificate for {host} is not the default, so some senders may see another domain's"));
+    }
+    match found.mode {
+        Some(PolicyEnforcement::Enforce) => wrong.push("MTA-STS is not enforced".to_string()),
+        Some(_) => wrong.push(format!("MTA-STS is enforced, but {host} has no certificate")),
+        None => {}
+    }
+    let line = if wrong.is_empty() {
+        "other servers are told to deliver only over verified encryption (MTA-STS)".to_string()
+    } else {
+        format!("{}; `posthold apply` corrects it", wrong.join("; "))
+    };
+    r.check(wrong.is_empty(), "stalwart", line)
+        .help(
+            "Encryption between mail servers is not set up as it should be",
+            "Mail sent here could be read on the way, or some servers could refuse to deliver.",
+        )
+        .fix(Fix::run("posthold apply"));
+    Ok(())
 }
 
 /// Stalwart's certificate for the hostname, as mail clients see it on IMAP:
@@ -1004,6 +1127,7 @@ pub fn stalwart(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     let s = Stalwart::local()?;
     s.wait_ready(60)?;
 
+    keep_certificate_keys(&s, report)?;
     // Domains: every one on automatic DNS through Knot.
     let server = knot_server(&s.get::<DnsServer>()?).ok_or("stalwart: no TSIG DnsServer for Knot (bootstrap did not complete)")?;
     for plan in domain_plans(cfg, server, &s.get::<Domain>()?) {
@@ -1012,6 +1136,7 @@ pub fn stalwart(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     // Again, with the ones just created.
     let domains = s.get::<Domain>()?;
     stalwart_certificates(cfg, &s, &domains, report)?;
+    apply_encryption(cfg, &s, report)?;
     panel_client(cfg, &s, report)?;
     apply_postmasters(cfg, &s, &domains, report)?;
 
@@ -1146,6 +1271,7 @@ pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
     check_outbound(cfg, &o, r);
     check_stalwart_certificate(cfg, s, &o, r);
     check_setup_certificates(cfg, s, &o, r);
+    check_encryption(cfg, s, r)?;
 
     // Blocklists: a listing is a warning, since most receivers still accept the mail.
     let mut clear = Vec::new();
@@ -1192,6 +1318,44 @@ mod tests {
         toml::from_str(include_str!("../../posthold.example.toml")).unwrap()
     }
 
+    #[test]
+    fn encryption_promises_only_what_holds() {
+        use PolicyEnforcement::{Enforce, Testing};
+        let cert = |at: &str, names: &[&str], expires| StoredCertificate {
+            id: id(at),
+            names: names.iter().map(|n| n.to_string()).collect(),
+            expires,
+        };
+        let host = cert("b", &["*.example.com", "example.com"], 200);
+        let other = cert("c", &["*.example.org", "example.org"], 300);
+        let compare =
+            |certs: &[StoredCertificate], default, mode| Encryption::compare(&config(), &[(id("a"), true)], certs, default, [mode; 2], 100);
+        let fine = Encryption { new_keys: vec![], default: None, mode: None };
+
+        // A new server: nobody can read the policy yet.
+        assert_eq!(compare(&[], None, Enforce), fine);
+        // The hostname's certificate, not the one that lasts longest.
+        assert_eq!(compare(&[other.clone(), host.clone()], None, Enforce).default, Some(id("b")));
+        assert_eq!(compare(&[other.clone(), host.clone()], Some(id("b")), Enforce), fine);
+        assert_eq!(
+            compare(&[other.clone(), host.clone()], Some(id("c")), Testing),
+            Encryption { default: Some(id("b")), mode: Some(Enforce), ..compare(&[], None, Enforce) }
+        );
+        // Renewed: the newer one.
+        let renewed = cert("d", &["*.example.com", "example.com"], 400);
+        assert_eq!(compare(&[host.clone(), renewed], Some(id("b")), Enforce).default, Some(id("d")));
+        // Only another domain's, or the hostname's has expired: not enforced.
+        assert_eq!(compare(std::slice::from_ref(&other), None, Enforce).mode, Some(Testing));
+        assert_eq!(compare(&[other.clone(), cert("b", &["*.example.com"], 99)], None, Testing).mode, None);
+        // A wildcard covers one label only.
+        assert_eq!(compare(&[cert("b", &["example.com"], 200), other], None, Enforce).mode, Some(Testing));
+        // Keys.
+        let found = Encryption::compare(&config(), &[(id("a"), false)], &[], None, [Enforce, Testing], 100);
+        assert_eq!(found.new_keys, [id("a")]);
+        // Set, but the old policy is still served.
+        assert_eq!(found.mode, Some(Enforce));
+    }
+
     /// A domain as `apply` leaves it, published through the DNS server `server`.
     fn domain(at: &str, name: &str, server: &str, origin: Option<&Fqdn>) -> Obj<Domain> {
         let dns_management = DnsManagement::Automatic(wanted_dns(id(server), origin));
@@ -1209,6 +1373,7 @@ mod tests {
         let p = wanted_dns(id("b"), None);
         assert!(!p.publish_records.contains(&DnsRecordType::Caa));
         assert!(p.publish_records.contains(&DnsRecordType::Mx));
+        assert!(p.publish_records.contains(&DnsRecordType::Tlsa));
         assert!(!knot::STALWART_TYPES.contains(&"CAA"));
     }
 

@@ -214,7 +214,7 @@ Knot is authoritative for every hosted domain, and no one edits zone files. Post
 
 Posthold owns each zone’s CAA record: `iodef` to `postmaster@`, and one `issue` per ACME account that orders certificates in the zone, pinned by `accounturi`. Stalwart’s account comes from its registry; Posthold registers its own before it writes the record. Until every account is registered the record holds `iodef` only, so no first order is refused. When Stalwart wrote CAA, it pinned only its own account, and Let’s Encrypt refused every website certificate.
 
-Each domain is a Stalwart `Domain` with `dnsManagement: Automatic`, `publishRecords` set to every record type Stalwart offers except CAA, and `dnsServerId` pointing at a single `DnsServer::Tsig` (Knot on `127.0.0.1:53`, `hmac-sha256`). Stalwart then publishes the records, keeps them in sync with its config, and rotates DKIM keys once each new key is visible in DNS.
+Each domain is a Stalwart `Domain` with `dnsManagement: Automatic`, `publishRecords` set to Stalwart's defaults without CAA and with TLSA, and `dnsServerId` pointing at a single `DnsServer::Tsig` (Knot on `127.0.0.1:53`, `hmac-sha256`). Stalwart then publishes the records, keeps them in sync with its config, and rotates DKIM keys once each new key is visible in DNS.
 
 The Knot settings Posthold renders, simplified:
 
@@ -320,6 +320,7 @@ Stalwart does all mail, calendar, contacts and spam work, configured by Posthold
 | TLS certificates | Stalwart ACME, DNS-01 through Knot | Port 443 stays with nginx; no port 80 challenge |
 | Mail submission | Port 465, implicit TLS | One port; RFC 8314 prefers implicit TLS |
 | Mail access | IMAP on 993; JMAP, CalDAV, CardDAV, ActiveSync on 443 | POP3 and ManageSieve are off; JMAP covers Sieve |
+| Encryption from other servers | MTA-STS enforced, and TLSA records (DANE) | Both hold as long as the certificate does, which `check` watches |
 | DKIM | Automatic keys, rotated by Stalwart through Knot | No manual key handling |
 | Client setup | Autoconfig, Autodiscover and SRV records, published by Stalwart | Clients configure themselves from an email address |
 | Spam | Stalwart's built-in filter at defaults; the AI classifier stays off | No mail leaves the server for scoring |
@@ -360,6 +361,9 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
 | Firewall | The nftables ruleset is not loaded | Built |
+| Encryption from other servers | An ACME provider makes a new key at each renewal, the hostname's certificate is not the default where there are several domains, or MTA-STS has another mode than `Encryption::compare` wants | Built |
+| Reboot | `warn` while `/run/reboot-required` exists; unattended-upgrades' kernel hook makes it | Built |
+| SSH | `warn` when sshd accepts passwords, with the command that turns them off once root has a key | Built |
 | Reverse DNS | The PTR record for `ipv4` is missing or does not name the hostname. Install's preflight and `check` ask the same function (`install::reverse_dns_of`); a failed lookup is `info` | Built |
 | IPv6 | With `ipv6` set: the address is on no interface of this host, or its PTR record is not the hostname; without it, a lookup error is a warning | Built |
 | Outbound route | Stalwart's MX route or source address differs from `posthold.toml`: IPv4 only, or IPv4 then IPv6 from `ipv6` | Built |
@@ -409,6 +413,17 @@ The bucket must have S3 object lock, so a stolen key cannot delete the backups. 
 
 `posthold restore` on a fresh server asks where the backup is: the bucket, or a directory holding a copy of `/var/backups/posthold`. It installs the pinned versions and reads the newest snapshot. It runs `knotc zone-restore +journal`, then `stalwart --restore-backup`, then `apply`, a first backup and `check`. It asks for the new server’s IPv4 and IPv6 and, when either changed, prints the new glue records. The restored database also holds the backup task that made the snapshot; restore removes it. After an attack on the bucket, the repository as it was before is copied out of the locked versions (for example `rclone copy --s3-version-at`) and restored from that directory. In container tests, restores onto new addresses from the locked bucket and from a copied local repository each brought back every message (3 users, 8 mailboxes each), the same DKIM keys and the same DNSSEC keys, so the DS records stay valid.
 
+### Encryption from other mail servers
+
+MTA-STS and DANE both make a sender hold mail back when the certificate is not what they promise, so each promise is tied to what keeps it true (`Encryption` in `src/apply/mail.rs`):
+
+- **The key stays.** Stalwart publishes `3 1 1` TLSA records, the hash of the certificate's key. By default it makes a new key at each renewal and then replaces the record, so for up to a TTL resolvers would serve a record for the old key. `apply` sets `reuseKey` on the ACME provider, before it has Stalwart publish any TLSA record.
+- **The default certificate.** Without `defaultCertificateId`, Stalwart presents any of its certificates to a client that sends no server name. `apply` names the hostname's, where there is more than one domain. Stalwart keeps the setting on the renewed one.
+- **In effect, not only set.** Stalwart loads both settings only on a reload action, so `apply` sends it, and `check` reads the policy as served and the certificate as presented.
+- **Enforced only when it can hold.** The policy is served for every domain, under each domain's own certificate. While the hostname has no valid certificate and another domain does, the mode is `testing`. With no certificate at all nobody can read the policy, so a new server starts with `enforce`.
+
+Stalwart publishes a TLSA record moments after it gets a certificate. `apply` and `check` look again for up to 15 seconds before they call one missing. Without a DS record at the parent, senders ignore TLSA.
+
 ### Security
 
 The nftables ruleset is generated from a typed `Ruleset` and allows inbound traffic only on these ports:
@@ -425,7 +440,9 @@ The nftables ruleset is generated from a typed `Ruleset` and allows inbound traf
 
 Posthold owns one table, `inet posthold`, and `apply` replaces only that one (`destroy table`, not `flush ruleset`), so tables added by Docker, fail2ban or the provider stay while the system runs. It writes the whole of `/etc/nftables.conf`, which nftables loads at boot, so rules that only that file held are gone after a reboot; Docker and fail2ban add theirs again when they start. It has no forward chain: in nftables a drop is final across tables, so a forward chain with `policy drop` would break Docker's forwarding, and Debian leaves forwarding off anyway.
 
-Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans abusive IP addresses itself, so Posthold adds no fail2ban. Unattended upgrades install Debian security patches daily.
+Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans abusive IP addresses itself, so Posthold adds no fail2ban. Debian 13's OpenSSH refuses addresses that keep failing for a while (`PerSourcePenalties`).
+
+`install` and `restore` turn SSH password sign-in off (`src/ssh.rs`), only when root can sign in with a key: sshd allows it, and a key file that sshd trusts holds a key without options. Keys with options don't count, because cloud images give root one that only prints a message. sshd must report the new setting before it is reloaded, or the file is removed. `apply` never changes it and `check` only warns, since on a running server someone may still depend on a password. Unattended upgrades install Debian security patches daily.
 
 ## Panel and websites
 

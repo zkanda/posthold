@@ -6,6 +6,8 @@ posthold.org.
 
 - [The commands](#the-commands)
 - [What install does](#what-install-does)
+- [SSH and blocked addresses](#ssh-and-blocked-addresses)
+- [Encryption between mail servers](#encryption-between-mail-servers)
 - [The panel](#the-panel)
 - [Websites](#websites)
 - [Adding a domain](#adding-a-domain)
@@ -104,8 +106,9 @@ nothing.
    Knot's control socket.
 8. Starts Stalwart in bootstrap mode on loopback and completes its setup
    through Stalwart's API.
-9. Publishes Stalwart's default record types (CAA included; TLSA and the
-   DKIM2 policy are not), makes `postmaster@` each domain a list forwarding to
+9. Publishes Stalwart's default record types and TLSA (CAA is Posthold's own;
+   the DKIM2 policy is not published), has other servers encrypt (see
+   Encryption between mail servers), makes `postmaster@` each domain a list forwarding to
    the admin email, sends mail over IPv4 only (with IPv6: IPv4, then IPv6
    from that address), installs Bulwark at
    `/webmail` from a checked copy, removes the POP3 and ManageSieve listeners and stops advertising
@@ -124,6 +127,52 @@ nothing.
     when to add it (24 to 48 hours after the nameserver change).
 
 Every step is idempotent: a failed install can be run again.
+
+Before the last `apply`, install turns off password sign-in over SSH, if root
+already has an SSH key (see SSH and blocked addresses).
+
+## SSH and blocked addresses
+
+`install` and `restore` make SSH accept keys only, in
+`/etc/ssh/sshd_config.d/00-posthold.conf`. They do it only when root can
+already sign in with a key from `/root/.ssh/authorized_keys`. A key with
+options in front, such as the `command=` some cloud images put there, doesn't
+count. Otherwise they leave SSH alone and say so. If you sign in as another
+user with a password, give that user a key first.
+
+`apply` and `upgrade` never change this. On a server that still accepts
+passwords, `posthold check` warns and prints the command that turns them off.
+Keep the session you have open while you try a new one. To accept passwords
+again, delete the file and run `systemctl reload ssh`.
+
+Addresses that keep trying are blocked without fail2ban:
+
+- **Mail, webmail and the panel:** Stalwart blocks an address after repeated
+  failed sign-ins, or when it scans for weak spots. The list is in Stalwart's
+  own admin, where you can also remove an address.
+- **SSH:** Debian 13's OpenSSH refuses an address for a while, up to ten
+  minutes, when it keeps failing.
+
+## Encryption between mail servers
+
+Servers that send mail here are told to use encryption, and to check that
+they reached this very server:
+
+- **MTA-STS**, which Gmail and Outlook follow: a policy at `mta-sts.<domain>`,
+  enforced.
+- **DANE:** TLSA records, signed with DNSSEC. They count once the domain's DS
+  record is at the registrar.
+
+A server that follows either one holds its mail back and tries again when the
+certificate is missing, expired or wrong. So don't ignore a `FAIL` about the
+certificate for the server's name. Servers that follow neither deliver as
+before.
+
+Posthold sets this up in Stalwart: certificates keep their key when they
+renew, so the TLSA records stay valid, and the certificate for the server's
+name is the default. While that name has no certificate but another domain
+does, the policy goes to testing mode, so no mail is held back; the hourly
+renewal enforces it again.
 
 ## The panel
 
