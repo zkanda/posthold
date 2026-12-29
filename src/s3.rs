@@ -2,13 +2,14 @@
 //! lifecycle and per-object retention. Path-style requests signed with
 //! AWS Signature Version 4, as OpenDAL sends them.
 
-use crate::config::BackupTarget;
+use crate::{config::BackupTarget, http};
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use md5::Md5;
 use rustic_core::jiff::{Timestamp, ToSpan};
 use sha2::{Digest, Sha256};
 use std::{fmt, time::Duration};
+use ureq::http::Request;
 
 /// Why an S3 call failed. Callers that decide on the failure match on this,
 /// not on its text.
@@ -76,7 +77,8 @@ pub struct Lock {
 
 impl<'a> Bucket<'a> {
     pub fn new(target: &'a BackupTarget, access_key_id: &'a str, secret_access_key: &'a str) -> Self {
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(60)).build();
+        let agent =
+            http::config().timeout_connect(Some(Duration::from_secs(10))).timeout_global(Some(Duration::from_secs(60))).build().new_agent();
         Bucket { target, access_key_id, secret_access_key, agent }
     }
 
@@ -213,21 +215,22 @@ impl<'a> Bucket<'a> {
         let auth = format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}", self.access_key_id);
 
         let url = if query.is_empty() { format!("{endpoint}{path}") } else { format!("{endpoint}{path}?{query}") };
-        let mut req = self.agent.request(method, &url).set("authorization", &auth);
+        let mut req = Request::builder().method(method).uri(&url).header("authorization", &auth);
         for (k, v) in &headers {
             if *k != "host" {
-                req = req.set(k, v);
+                req = req.header(*k, v);
             }
         }
         let resp = match body {
-            Some(b) => req.send_string(b),
-            None => req.call(),
+            Some(b) => req.body(b).map_err(ureq::Error::from).and_then(|r| self.agent.run(r)),
+            None => req.body(()).map_err(ureq::Error::from).and_then(|r| self.agent.run(r)),
         };
         let request = format!("S3 {method} {path}?{query}");
         match resp {
-            Ok(r) => r.into_string().map_err(|e| S3Error::Unreadable(format!("{request}: {e}"))),
-            Err(ureq::Error::Status(status, r)) => {
-                let text = r.into_string().unwrap_or_default();
+            Ok(r) if r.status().is_success() => r.into_body().read_to_string().map_err(|e| S3Error::Unreadable(format!("{request}: {e}"))),
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let text = r.into_body().read_to_string().unwrap_or_default();
                 Err(S3Error::Refused { request, status, code: tag(&text, "Code").unwrap_or_default() })
             }
             Err(e) => Err(S3Error::Unreachable { request, error: e.to_string() }),

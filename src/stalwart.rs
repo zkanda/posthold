@@ -4,7 +4,7 @@
 //! to the Stalwart release Posthold ships, so the wire format is checked by the
 //! compiler instead of by hand-written JSON.
 
-use crate::{paths, system};
+use crate::{http, paths, system};
 use base64::Engine;
 use registry::{
     schema::{
@@ -26,6 +26,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
+use ureq::http::Request;
 
 mod dns;
 mod mailbox;
@@ -329,12 +330,15 @@ impl Stalwart {
     fn with_auth(url: &str, auth: String) -> Self {
         let base = url.trim_end_matches('/').to_string();
         // Bounded, so a hung Stalwart makes Posthold fail with an error instead of hanging.
-        let agent = ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(60))
-            .timeout_write(Duration::from_secs(60))
-            .build();
+        let agent = http::config()
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .timeout_per_write(Some(Duration::from_secs(60)))
+            // WebDAV's, such as MKCALENDAR.
+            .allow_non_standard_methods(true)
+            .build()
+            .new_agent();
         Stalwart { api: format!("{base}/jmap/"), base, auth, agent }
     }
 
@@ -342,7 +346,7 @@ impl Stalwart {
     /// access token. The panel is a public client: PKCE, no secret.
     pub fn redeem_code(client_id: &str, code: &str, verifier: &str, redirect_uri: &str) -> Result<String> {
         let s = Self::with_auth(&paths::stalwart_url(), String::new());
-        let resp = s.agent.post(&format!("{}/auth/token", s.base)).send_form(&[
+        let resp = s.agent.post(&format!("{}/auth/token", s.base)).send_form([
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
             ("code", code),
@@ -350,8 +354,8 @@ impl Stalwart {
             ("redirect_uri", redirect_uri),
         ]);
         let body: Value = match resp {
-            Ok(r) => r.into_json().map_err(|e| format!("token response is not JSON: {e}"))?,
-            Err(ureq::Error::Status(_, r)) => r.into_json().unwrap_or_default(),
+            Ok(r) if r.status().is_success() => http::json(r).map_err(|e| format!("token response is not JSON: {e}"))?,
+            Ok(r) => http::json(r).unwrap_or_default(),
             Err(e) => return Err(format!("token request failed: {e}")),
         };
         body["access_token"]
@@ -404,13 +408,16 @@ impl Stalwart {
     }
 
     fn session(&self) -> Result<Value> {
-        self.agent
+        let resp = self
+            .agent
             .get(&format!("{}/jmap/session", self.base))
-            .set("Authorization", &self.auth)
+            .header("Authorization", &self.auth)
             .call()
-            .map_err(|e| format!("JMAP session: {e}"))?
-            .into_json()
-            .map_err(|e| format!("JMAP session is not JSON: {e}"))
+            .map_err(|e| format!("JMAP session: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("JMAP session: status {}", resp.status()));
+        }
+        http::json(resp).map_err(|e| format!("JMAP session is not JSON: {e}"))
     }
 
     fn username_of(session: &Value) -> Result<String> {
@@ -419,15 +426,17 @@ impl Stalwart {
 
     /// Uploads a blob into `account` and returns its blob id.
     fn upload(&self, account: &str, content_type: &str, bytes: &[u8]) -> Result<String> {
-        let resp: Value = self
+        let resp = self
             .agent
             .post(&format!("{}/jmap/upload/{account}/", self.base))
-            .set("Authorization", &self.auth)
-            .set("Content-Type", content_type)
-            .send_bytes(bytes)
-            .map_err(|e| format!("upload failed: {e}"))?
-            .into_json()
-            .map_err(|e| e.to_string())?;
+            .header("Authorization", &self.auth)
+            .header("Content-Type", content_type)
+            .send(bytes)
+            .map_err(|e| format!("upload failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("upload failed: status {}", resp.status()));
+        }
+        let resp: Value = http::json(resp).map_err(|e| e.to_string())?;
         resp["blobId"].as_str().map(str::to_string).ok_or_else(|| format!("upload: no blobId in {resp}"))
     }
 
@@ -448,15 +457,12 @@ impl Stalwart {
 
     /// WebDAV request against `/dav/...`; returns the status code.
     pub fn dav(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<u16> {
-        let mut req = self.agent.request(method, &format!("{}{path}", self.base)).set("Authorization", &self.auth);
+        let mut req = Request::builder().method(method).uri(format!("{}{path}", self.base)).header("Authorization", &self.auth);
         for (name, value) in headers {
-            req = req.set(name, value);
+            req = req.header(*name, *value);
         }
-        match req.send_bytes(body) {
-            Ok(r) => Ok(r.status()),
-            Err(ureq::Error::Status(code, _)) => Ok(code),
-            Err(e) => Err(format!("{method} {path}: {e}")),
-        }
+        let resp = req.body(body).map_err(ureq::Error::from).and_then(|r| self.agent.run(r));
+        resp.map(|r| r.status().as_u16()).map_err(|e| format!("{method} {path}: {e}"))
     }
 
     /// Sends method calls and returns each response's arguments, in order:
@@ -471,17 +477,18 @@ impl Stalwart {
                       "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": calls,
         });
-        let resp: Value = self
+        let resp = self
             .agent
             .post(&self.api)
-            .set("Authorization", &self.auth)
+            .header("Authorization", &self.auth)
             .send_json(&body)
-            .map_err(|e| match e {
-                ureq::Error::Status(code @ (401 | 403), _) => CallError::Denied(code),
-                e => CallError::Other(format!("JMAP request failed: {e}")),
-            })?
-            .into_json()
-            .map_err(|e| CallError::Other(format!("JMAP response is not JSON: {e}")))?;
+            .map_err(|e| CallError::Other(format!("JMAP request failed: {e}")))?;
+        match resp.status().as_u16() {
+            200..300 => {}
+            code @ (401 | 403) => return Err(CallError::Denied(code)),
+            _ => return Err(CallError::Other(format!("JMAP request failed: status {}", resp.status()))),
+        }
+        let resp: Value = http::json(resp).map_err(|e| CallError::Other(format!("JMAP response is not JSON: {e}")))?;
         answers(&body["methodCalls"], resp)
     }
 
@@ -576,8 +583,7 @@ impl Stalwart {
     /// The status a page of a web application answers, without signing in.
     pub fn page(&self, path: &str) -> Result<u16> {
         match self.agent.get(&format!("{}{path}", self.base)).call() {
-            Ok(r) => Ok(r.status()),
-            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Ok(r) => Ok(r.status().as_u16()),
             Err(e) => Err(format!("GET {path}: {e}")),
         }
     }

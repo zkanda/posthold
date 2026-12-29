@@ -746,7 +746,9 @@ fn merge(doc: &mut toml_edit::Table, old: &toml::Table, new_doc: &toml_edit::Tab
                             keep.remove(at);
                             i += 1;
                         }
-                        None => d.remove(i),
+                        None => {
+                            d.remove(i);
+                        }
                     }
                 }
                 for (entry, table) in n.iter().zip(nd.iter()) {
