@@ -551,9 +551,9 @@ pub(super) fn check_web(cfg: &Config, r: &mut Report) {
         let want = stored_leaf(&plan.domain);
         for name in &plan.names {
             let expect = match routes.route(Some(name.as_str())) {
-                web::Route::Site(_) => 200,
+                Some(web::Route::Site(_)) => 200,
                 // Not signed in: to the sign-in.
-                web::Route::Panel(_) => 303,
+                Some(web::Route::Panel(_)) => 303,
                 _ => 308,
             };
             match probe::probe(name.as_str(), "/") {

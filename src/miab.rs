@@ -5,14 +5,19 @@
 //!   mail/mailboxes/<d>/<u>/   Dovecot Maildir++ (folders as `.Name`, flags in file names)
 //!   owncloud/owncloud.db      Nextcloud contacts and calendars
 //!   dns/custom.yaml           custom DNS records (reported, see design doc)
+//!   ssl/                      the old server's own name (kept pointing here)
 //! and writes it through the same typed Stalwart interface as `posthold apply`.
 //! Passwords move as hashes: users keep their passwords, Posthold never sees them.
 
 use crate::{
-    config::Config,
-    paths, s3,
+    acme, apply,
+    changes::ApplyReport,
+    config::{Config, ConfigEdit, Fqdn},
+    paths,
+    records::{DnsRecord, RecordData},
+    s3,
     stalwart::{DomainPatch, Id, Keyword, Mail, Mailbox, MailboxId, NewMessage, Role, Stalwart, StoredMessage},
-    system,
+    system, web,
 };
 use registry::{
     schema::structs::{Account, Credential, Domain, EmailAlias, MailingList, PasswordCredential, UserAccount, UserRoles},
@@ -112,6 +117,10 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
         domains.iter().find(|o| o.value.name == d).map(|o| o.id).ok_or(format!("domain {d} not in Stalwart"))
     };
 
+    // Before the mail, which can take hours: other servers may use the name already.
+    let mut report = Report::default();
+    keep_old_name(cfg, root, &mut report);
+
     // Plan aliases before users, so alias addresses are created with their user.
     let mut plans = Vec::new();
     for (src, dst, senders) in &aliases {
@@ -130,7 +139,6 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
     let mut account_ids: BTreeMap<String, Id<Account>> = BTreeMap::new();
     // Users this run created: their aliases came with them.
     let mut created: Vec<&str> = Vec::new();
-    let mut report = Report::default();
     // None of the users here: a new server, whatever the record says.
     let is_here = |u: &MiabUser| {
         let (name, dom) = split(&u.email);
@@ -285,6 +293,150 @@ fn import(cfg: &Config, s: &Stalwart, root: &str, done: &mut Migrated) -> Result
         println!("manual:  {m}");
     }
     Ok(())
+}
+
+/// What the old server's name needs, so mail that still goes there arrives here.
+#[derive(Debug, PartialEq, Eq)]
+enum OldName {
+    /// This server answers it already, without a `[[record]]`.
+    Here,
+    /// The records still missing to point it here; none when all are in `posthold.toml`.
+    Records(Vec<DnsRecord>),
+    /// A `[[record]]` that sends it somewhere else.
+    Conflict(DnsRecord),
+    /// Its DNS is not on this server.
+    Elsewhere,
+}
+
+/// Mail-in-a-Box names itself in every domain's MX record, and resolvers keep
+/// that record for up to a day after the nameservers change. Without the
+/// name, senders that still have the old record can't deliver.
+fn old_name(cfg: &Config, old: &Fqdn) -> Result<OldName> {
+    let route = web::routes(cfg).iter().find(|(name, _)| *name == old).map(|(_, route)| route);
+    if route.is_some_and(|r| !matches!(r, web::Route::OldName(_))) || cfg.delegation(cfg.primary()).nameservers.contains(old) {
+        return Ok(OldName::Here);
+    }
+    if cfg.zone_of(old).is_none() {
+        return Ok(OldName::Elsewhere);
+    }
+    let wanted = DnsRecord::pointing_here(cfg, old)?;
+    let there: Vec<&DnsRecord> = cfg.records.iter().filter(|r| r.name.as_str() == old.as_str()).collect();
+    let address = |r: &DnsRecord| matches!(r.data, RecordData::A { .. } | RecordData::Aaaa { .. } | RecordData::Cname { .. });
+    // An alias of the hostname needs no addresses, and can't have any beside it.
+    if there.iter().any(|r| matches!(r.data, RecordData::Cname { .. }) && r.points_at(cfg)) {
+        return Ok(OldName::Records(vec![]));
+    }
+    if let Some(other) = there.iter().find(|r| address(r) && !r.points_at(cfg)) {
+        return Ok(OldName::Conflict((*other).clone()));
+    }
+    Ok(OldName::Records(wanted.into_iter().filter(|w| !there.iter().any(|r| r.data == w.data)).collect()))
+}
+
+/// Points the old server's name here. Never stops the migration.
+fn keep_old_name(cfg: &Config, root: &Path, report: &mut Report) {
+    // Said at once too: the import may fail before it prints its report.
+    let mut problem = |text: String| {
+        println!("{text}");
+        report.manual.push(text);
+    };
+    let host = &cfg.hostname;
+    let old = match hostname(root, &cfg.domains) {
+        Ok(old) => old,
+        Err(e) => {
+            return problem(format!(
+                "old server's name not found ({e}): add [[record]] tables that point it at {}, unless it is {host}, and set up contacts and \
+                 calendars again on every device with server {host}",
+                cfg.ipv4
+            ));
+        }
+    };
+    let add = || -> Result<OldName> {
+        let plan = old_name(cfg, &old)?;
+        if let OldName::Records(missing) = &plan {
+            let edited = missing.iter().try_fold(cfg.clone(), |cfg, r| cfg.edited(&ConfigEdit::AddRecord(r.clone())))?;
+            if !missing.is_empty() {
+                edited.save()?;
+            }
+            // With none missing too: an earlier run may have saved them and failed here.
+            apply::execute(&edited, &mut ApplyReport::echoing())
+                .map_err(|e| format!("{e}; its records are in posthold.toml, so run `posthold apply`"))?;
+        }
+        Ok(plan)
+    };
+    match add() {
+        Ok(OldName::Records(missing)) => {
+            if !missing.is_empty() {
+                println!(
+                    "{old}: the old server's name points here now, for senders and mail apps that still use it.\n  \
+                     Webmail there moves to https://{host}/webmail/.\n  \
+                     Remove its [[record]] tables once nobody uses it; keep them for a week at least."
+                );
+            }
+            if !cfg.mail_certificate_covers(&old) {
+                problem(format!(
+                    "{old}: no certificate here covers this name, so mail apps that use it show a warning, and strict senders wait until \
+                     they learn the new name, within a day or so"
+                ));
+            }
+        }
+        Ok(OldName::Here) => {
+            if cfg.domains.contains(&old) && old != *host {
+                println!("{old}: a hosted domain with its own website now, so webmail is at https://{host}/webmail/ only");
+                // The policy is public: it doesn't list the domains hosted here.
+                if cfg.zones().any(|z| *z == old) {
+                    problem(format!(
+                        "{old}: strict senders, such as Gmail, that still know it as the mail server wait until they learn {host}, within a day or so"
+                    ));
+                }
+            }
+        }
+        Ok(OldName::Conflict(record)) => problem(format!(
+            "{old}: posthold.toml has `{record}`, so mail sent to the old server's name doesn't arrive here. Point it at {} and run `posthold apply`",
+            cfg.ipv4
+        )),
+        Ok(OldName::Elsewhere) => {
+            problem(format!("{old}: point the old server's name at {} where its DNS is, so mail sent to it arrives", cfg.ipv4))
+        }
+        Err(e) => problem(format!("{old}: the old server's name could not be pointed here: {e}")),
+    }
+    if web::routes(cfg).iter().any(|(name, route)| *name == old && *route == web::Route::Stalwart) {
+        report.manual.push(format!(
+            "contacts and calendars: this server keeps the old name, {old}. Before the nameservers change, remove the old server's \
+             contacts and calendars from phones and mail apps: Stalwart takes their requests for an attack and blocks the address. \
+             Add them again with server {host}; `posthold unblock <address>` lifts a block"
+        ));
+    } else {
+        report.manual.push(format!(
+            "contacts and calendars: phones and mail apps that sync with {old} stop syncing. Remove that account there and add it again with server {host}"
+        ));
+    }
+}
+
+/// The old server's name, from the files in `ssl/`.
+fn hostname(root: &Path, hosted: &[Fqdn]) -> Result<Fqdn> {
+    let ssl = root.join("ssl");
+    let link = ssl.join("ssl_certificate.pem");
+    // Mail-in-a-Box links it by absolute path, which leads nowhere in a copy.
+    let path = fs::read_link(&link).ok().and_then(|to| to.file_name().map(|f| ssl.join(f))).unwrap_or(link);
+    let pem = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let files: Vec<String> = fs::read_dir(&ssl).into_iter().flatten().flatten().filter_map(|f| f.file_name().into_string().ok()).collect();
+    server_name(&files, &acme::parse(&pem)?.names, hosted)
+}
+
+/// Setup names its first certificate `<server>-selfsigned-<date>.pem`. The one
+/// in use names the server among the domains of its zone, so it only confirms
+/// that, or tells when one name is left that is no domain or service of one.
+fn server_name(files: &[String], names: &BTreeSet<String>, hosted: &[Fqdn]) -> Result<Fqdn> {
+    let first = files.iter().filter_map(|f| f.strip_suffix(".pem")?.split_once("-selfsigned-")).max_by_key(|(_, date)| *date);
+    if let Some((name, _)) = first.filter(|(name, _)| names.is_empty() || names.contains(*name)) {
+        return name.to_string().try_into();
+    }
+    let service = |n: &str| ["www.", "autoconfig.", "autodiscover.", "mta-sts."].iter().any(|s| n.starts_with(s));
+    let left: Vec<&String> = names.iter().filter(|n| !service(n) && !hosted.iter().any(|d| d.as_str() == *n)).collect();
+    match left.as_slice() {
+        [one] => one.to_string().try_into(),
+        _ => Err("its certificate doesn't tell".into()),
+    }
 }
 
 #[derive(Default)]
@@ -930,6 +1082,51 @@ mod tests {
         assert_eq!(keys(DavKind::Cal), ["cal/personal/e.ics Personal", "cal/work/e.ics Work"]);
         db.execute_batch("UPDATE oc_calendars SET deleted_at = 1760000000 WHERE id = 2").unwrap();
         assert_eq!(keys(DavKind::Cal), ["cal/personal/e.ics Personal"]);
+    }
+
+    #[test]
+    fn the_old_servers_name() {
+        let name = |s: &str| Fqdn::try_from(s.to_string()).unwrap();
+        let hosted = [name("example.com"), name("example.org")];
+        let from = |files: &[&str], names: &[&str]| {
+            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+            server_name(&files, &names.iter().map(|n| n.to_string()).collect(), &hosted)
+        };
+        // As Mail-in-a-Box orders it: the zone's domains and the server together.
+        let zone = ["example.com", "www.example.com", "mta-sts.example.com", "box.example.com", "mta-sts.box.example.com"];
+        let first = "box.example.com-selfsigned-20240131.pem";
+        assert_eq!(from(&["ssl_private_key.pem", first], &zone), Ok(name("box.example.com")));
+        assert_eq!(from(&[], &zone), Ok(name("box.example.com")));
+        // The first certificate itself has no names besides its subject.
+        assert_eq!(from(&[first], &[]), Ok(name("box.example.com")));
+        // Set up again under another name; and renamed since.
+        assert_eq!(from(&[first, "mx.example.com-selfsigned-20250131.pem"], &[]), Ok(name("mx.example.com")));
+        assert_eq!(from(&["old.example.com-selfsigned-20240131.pem"], &zone), Ok(name("box.example.com")));
+        // Never a guess, and never the domain itself.
+        assert!(from(&[], &["example.com", "www.example.com"]).is_err());
+        assert!(from(&[], &["example.com", "blog.example.com", "box.example.com"]).is_err());
+        assert!(from(&[], &[]).is_err());
+
+        let cfg = Config::hosting("mail.example.com", &["example.com", "example.org"]);
+        let plan = |cfg: &Config, old: &str| old_name(cfg, &name(old)).unwrap();
+        let OldName::Records(records) = plan(&cfg, "box.example.org") else { panic!("not added") };
+        assert_eq!(records[0].to_string(), format!("box.example.org A {}", cfg.ipv4));
+        assert_eq!(records.len(), 1 + usize::from(cfg.ipv6.is_some()));
+        // Names this server answers for already.
+        for here in ["mail.example.com", "example.org", "www.example.org", "admin.example.com", "ns1.mail.example.com"] {
+            assert_eq!(plan(&cfg, here), OldName::Here, "{here}");
+        }
+        assert_eq!(plan(&cfg, "box.example.net"), OldName::Elsewhere);
+        // A second run finds nothing missing. Another type there changes nothing; another address does.
+        let with = |more: &[DnsRecord]| cfg.with(|f| f.records = more.to_vec());
+        assert_eq!(plan(&with(&records), "box.example.org"), OldName::Records(vec![]));
+        let other = |rtype: &str, value: &str| -> DnsRecord {
+            toml::from_str(&format!("name = \"box.example.org\"\ntype = \"{rtype}\"\nvalue = \"{value}\"")).unwrap()
+        };
+        assert_eq!(plan(&with(&[other("TXT", "hello")]), "box.example.org"), OldName::Records(records));
+        assert_eq!(plan(&with(&[other("CNAME", "mail.example.com")]), "box.example.org"), OldName::Records(vec![]));
+        let away = other("A", "203.0.113.9");
+        assert_eq!(plan(&with(std::slice::from_ref(&away)), "box.example.org"), OldName::Conflict(away));
     }
 
     #[test]

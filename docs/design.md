@@ -421,6 +421,7 @@ MTA-STS and DANE both make a sender hold mail back when the certificate is not w
 - **The default certificate.** Without `defaultCertificateId`, Stalwart presents any of its certificates to a client that sends no server name. `apply` names the hostname's, where there is more than one domain. Stalwart keeps the setting on the renewed one.
 - **In effect, not only set.** Stalwart loads both settings only on a reload action, so `apply` sends it, and `check` reads the policy as served and the certificate as presented.
 - **Enforced only when it can hold.** The policy is served for every domain, under each domain's own certificate. While the hostname has no valid certificate and another domain does, the mode is `testing`. With no certificate at all nobody can read the policy, so a new server starts with `enforce`.
+- **Old names too.** A name an address `[[record]]` points here (`Route::OldName`) is in the policy beside Stalwart's own mail exchangers, and so is a hosted domain inside another, which may have been a server's name. A hosted domain with its own zone is not listed, since the policy is public and would show which domains share the server; if it was the old server's name, `migrate` says that strict senders wait a while. Only names Stalwart's certificates cover, by configuration, are listed: waiting for the certificate itself would leave a new server's policy without the old name for up to an hour. After a move, resolvers can hold the old MX record for a day, and a sender that has it may deliver only to a server the policy names. Without such a name `mxHosts` stays empty, so Stalwart fills in its own.
 
 Stalwart publishes a TLSA record moments after it gets a certificate. `apply` and `check` look again for up to 15 seconds before they call one missing. Without a DS record at the parent, senders ignore TLSA.
 
@@ -452,7 +453,7 @@ nginx owns ports 443 and 80. It reads the hostname a client asks for (TLS SNI) w
 
 ```
                       ┌─ mail hostname, autoconfig, autodiscover, ─▶ Stalwart 127.0.0.1:8443
- port 443 ──SNI──▶    │  mta-sts, unknown names, no SNI               (still encrypted, PROXY v1)
+ port 443 ──SNI──▶    │  mta-sts, no SNI                              (still encrypted, PROXY v1)
  nginx ───────────────┼─ admin.<primary domain> ─────────────────▶ posthold panel
                       └─ <domain>, www.<domain> ─────────────────▶ static site (www redirects)
  port 80 ────────────────────────────────────────────────────────▶ redirect to https
@@ -464,6 +465,7 @@ Stalwart keeps its listeners and certificates; its https listener moves to loopb
 | --- | --- | --- |
 | The server hostname (`mail.example.org`) | Stalwart, passed through: webmail, JMAP, `/admin`, `/account` | Stalwart’s, DNS-01 through Knot |
 | Every other name Stalwart publishes (autoconfig, autodiscover, mta-sts) | Stalwart, passed through | Stalwart’s |
+| A name an A, AAAA or CNAME `[[record]]` points here, such as a migrated server's old name | nginx: webmail and discovery redirect to the hostname, the rest is refused | Posthold’s, the domain’s |
 | No SNI | Stalwart, passed through, so mail clients behave as today | Stalwart’s |
 | `admin.<primary domain>` | nginx, then `posthold panel`: the panel, and redirects to Stalwart’s web apps | Posthold’s, the primary domain’s, DNS-01 through Knot |
 | `<domain>` and `www.<domain>` for each mail domain | nginx: static site; www redirects to the bare domain | Posthold’s: Let’s Encrypt, one per domain for it and www, DNS-01 through Knot; self-signed until issued |
@@ -686,21 +688,21 @@ Each new web feature, and each security bug in one, would have stayed Posthold's
 
 ```
                       ┌─ mail hostname, autoconfig, autodiscover, ─▶ Stalwart 127.0.0.1:8443
- port 443 ──SNI──▶    │  mta-sts, unknown names, no SNI               (still encrypted, PROXY v1)
+ port 443 ──SNI──▶    │  mta-sts, no SNI                              (still encrypted, PROXY v1)
  nginx stream ────────┤
                       └─ admin.<primary>, <domain>, www.<domain> ─▶ nginx http, a local socket          
                                                                      (still encrypted, PROXY v1)
  nginx http ──────────┬─ <domain> ──────────────────────────────▶ static site
  (TLS ends here)      ├─ www.<domain> ──────────────────────────▶ 308 to <domain>
                       ├─ admin.<primary> ───────────────────────▶ posthold panel, /run/posthold/panel.sock
-                      └─ any other name on the connection ──────▶ 421
+                      └─ any other name ────────────────────────▶ refused in the handshake; 421 on another's connection
  port 80, nginx http ──────────────────────────────────────────────▶ 308 to https; 404 for unknown names
 ```
 
 - **One renderer.** `NginxConf::render` (`src/nginx.rs`) writes the whole `/etc/nginx/nginx.conf`, as `KnotConf::render` writes `knot.conf`. `NginxConf::new` builds it from `web::routes(&Config)` alone: the `map $ssl_preread_server_name` in `stream`, one `server` block per decrypted name in `http`, and port 80's list of known names. `apply` writes it beside the live file, runs `nginx -t -c` on it, then renames it into place and reloads nginx. It loads the stream module itself and includes only `mime.types`: Debian's `sites-enabled`, `conf.d`, `modules-enabled` and default site are not read. `check` fails when the file differs from what `apply` would write. Hand edits are not supported, as with `knot.conf`. The first line names the Posthold version, so an upgrade rewrites it once.
 - **One port, two stages.** A port that `stream` listens on can't also serve HTTP, so `stream` on 443 passes Posthold's names, still encrypted, to `http` servers on a Unix socket (`listen unix:/run/nginx-posthold/https.sock ssl proxy_protocol`), the setup Stalwart's own nginx guide describes. A socket file left behind by a crash makes nginx's next start fail ("still could not bind()", seen in the bed), so the socket lives in a runtime directory: Posthold's drop-in for Debian's unit, `/etc/systemd/system/nginx.service.d/posthold.conf`, sets `RuntimeDirectory=nginx-posthold`, which systemd removes whenever nginx stops and makes anew at each start. `nginx -t` binds Unix sockets, so `apply` creates the directory before its test. The drop-in also sets `Restart=on-failure`, as the daemon restarted itself: in the bed, nginx killed with SIGKILL was back within seconds. A changed drop-in restarts nginx; `check` compares it too. Those servers end TLS and take the client address from the PROXY header (`set_real_ip_from unix:; real_ip_header proxy_protocol`). The map has `hostnames`, so a name with a trailing dot matches too; names match in any case.
 - **Stalwart's side does not change.** Its https listener stays on `127.0.0.1:8443` and trusts PROXY from `127.0.0.1`. Debian's nginx sends PROXY v1 from `stream` (v2 needs nginx 1.31.4, per Stalwart's nginx guide). Stalwart 1.3.1 parses both: it reads the header with the `proxy-header` crate's default `ParseConfig` (`crates/common/src/network/listen.rs`), which allows v1 and v2.
-- **Unknown names and no SNI go to Stalwart**, as `Routes::route` decides, so mail clients behave as before.
+- **No SNI goes to Stalwart**, so mail clients that send none behave as before. **Unknown names are refused**, as `Routes::route` decides: nginx has no certificate for them and ends the handshake. They went to Stalwart until 0.0.24. An old server's name can lead here before `apply` has it, for a TTL after its record is gone, or from a zone hosted elsewhere, and one request for Nextcloud's address there blocked the sender.
 - **One connection, several names.** A browser reuses an HTTP/2 connection for every name its certificate covers. nginx picks the `server` block by each request's host, so a request for `admin.` on the connection opened for `example.org` reaches the panel. A host with no block on the socket (a Stalwart name) gets the default server's 421, and the browser opens a connection for it; that server rejects TLS handshakes for names it has no certificate for (`ssl_reject_handshake on`). This replaces the daemon's 421 check.
 - **Certificates.** `acme.rs` keeps ordering them and writing `/var/lib/posthold/certs/<domain>.crt` and `.key`. nginx's master process reads them as root, so the keys are root's alone (0600); the chains are 0640, group `posthold-web`, for the panel's Websites page. After an order, `posthold renew` and `apply` reload nginx. Until a domain has a certificate, `apply` writes a self-signed one to the same paths (`acme::placeholder`), so nginx always has the files it names; `acme::read` treats a certificate that is its own issuer as none, so ordering, `check` and the panel still see it as missing. A placeholder that no longer covers every name is made again.
 - **Websites.** `root /var/lib/posthold/www/<domain>`, `index index.html`, `disable_symlinks on` (every symlink answers 403, also links that stay inside the site), GET and HEAD only (405 otherwise), dotfiles answer 404, `charset utf-8` for text types, the placeholder page at `/` until an `index.html` exists (`try_files /index.html @placeholder`), and `X-Content-Type-Options: nosniff`. The panel's upload command uses `rsync -L`, which copies what a link points to. Location headers stay relative (`absolute_redirect off`): nginx would otherwise name the socket's port.
@@ -739,7 +741,7 @@ Run on 18 December 2026 in the test bed. The shared bed's network was IPv4-only 
 - An upgrade from a build of the daemon release (origin/main, with an uploaded `index.html`) to nginx: one `apply` installed nginx, stopped the daemon, started nginx and the panel and removed the old unit. A client fetching the site every 0.2 s missed two fetches, about 0.4 s. The second and third `apply` printed only `apply: done`, and `check` passed.
 - A client at another address: Stalwart logged `listenerId = "https", remoteIp = <client>` for a JMAP sign-in through port 443 (PROXY v1), and nginx's `access.log` and `stream.log` had the client's address through the socket.
 - Webmail answered 200 and JMAP's session 200 through the passthrough; a silent JMAP push connection stayed open for 100 seconds, past every `http` timeout.
-- Website 200, `www.` 308 with the path and query, port 80 308 for known names (Stalwart's too) and 404 for others, POST 405, dotfiles 404, unknown names and no SNI to Stalwart.
+- Website 200, `www.` 308 with the path and query, port 80 308 for known names (Stalwart's too) and 404 for others, POST 405, dotfiles 404, unknown names refused, no SNI to Stalwart.
 - One HTTP/2 connection (a python-h2 client, since curl doesn't reuse connections across names), opened for `example.test`, `www.` or `admin.`, answered each of the three by its own server and 421 for the mail hostname.
 - The panel: `/signin` redirected to Stalwart's login; a session signed with the panel's key got the status page, and "Run check now" went through the queue and came back. The panel's `access.log` lines had no query.
 - Symlinks: absolute and relative links out of the site, a link to the panel's `check.json` and a linked directory were refused, and an `index.html` linking out left the placeholder. Links inside the site are refused too.
@@ -764,6 +766,7 @@ Run on 18 December 2026 in the test bed. The shared bed's network was IPv4-only 
 | Send-only alias (permitted senders, no destination) | Not migrated; reported | Reported |
 | TOTP secrets | Not migrated; reported | See below |
 | `dns/custom.yaml` | Reported; belongs in `posthold.toml` | Reported |
+| The server's own name (`PRIMARY_HOSTNAME`) | `[[record]]` tables that point it here | Added later |
 | DKIM selector `mail` | Replaced by Stalwart's keys | Reported |
 
 TOTP is deliberately left behind. In Mail-in-a-Box it protects only the control panel. In Stalwart, a TOTP on the password also gates IMAP, SMTP and JMAP logins: in the prototype, a migrated TOTP made the user's mail client login fail with HTTP 402 (second factor required). Users re-enroll after creating app passwords for their mail clients.
@@ -776,6 +779,14 @@ Cutover:
 4. After the old NS records expire from caches, run `posthold migrate` again for mail that reached the old server in between. A repeat run skips what an earlier one imported, and users and lists that exist.
 
 **What a repeat run knows.** `/var/lib/posthold/migrated.json` records what earlier runs imported: messages by folder and Message-ID (or, without one, arrival time and size), contacts and events by their Nextcloud address, lists and catch-alls by name. Comparing with the server alone is not enough: what a user moved or deleted there would come back. The record is kept after a failed run too. For a run cut off before it could keep it, messages already in the same mailbox count as imported, and contacts and events are sent with `If-None-Match: *`, so one that is there is never overwritten. A user who had to be created starts with an empty record, and on a server with none of the users the whole record is dropped. Changes made on the old server to something already imported, flags included, are not carried over.
+
+**The old name.** Mail-in-a-Box puts its own name in every domain's MX record, with a TTL of a day. In a real move, public resolvers still served that MX hours after the nameservers changed, while the name itself was gone from the new zone, so senders could not deliver. `migrate` reads the name from the file setup made first, `ssl/<server>-selfsigned-<date>.pem`, as long as the certificate in use (`ssl/ssl_certificate.pem`) names it too. That one alone can't tell: it lists the server among the domains of its zone. Without the file, the one name left that is no hosted domain or service name counts, and otherwise `migrate` asks for the record. It adds A and AAAA records for it through `ConfigEdit::AddRecord`, then runs `apply`. This happens before the mail import, which can take hours. The certificate of the domain, a wildcard, covers a name directly under it, so senders that check it (MTA-STS) accept it; for a deeper name `migrate` says that they won't. 
+
+**The old name on port 443.** Phones and mail apps go on asking the old name for Nextcloud's `/cloud/remote.php/…`. `*.php*` is among Stalwart's `scanBanPaths`, so one request blocks the address, for good, on every port. This happened in the same move. So nginx ends TLS for the old name (`Route::OldName`), refuses names it doesn't know, and Stalwart never sees those requests. `/cloud` and ActiveSync get 503 rather than 404, which a client may take as deleted. The route follows from the `[[record]]` alone, so there is no setting for it. When the new server keeps the old name, its requests have to reach Stalwart; `migrate` and the guide say to remove the accounts first. Stalwart's ban list stays as it is: it stops real scans.
+
+`posthold unblock <address>` exists because a blocked admin can reach neither Stalwart's admin nor the panel's sign-in. It removes each block that covers the address (IPv6 is blocked by /64) and has Stalwart load the list again: removing the entry alone leaves the running server blocking.
+
+`restore` onto another address moves every `[[record]]` that held the old address of the server.
 
 **No invitations.** Over CalDAV, Stalwart invites the guests of every upcoming event it is given, with no header to turn that off. It does so only if the login has the `calendarSchedulingSend` permission, so `migrate` writes contacts and events with an app password that lacks it, which it deletes at the end and which expires after a day in any case.
 

@@ -1,6 +1,10 @@
 //! `posthold.toml`: the single typed source of desired state.
 
-use crate::{paths, records::DnsRecord, system};
+use crate::{
+    paths,
+    records::{DnsRecord, RecordData},
+    system,
+};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::{
     fmt,
@@ -589,6 +593,25 @@ impl Config {
             ConfigEdit::LocalBackup(on) => file.backup.local = *on,
             ConfigEdit::OffSiteBackup(target) => file.backup.s3 = Some(target.clone()),
             ConfigEdit::MoveTo { ipv4, ipv6, s3 } => {
+                // The admin's records that point at this server move with it.
+                let old_v6 = file.ipv6.map(|ip| ip.addr());
+                file.records.retain_mut(|r| match &mut r.data {
+                    RecordData::A { value } if *value == file.ipv4.addr() => {
+                        *value = ipv4.addr();
+                        true
+                    }
+                    RecordData::Aaaa { value } if Some(*value) == old_v6 => match ipv6 {
+                        Some(new) => {
+                            *value = new.addr();
+                            true
+                        }
+                        None => false,
+                    },
+                    _ => true,
+                });
+                // One for the new address may have been added ahead of the move.
+                let mut seen = std::collections::BTreeSet::new();
+                file.records.retain(|r| seen.insert((r.name.clone(), r.data.clone())));
                 file.ipv4 = *ipv4;
                 file.ipv6 = *ipv6;
                 file.backup.s3 = s3.clone();
@@ -655,6 +678,13 @@ impl Config {
     /// The zone that serves `name`, if a hosted zone contains it.
     pub fn zone_of(&self, name: &Fqdn) -> Option<&Fqdn> {
         self.zones().find(|z| name.is_in(z))
+    }
+
+    /// Whether Stalwart's certificates cover `name`: each holds a hosted
+    /// domain and the names one label below it.
+    pub fn mail_certificate_covers(&self, name: &Fqdn) -> bool {
+        let below = |d: &Fqdn| name.as_str().split_once('.').is_some_and(|(_, parent)| parent == d.as_str());
+        self.domains.iter().any(|d| d == name || below(d))
     }
 
     /// What `zone`'s registrar needs so resolvers ask this server: install
@@ -937,6 +967,22 @@ mod tests {
         assert!(www.edited(&ConfigEdit::MoveTo { ipv4, ipv6, s3: None }).unwrap_err().contains("Posthold publishes the AAAA"));
         let moved = www.edited(&ConfigEdit::MoveTo { ipv4, ipv6: None, s3: None }).unwrap();
         assert_eq!((moved.ipv4, moved.ipv6, &moved.backup), (ipv4, None, &Backup::default()));
+        assert_eq!(moved.records, www.records);
+
+        // Records that point at the server itself follow it; others stay.
+        let elsewhere = record("name = \"home.example.com\"\ntype = \"A\"\nvalue = \"203.0.113.24\"");
+        let mut here = cfg.with(|f| (f.ipv6, f.records) = (PublicIpv6::try_from("2a01:4f8::9".to_string()).ok(), vec![elsewhere.clone()]));
+        for r in DnsRecord::pointing_here(&here, &name("box.example.com")).unwrap() {
+            here = here.edited(&ConfigEdit::AddRecord(r)).unwrap();
+        }
+        let shown = |c: &Config| c.records.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let there = here.edited(&ConfigEdit::MoveTo { ipv4, ipv6, s3: None }).unwrap();
+        assert_eq!(shown(&there), [elsewhere.to_string(), "box.example.com A 5.6.7.8".into(), "box.example.com AAAA 2a01:4f8::1".into()]);
+        // Added for the new address ahead of the move.
+        let ahead = here.with(|f| f.records.push(record("name = \"box.example.com\"\ntype = \"A\"\nvalue = \"5.6.7.8\"\nttl = 300")));
+        assert_eq!(shown(&ahead.edited(&ConfigEdit::MoveTo { ipv4, ipv6, s3: None }).unwrap()), shown(&there));
+        let v4_only = here.edited(&ConfigEdit::MoveTo { ipv4, ipv6: None, s3: None }).unwrap();
+        assert_eq!(shown(&v4_only), [elsewhere.to_string(), "box.example.com A 5.6.7.8".into()]);
     }
 
     #[test]

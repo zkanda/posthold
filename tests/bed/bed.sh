@@ -276,6 +276,11 @@ ttl = 300
 name = "example.test"
 type = "TXT"
 value = "posthold-bed-verify"
+
+[[record]]
+name = "older.example.test"
+type = "A"
+value = "45.89.0.10"
 RECORDS
   out ph1 posthold apply || fail "adding test records"
   out ph1 sed -i 's/^ttl = 300$/ttl = 600/' /etc/posthold/posthold.toml
@@ -346,6 +351,7 @@ RECORDS
 
   [ "$(out ph2 knotc zone-read example.test example.test. DNSKEY | awk '/DNSKEY[[:space:]]+257 /{print $NF}' | sort)" = "$signing_key" ] || fail "signing key changed across restore"
   out ph2 knotc zone-read pending.test pending.test. SOA | grep -q 'SOA' || fail "restore did not apply pending zone"
+  [ "$(out ph2 dig +short A older.example.test @127.0.0.1)" = "$pub_prefix.11" ] || fail "a record that pointed at the old server did not move"
   say "ph2: a second apply changes nothing, and check"
   again=$(out ph2 posthold apply) || fail "apply on ph2: $again"
   [ "$again" = "apply: done" ] || fail "apply on ph2 printed more than 'apply: done':"$'\n'"$again"

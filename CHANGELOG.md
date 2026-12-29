@@ -7,6 +7,23 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.25] - 2026-12-29
+
+### Added
+
+- `posthold unblock <address>` lets an address that Stalwart blocked connect again.
+- The guide's Mail-in-a-Box part covers the whole move: the old server's name, contacts and calendars on each device, and what to do when an address is blocked.
+
+### Changed
+
+- A name that one of your A, AAAA or CNAME records points at this server is now answered by nginx: webmail moves to the hostname, and devices that still sync with Mail-in-a-Box there are turned away. Before, one such request made Stalwart block their address.
+- Port 443 refuses names Posthold doesn't know, such as those of a wildcard record or another DNS host. They used to reach Stalwart. Give a name you use its own `[[record]]`.
+
+### Fixed
+
+- `migrate` keeps the old Mail-in-a-Box server's name working: it adds records that point it at this server. Other mail servers can use the old name for a day or more after the move, and their mail was returned. The enforced MTA-STS policy names the old server too while those records exist, so Gmail and Outlook deliver there as well.
+- `restore` onto another address also changes your own `[[record]]` tables that pointed at the old one.
+
 ## [0.0.24] - 2026-12-29
 
 ### Added
@@ -275,7 +292,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.24...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.25...HEAD
+[0.0.25]: https://github.com/zkanda/posthold/compare/v0.0.24...v0.0.25
 [0.0.24]: https://github.com/zkanda/posthold/compare/v0.0.23...v0.0.24
 [0.0.23]: https://github.com/zkanda/posthold/compare/v0.0.22...v0.0.23
 [0.0.22]: https://github.com/zkanda/posthold/compare/v0.0.21...v0.0.22

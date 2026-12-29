@@ -6,10 +6,10 @@
 //! `apply` and `check` use too.
 //!
 //! Port 443 has two stages. `stream` reads the TLS server name without
-//! decrypting: Stalwart's names, unknown names and no name at all go on to
-//! Stalwart still encrypted, with a PROXY header; Posthold's own names go,
-//! also still encrypted and with a PROXY header, to the `http` servers on a
-//! local socket, which end TLS and serve the websites, the `www.` redirects
+//! decrypting: Stalwart's names and no name at all go on to Stalwart still
+//! encrypted, with a PROXY header; every other name goes, also still
+//! encrypted and with a PROXY header, to the `http` servers on a local
+//! socket, which refuse the ones Posthold doesn't know, which end TLS and serve the websites, the `www.` redirects
 //! and the panel. A port that `stream` listens on cannot also serve HTTP.
 
 use crate::{
@@ -28,6 +28,8 @@ enum Kind {
     Redirect(Fqdn),
     /// The panel, on its own socket.
     Panel,
+    /// A name from before a move: redirects to the hostname, and refusals.
+    OldName,
 }
 
 /// One `server` block on the local socket.
@@ -48,6 +50,10 @@ pub struct NginxConf {
     servers: Vec<Server>,
     /// Every name this server answers, Stalwart's included: port 80 redirects them.
     known: Vec<Fqdn>,
+    /// The names passed through to Stalwart, in name order.
+    stalwart: Vec<Fqdn>,
+    /// This server's name, where an old name redirects.
+    hostname: Fqdn,
 }
 
 impl NginxConf {
@@ -55,18 +61,23 @@ impl NginxConf {
         let routes = web::routes(cfg);
         let mut servers = Vec::new();
         let mut known = Vec::new();
+        let mut stalwart = Vec::new();
         for (name, route) in routes.iter() {
             known.push(name.clone());
             let kind = match route {
-                Route::Stalwart => continue,
+                Route::Stalwart => {
+                    stalwart.push(name.clone());
+                    continue;
+                }
                 Route::Site(_) => Kind::Site,
                 Route::RedirectToApex(d) => Kind::Redirect(d.clone()),
                 Route::Panel(_) => Kind::Panel,
+                Route::OldName(_) => Kind::OldName,
             };
             let cert = route.cert_domain().expect("only Stalwart's names have no certificate").clone();
             servers.push(Server { name: name.clone(), kind, cert });
         }
-        NginxConf { ipv6: cfg.ipv6.is_some(), servers, known }
+        NginxConf { ipv6: cfg.ipv6.is_some(), servers, known, stalwart, hostname: cfg.hostname.clone() }
     }
 
     pub fn render(&self) -> String {
@@ -103,13 +114,17 @@ impl NginxConf {
             logs = paths::NGINX_LOG_DIR,
             stream_module = paths::NGINX_STREAM_MODULE,
         );
-        for s in &self.servers {
-            let _ = writeln!(o, "        {} unix:{sock};", s.name);
+        let stalwart = crate::services::Service::MailHttps.local();
+        for name in &self.stalwart {
+            let _ = writeln!(o, "        {name} {stalwart};");
         }
         let _ = write!(
             o,
-            "        # Stalwart's names, unknown names and no name: Stalwart, as mail clients expect.\n        \
-                 default {stalwart};\n    \
+            "        # No name: Stalwart, for mail clients that send none.\n        \
+                 \"\" {stalwart};\n        \
+                 # Posthold's own names, and unknown ones, which are refused there. They never reach\n        \
+                 # Stalwart: it blocks an address that asks for what an old server had.\n        \
+                 default unix:{sock};\n    \
              }}\n\n    \
              # One line per connection, Stalwart's included: who, which name, where to, how much.\n    \
              log_format posthold_stream '$remote_addr [$time_local] \"$ssl_preread_server_name\" $posthold_upstream '\n        \
@@ -118,7 +133,6 @@ impl NginxConf {
              # Per client address: enough for a household or an office behind one address.\n    \
              limit_conn_zone $binary_remote_addr zone=posthold_stream:10m;\n\n    \
              server {{\n",
-            stalwart = crate::services::Service::MailHttps.local(),
             logs = paths::NGINX_LOG_DIR,
         );
         // Dead peers are found by TCP keepalive: silent after 60 s, then probed every 15 s.
@@ -178,7 +192,8 @@ impl NginxConf {
                  # Connections from `stream` above: the client's address is in the PROXY header.\n    \
                  set_real_ip_from unix:;\n    \
                  real_ip_header proxy_protocol;\n\n    \
-                 # A name with no server here: browsers then open a connection for it.\n    \
+                 # A name with no server here is refused; on a connection for another name, browsers\n    \
+                 # then open one for it.\n    \
                  server {{\n        \
                      listen unix:{sock} ssl proxy_protocol default_server;\n        \
                      ssl_reject_handshake on;\n        \
@@ -207,6 +222,11 @@ impl NginxConf {
                              # No symlinks at all, so none leads out of the site.\n        \
                              disable_symlinks on;\n        \
                              add_header X-Content-Type-Options nosniff always;\n        \
+                             # The domain may have been a Mail-in-a-Box server's own name: see its old name below.\n        \
+                             # Before the method check: devices send PROPFIND and POST.\n        \
+                             if ($uri ~ ^/(cloud/remote\\.php|Microsoft-Server-ActiveSync)) {{\n            \
+                                 return 503;\n        \
+                             }}\n        \
                              if ($request_method !~ ^(GET|HEAD)$) {{\n            \
                                  return 405;\n        \
                              }}\n        \
@@ -229,6 +249,37 @@ impl NginxConf {
                 }
                 Kind::Redirect(apex) => {
                     let _ = write!(o, "        return 308 https://{apex}$request_uri;\n    }}\n");
+                }
+                Kind::OldName => {
+                    let _ = write!(
+                        o,
+                        "        # Mail-in-a-Box's webmail, and where apps look for contacts and calendars.\n        \
+                             location = / {{\n            \
+                                 return 308 https://{host}/webmail/;\n        \
+                             }}\n        \
+                             location = /mail {{\n            \
+                                 return 308 https://{host}/webmail/;\n        \
+                             }}\n        \
+                             location ^~ /mail/ {{\n            \
+                                 return 308 https://{host}/webmail/;\n        \
+                             }}\n        \
+                             location ~ ^/(webmail|dav|jmap|\\.well-known/(carddav|caldav|jmap))(/|$) {{\n            \
+                                 return 308 https://{host}$request_uri;\n        \
+                             }}\n        \
+                             # Devices still syncing with the old server. Not 404: some would take that as\n        \
+                             # deleted and drop their copy.\n        \
+                             location ^~ /cloud {{\n            \
+                                 return 503;\n        \
+                             }}\n        \
+                             location ^~ /Microsoft-Server-ActiveSync {{\n            \
+                                 return 503;\n        \
+                             }}\n        \
+                             location / {{\n            \
+                                 return 404;\n        \
+                             }}\n    \
+                         }}\n",
+                        host = self.hostname,
+                    );
                 }
                 Kind::Panel => {
                     let _ = write!(
@@ -284,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_sends_posthold_names_to_the_socket_and_the_rest_to_stalwart() {
+    fn stream_passes_only_stalwarts_names_and_none_to_stalwart() {
         let conf = NginxConf::new(&cfg("mail.example.org", &["example.org", "example.net"])).render();
         let map: Vec<&str> = conf
             .lines()
@@ -298,12 +349,17 @@ mod tests {
             map,
             [
                 "hostnames;",
-                "admin.example.org unix:/run/nginx-posthold/https.sock;",
-                "example.net unix:/run/nginx-posthold/https.sock;",
-                "example.org unix:/run/nginx-posthold/https.sock;",
-                "www.example.net unix:/run/nginx-posthold/https.sock;",
-                "www.example.org unix:/run/nginx-posthold/https.sock;",
-                "default 127.0.0.1:8443;",
+                "autoconfig.example.net 127.0.0.1:8443;",
+                "autoconfig.example.org 127.0.0.1:8443;",
+                "autodiscover.example.net 127.0.0.1:8443;",
+                "autodiscover.example.org 127.0.0.1:8443;",
+                "mail.example.org 127.0.0.1:8443;",
+                "mta-sts.example.net 127.0.0.1:8443;",
+                "mta-sts.example.org 127.0.0.1:8443;",
+                "ua-auto-config.example.net 127.0.0.1:8443;",
+                "ua-auto-config.example.org 127.0.0.1:8443;",
+                "\"\" 127.0.0.1:8443;",
+                "default unix:/run/nginx-posthold/https.sock;",
             ]
         );
         assert!(conf.contains("proxy_protocol on;") && conf.contains("ssl_preread on;"));
@@ -326,6 +382,8 @@ mod tests {
         ] {
             assert!(site.contains(&want), "{want} missing from {site:#?}");
         }
+        let at = |line: &str| site.iter().position(|l| l.starts_with(line)).unwrap();
+        assert!(at("if ($uri ~ ^/(cloud/remote\\.php|") < at("if ($request_method"));
         assert!(site.iter().any(|l| l.starts_with("return 200 \"<!DOCTYPE html>") && l.contains("<h1>example.org</h1>")));
         // The page sits in a double-quoted string: no quote or `$` of its own.
         let page = super::placeholder_page(&Fqdn::try_from("example.org".to_string()).unwrap());
@@ -346,6 +404,25 @@ mod tests {
         assert!(conf.contains("return 308 https://$host$request_uri;"));
         // The hostname is Stalwart's: never decrypted here.
         assert!(!conf.contains("server_name mail.example.org;"));
+    }
+
+    #[test]
+    fn an_old_name_never_reaches_stalwart() {
+        let c = cfg("mail.example.org", &["example.org"]);
+        let old = Fqdn::try_from("box.example.org".to_string()).unwrap();
+        let c = c.with(|f| f.records = crate::records::DnsRecord::pointing_here(&c, &old).unwrap());
+        let conf = NginxConf::new(&c).render();
+        assert!(!conf.contains("        box.example.org 127.0.0.1:8443;"));
+        let old = block(&conf, "box.example.org");
+        for want in [
+            "ssl_certificate /var/lib/posthold/certs/example.org.crt;",
+            "return 308 https://mail.example.org/webmail/;",
+            "location ^~ /cloud {",
+            "location ~ ^/(webmail|dav|jmap|\\.well-known/(carddav|caldav|jmap))(/|$) {",
+        ] {
+            assert!(old.contains(&want), "{want} missing from {old:#?}");
+        }
+        assert_eq!(conf.matches('{').count(), conf.matches('}').count());
     }
 
     #[test]
