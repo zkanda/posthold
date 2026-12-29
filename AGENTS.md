@@ -152,11 +152,15 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
 - `docs/design.md` is the working copy of the design: update it in the same
   PR as the code it describes.
 - `CHANGELOG.md`: each PR that changes what an operator sees adds a line
-  under Unreleased, written for the person running the server. The
-  version-bump PR renames Unreleased to the version and date.
-- A release is a version-bump PR, then a `vX.Y.Z` tag that matches
-  `Cargo.toml`. Run `tests/bed/bed.sh test` on the version-bump branch
-  first. The workflow takes 12–16 minutes.
+  under Unreleased, written for the person running the server. The version
+  bump renames Unreleased to the version and date.
+- A release is a version bump, then a `vX.Y.Z` tag that matches `Cargo.toml`.
+  - A change released right away carries the bump in its own PR, as the last
+    commit. A separate version-bump PR is for releasing several merged PRs.
+  - `tests/bed/bed.sh test` passes once on the final code before the merge. A
+    bump that changes only the version, the changelog and the bug template
+    needs no second run; any other change after the run does.
+  The workflow takes 12–16 minutes.
   Its release notes are that version's CHANGELOG.md section; the workflow
   refuses a tag without one. It leaves a draft: `scripts/publish-release.sh`
   signs and publishes it, on the machine with the signing key
