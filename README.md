@@ -9,6 +9,11 @@
 Posthold turns a fresh Debian 13 server into a complete mail host, and keeps it
 that way.
 
+Running your own mail usually means piecing together a mail server, DNS,
+certificates, spam filtering and backups, then noticing yourself when one
+breaks. Posthold sets them all up together, checks them every night and tells
+you what to fix.
+
 [Website](https://posthold.org) · [Guide](docs/guide.md) · [Releases](https://github.com/zkanda/posthold/releases)
 
 </div>
