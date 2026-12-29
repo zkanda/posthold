@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Signs a draft release made by the release workflow, and publishes it.
+# Signs a draft release made by the release workflow, publishes it, and
+# uploads its changelog and guide to posthold.org (deploy-site.sh).
 #
 #   scripts/publish-release.sh [X.Y.Z]   # default: the version in Cargo.toml
 #
@@ -42,3 +43,7 @@ echo "publishing"
 gh release upload "v$v" "$bin.sig" -R "$repo" --clobber
 gh release edit "v$v" --draft=false --latest -R "$repo" > /dev/null
 echo "published: https://github.com/$repo/releases/tag/v$v"
+
+# The release is out, whatever happens here.
+{ git -C "$root" fetch -q origin tag "v$v" && "$root/scripts/deploy-site.sh" "v$v"; } \
+  || { echo "v$v is published, but posthold.org is not updated; run: scripts/deploy-site.sh v$v" >&2; exit 1; }

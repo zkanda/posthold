@@ -39,21 +39,16 @@ Then serve it, since the pages use absolute links (`/guide/`):
 
 ## Deploy
 
-Websites are uploaded over SFTP (see [Websites](../docs/guide.md#websites) in the guide). From the
-repository root:
-
 ```bash
-rsync -rtv --chown=root:root --exclude README.md --exclude og.html --exclude guide.template.html site/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/
-rsync -rtv --chown=root:root --mkpath assets/fonts/*.woff2 root@mail.posthold.org:/var/lib/posthold/www/posthold.org/fonts/
-rsync -tv --chown=root:root CHANGELOG.md root@mail.posthold.org:/var/lib/posthold/www/posthold.org/changelog.txt
-mkdir -p /tmp/guide && cp -r docs/screenshots /tmp/guide/
-mise x aqua:jgm/pandoc@3.14 -- pandoc docs/guide.md --from gfm --template site/guide.template.html \
-  --metadata pagetitle=guide -o /tmp/guide/index.html
-rsync -rtv --chown=root:root --chmod=D755,F644 /tmp/guide/ root@mail.posthold.org:/var/lib/posthold/www/posthold.org/guide/
+scripts/deploy-site.sh          # the last commit, or name one: v0.0.22
 ```
 
-`--chown=root:root` keeps your local user's id off the server. The changelog is served as
-plain text without a charset, so keep `CHANGELOG.md` to ASCII.
+It builds the guide, uploads the home page, the changelog and the guide with
+rsync, and checks that posthold.org shows them. Publishing a release runs it
+for that release; run it yourself when only the home page changed.
+
+The changelog is served as plain text without a charset, so keep
+`CHANGELOG.md` to ASCII.
 
 ## Releases
 
@@ -68,7 +63,8 @@ scripts/publish-release.sh          # the version in Cargo.toml, or name one: 0.
 
 It downloads the draft, checks its SHA-256 and `version` file, signs the
 binary, checks the signature against `SIGNING_KEY` in `src/release.rs`, then
-uploads the `.sig` and publishes the release.
+uploads the `.sig` and publishes the release. Then it updates posthold.org
+(Deploy, above).
 
 Until it is published, a draft is invisible to installs and upgrades, so no
 server sees a release without its signature.
