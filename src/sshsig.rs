@@ -5,6 +5,7 @@
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::Engine;
 use sha2::{Digest, Sha512};
+use std::str::FromStr;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -17,9 +18,9 @@ const HASH: &[u8] = b"sha512";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicKey([u8; 32]);
 
-impl TryFrom<&str> for PublicKey {
-    type Error = String;
-    fn try_from(line: &str) -> Result<Self> {
+impl FromStr for PublicKey {
+    type Err = String;
+    fn from_str(line: &str) -> Result<Self> {
         let mut words = line.split_whitespace();
         let (Some("ssh-ed25519"), Some(b64)) = (words.next(), words.next()) else {
             return Err(format!("{line:?} is not an ssh-ed25519 public key"));
@@ -130,6 +131,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::{PublicKey, verify};
+    use std::str::FromStr;
 
     // A throwaway key: `ssh-keygen -Y sign -n posthold-release` over MESSAGE.
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICtteFMgPRYStrj9Ypj3ZC7sYjUdBQrJwTUuGFe7gTN9 test";
@@ -143,7 +145,7 @@ AAtzc2gtZWQyNTUxOQAAAEBBpbZOYDn6F0sRWfTHeTu879cmTqK/Ttg2djM6HmK90kP84x
 ";
 
     fn key() -> PublicKey {
-        PublicKey::try_from(KEY).unwrap()
+        PublicKey::from_str(KEY).unwrap()
     }
 
     #[test]
@@ -155,7 +157,7 @@ AAtzc2gtZWQyNTUxOQAAAEBBpbZOYDn6F0sRWfTHeTu879cmTqK/Ttg2djM6HmK90kP84x
     fn refuses_other_message_namespace_or_key() {
         assert!(verify(&key(), "posthold-release", b"hello posthold!\n", SIG).is_err());
         assert!(verify(&key(), "file", MESSAGE, SIG).is_err());
-        let other = PublicKey::try_from("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBrX/VK5ERN7NJejIRi+0Egu7xsGj0tgtI1EeOvm31C6").unwrap();
+        let other = PublicKey::from_str("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBrX/VK5ERN7NJejIRi+0Egu7xsGj0tgtI1EeOvm31C6").unwrap();
         assert!(verify(&other, "posthold-release", MESSAGE, SIG).is_err());
     }
 
@@ -169,8 +171,8 @@ AAtzc2gtZWQyNTUxOQAAAEBBpbZOYDn6F0sRWfTHeTu879cmTqK/Ttg2djM6HmK90kP84x
 
     #[test]
     fn public_keys_parse() {
-        assert!(PublicKey::try_from("ssh-rsa AAAAB3NzaC1yc2E").is_err());
-        assert!(PublicKey::try_from("ssh-ed25519").is_err());
-        assert!(PublicKey::try_from("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICtteFMgPRYStrj9Ypj3ZC7sYjUdBQrJwTUuGFe7gT").is_err());
+        assert!(PublicKey::from_str("ssh-rsa AAAAB3NzaC1yc2E").is_err());
+        assert!(PublicKey::from_str("ssh-ed25519").is_err());
+        assert!(PublicKey::from_str("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICtteFMgPRYStrj9Ypj3ZC7sYjUdBQrJwTUuGFe7gT").is_err());
     }
 }
