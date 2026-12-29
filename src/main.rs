@@ -114,9 +114,10 @@ impl<'a> Command<'a> {
             | Self::Restore
             | Self::Renew
             | Self::Upgrade
-            | Self::Migrate(_)
-            | Self::Unblock(_) => true,
+            | Self::Migrate(_) => true,
             // Queue takes the lock per edit, and waits for services that take their own lock.
+            // Unblock changes nothing Posthold keeps, and must work during a long migration.
+            Self::Unblock(_) => false,
             Self::Queue | Self::Check | Self::Validate | Self::Panel | Self::Report | Self::Help | Self::Version => false,
         }
     }

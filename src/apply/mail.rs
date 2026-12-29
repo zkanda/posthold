@@ -883,7 +883,12 @@ impl Encryption {
         let mode = if hosts.is_some() || valid.is_empty() { PolicyEnforcement::Enforce } else { PolicyEnforcement::Testing };
         // Resolvers can hold an old MX record for a day after a move. A sender
         // that has it delivers only if the policy names that server too.
-        let mut old = web::routes(cfg).iter().filter(|(_, r)| matches!(r, web::Route::OldName(_))).map(|(n, _)| n.to_string()).peekable();
+        // It may be a hosted domain itself, such as box.example.org beside
+        // example.org. A name without a certificate would promise too much.
+        let old_names = web::routes(cfg).iter().filter(|(_, r)| matches!(r, web::Route::OldName(_))).map(|(n, _)| n);
+        let below = cfg.domains.iter().filter(|d| !cfg.zones().any(|z| z == *d));
+        let covered = |n: &&Fqdn| valid.iter().any(|c| c.names.iter().any(|name| covers(name, n)));
+        let mut old = old_names.chain(below).filter(covered).map(|n| n.to_string()).filter(|n| !exchangers.contains(n)).peekable();
         let own_only = old.peek().is_none();
         let served = StsPolicy { mode, mx: exchangers.iter().cloned().chain(old).collect() };
         // With none, the list stays empty and Stalwart fills in its own names.
@@ -1377,11 +1382,20 @@ mod tests {
         // An old name is in the policy as long as a record points it here.
         let old = Fqdn::try_from("box.example.com".to_string()).unwrap();
         let moved = config().with(|f| f.records = crate::records::DnsRecord::pointing_here(&config(), &old).unwrap());
-        let compare = |cfg: &Config, policies| Encryption::compare(cfg, &[], &[], None, &own, policies, 100).policy;
+        let wildcard = cert("b", &["*.example.com", "example.com"], 200);
+        let compare =
+            |cfg: &Config, policies| Encryption::compare(cfg, &[], std::slice::from_ref(&wildcard), None, &own, policies, 100).policy;
+        let named = |cfg: &Config| compare(cfg, policies(Enforce, Enforce)).map(|p| p.mx.into_iter().collect::<Vec<_>>());
         let both = StsPolicy { mode: Enforce, mx: [config().hostname.to_string(), old.to_string()].into() };
         assert_eq!(compare(&moved, policies(Enforce, Enforce)), Some(both.clone()));
         assert_eq!(compare(&moved, [both.clone(), both.clone()]), None);
         assert_eq!(compare(&config(), [both.clone(), both]), Some(StsPolicy { mode: Enforce, mx: BTreeSet::new() }));
+        // Also when it is a hosted domain; not when no certificate covers it.
+        let hosted = config().with(|f| f.domains.push(old.clone()));
+        assert_eq!(named(&hosted), Some(vec![old.to_string(), config().hostname.to_string()]));
+        let deep = Fqdn::try_from("box.mail2.example.com".to_string()).unwrap();
+        let deep = config().with(|f| f.records = crate::records::DnsRecord::pointing_here(&config(), &deep).unwrap());
+        assert_eq!(named(&deep), None);
     }
 
     /// A domain as `apply` leaves it, published through the DNS server `server`.

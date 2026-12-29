@@ -685,13 +685,34 @@ impl Stalwart {
     /// Removes every block that covers `ip`, and returns them. The running
     /// server keeps its own copy of the list, so it loads that again.
     pub fn unblock(&self, ip: IpAddr) -> Result<Vec<String>> {
-        let blocks: Vec<_> = self.get::<BlockedIp>()?.into_iter().filter(|b| covers(&b.value.address, ip)).collect();
+        let blocks: Vec<_> = self.blocks()?.into_iter().filter(|b| covers(&b.value.address, ip)).collect();
         for b in &blocks {
             self.destroy(b.id)?;
         }
         // Also when none is listed: one removed in Stalwart's admin may still be in force.
         self.act("ReloadBlockedIps")?;
         Ok(blocks.iter().map(|b| b.value.address.to_string()).collect())
+    }
+
+    /// Every block. They have no end date, so there can be more than Stalwart
+    /// returns to one `get`.
+    fn blocks(&self) -> Result<Vec<Obj<BlockedIp>>> {
+        const PAGE: usize = 100;
+        let mut all = Vec::new();
+        loop {
+            let query = json!({ "position": all.len(), "limit": PAGE });
+            let page = self.call(json!([["x:BlockedIp/query", query, "0"]]))?;
+            let ids = page.first().and_then(|p| p["ids"].as_array()).ok_or("x:BlockedIp/query: no ids")?;
+            if ids.is_empty() {
+                return Ok(all);
+            }
+            let found = objects_in(&self.call(json!([["x:BlockedIp/get", { "ids": ids }, "0"]]))?)?;
+            // One that ended in between is missing; its place still counts, or the loop would not end.
+            if found.len() < ids.len() {
+                return Err("the list of blocks changed while it was read; run it again".into());
+            }
+            all.extend(found);
+        }
     }
 
     fn act(&self, action: &str) -> Result<()> {

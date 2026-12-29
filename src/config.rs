@@ -609,6 +609,9 @@ impl Config {
                     },
                     _ => true,
                 });
+                // One for the new address may have been added ahead of the move.
+                let mut seen = std::collections::BTreeSet::new();
+                file.records.retain(|r| seen.insert((r.name.clone(), r.data.clone())));
                 file.ipv4 = *ipv4;
                 file.ipv6 = *ipv6;
                 file.backup.s3 = s3.clone();
@@ -968,6 +971,9 @@ mod tests {
         let shown = |c: &Config| c.records.iter().map(|r| r.to_string()).collect::<Vec<_>>();
         let there = here.edited(&ConfigEdit::MoveTo { ipv4, ipv6, s3: None }).unwrap();
         assert_eq!(shown(&there), [elsewhere.to_string(), "box.example.com A 5.6.7.8".into(), "box.example.com AAAA 2a01:4f8::1".into()]);
+        // Added for the new address ahead of the move.
+        let ahead = here.with(|f| f.records.push(record("name = \"box.example.com\"\ntype = \"A\"\nvalue = \"5.6.7.8\"\nttl = 300")));
+        assert_eq!(shown(&ahead.edited(&ConfigEdit::MoveTo { ipv4, ipv6, s3: None }).unwrap()), shown(&there));
         let v4_only = here.edited(&ConfigEdit::MoveTo { ipv4, ipv6: None, s3: None }).unwrap();
         assert_eq!(shown(&v4_only), [elsewhere.to_string(), "box.example.com A 5.6.7.8".into()]);
     }

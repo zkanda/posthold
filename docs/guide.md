@@ -537,8 +537,8 @@ can no longer send as it, and forwarding to outside addresses fails SPF
 Other mail servers can go on using the old name for a day or more after the
 nameservers change, and would return mail if it led nowhere. So `migrate`
 reads the name from the copied certificate, adds `[[record]]` tables that
-point it at this server, and runs `apply`. If its domain is not hosted here,
-`migrate` says what to change instead.
+point it at this server, and runs `apply`. If it can't tell the name, or its
+domain is not hosted here, `migrate` says what to do instead.
 
 At the old name:
 
