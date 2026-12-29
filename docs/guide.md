@@ -215,6 +215,11 @@ reloads nginx. `check` fails when a certificate has a sixth of its
 lifetime left, when one is missing although the domain is delegated, and when
 a site does not answer with its stored certificate.
 
+Stalwart orders its own certificates: one for the server's name, which mail
+clients see, and one per other domain, for `autoconfig`, `autodiscover` and
+`mta-sts` there. Those wait for the nameservers too. `apply` and the hourly
+renewal turn them on, Stalwart renews them, and `check` has a line for each.
+
 The certificates' keys are root's alone: nginx's master process reads them.
 The panel sees read-only copies of `posthold.toml`, the websites and the
 certificates (not the keys); Stalwart's and Knot's data are hidden from it.

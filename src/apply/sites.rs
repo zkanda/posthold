@@ -418,6 +418,9 @@ pub fn renew(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     if let Err(e) = caa(cfg, report) {
         report.pending(Component::Knot, format!("CAA not updated: {e}"));
     }
+    if let Err(e) = renew_stalwart_certificates(cfg, report) {
+        report.pending(Component::Stalwart, format!("mail certificates not checked: {e}"));
+    }
     let (issued, failed) = certificates(cfg, report);
     certificates_need_reload(cfg, issued)?;
     for done in units::keep_nginx().catch_up()? {

@@ -7,6 +7,10 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Every domain now gets a certificate for mail setup, not only the one the server's name is in. Without it, mail apps could not set themselves up from an address in the other domains, and other servers could not read those domains' MTA-STS policy. The first `apply` orders the missing ones; a new domain waits until its nameservers point here, and the hourly renewal orders it then. `check` has a line for each.
+
 ## [0.0.22] - 2026-12-29
 
 ### Changed
