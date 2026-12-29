@@ -120,7 +120,8 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/miab.rs`: Mail-in-a-Box migration (users, aliases, Maildir, Nextcloud DAV)
 - `templates/panel/`, `assets/`: the panel's pages, stylesheet and fonts
 - `tests/bed/`: the end-to-end test bed; `tests/make_miab_fixture.py` builds a synthetic Mail-in-a-Box data directory
-- `scripts/publish-release.sh`: signs and publishes a release's draft
+- `scripts/publish-release.sh`: signs and publishes a release's draft, then runs `deploy-site.sh`
+- `scripts/deploy-site.sh`: uploads posthold.org's home page, changelog and guide
 - `site/`: the posthold.org home page, served by Posthold as a website (`site/README.md`)
 
 Builds with Rust 1.98 or newer (required by Stalwart's crates).
@@ -163,7 +164,7 @@ Builds with Rust 1.98 or newer (required by Stalwart's crates).
   The workflow takes 12–16 minutes.
   Its release notes are that version's CHANGELOG.md section; the workflow
   refuses a tag without one. It leaves a draft: `scripts/publish-release.sh`
-  signs and publishes it, on the machine with the signing key
+  signs and publishes it and updates posthold.org, on the machine with the signing key
   (`site/README.md`, Releases).
 
 ## A real server
