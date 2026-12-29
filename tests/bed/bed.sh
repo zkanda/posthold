@@ -170,6 +170,18 @@ out() { run "$@" </dev/null 2>&1; }
 # Whether a server's sshd has this setting.
 sshd_says() { grep -qx "$2" <<<"$(out "$1" sshd -T)"; }
 
+# What port 25 presents, to a client that asks for mail.example.test or for no name.
+smtp_cert() {
+  out "$1" sh -c "echo QUIT | openssl s_client -connect 127.0.0.1:25 -starttls smtp $2 2>/dev/null | openssl x509"
+}
+
+# DANE: the record for port 25 names the key that port 25 presents.
+dane_matches() {
+  local key
+  key=$(smtp_cert "$1" '-servername mail.example.test' | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1)
+  grep -qi "TLSA[[:space:]]*3 1 1 $key" <<<"$(out "$1" knotc zone-read example.test _25._tcp.mail.example.test. TLSA | tr -d '()')"
+}
+
 # Migrates a synthetic Mail-in-a-Box into a server, twice, with changes in
 # between: tests/bed/migrate.sh has the expectations.
 migrate() {
@@ -220,6 +232,16 @@ test_all() {
   say "ph1: SSH still accepts passwords, as root has no usable key"
   sshd_says ph1 'passwordauthentication yes' || fail "install turned SSH passwords off without a usable key"
   grep -q '^warn system: SSH accepts passwords, and root has no SSH key' <<<"$(out ph1 posthold check)" || fail "expected an SSH warning"
+
+  say "ph1: other servers must encrypt: DANE and MTA-STS"
+  dane_matches ph1 || fail "the TLSA record is not port 25's key"
+  grep -q '^mode: enforce' <<<"$(out ph1 curl -fsS --resolve mta-sts.example.test:443:127.0.0.1 https://mta-sts.example.test/.well-known/mta-sts.txt)" ||
+    fail "MTA-STS is not enforced"
+
+  say "ph1: a kernel update waits for a reboot"
+  out ph1 touch /run/reboot-required
+  grep -q '^warn system: a security update needs a reboot' <<<"$(out ph1 posthold check)" || fail "expected a reboot warning"
+  out ph1 rm /run/reboot-required
 
   say "ph1: repair live firewall drift with the file still correct"
   out ph1 nft add counter inet posthold bed_unused >/dev/null
@@ -350,6 +372,15 @@ RECORDS
   out ph2 curl -fsS --resolve autoconfig.pending.test:443:127.0.0.1 \
     'https://autoconfig.pending.test/mail/config-v1.1.xml?emailaddress=me@pending.test' | grep -q '<hostname>mail.example.test' ||
     fail "autoconfig for pending.test"
+
+  say "ph2: with two certificates, port 25 presents the server's own"
+  dane_matches ph2 || fail "the TLSA record is not port 25's key"
+  # Stalwart picks at random without a default, anew at each start.
+  for tries in 1 2 3; do
+    out ph2 systemctl restart stalwart
+    out ph2 posthold check >/dev/null || fail "check after restarting Stalwart"
+    [ "$(smtp_cert ph2 -noservername)" = "$(smtp_cert ph2 '-servername mail.example.test')" ] || fail "a sender without SNI got another certificate"
+  done
 
   say "ph2: ownership survived restore, removing a TXT preserves SPF"
   local txt

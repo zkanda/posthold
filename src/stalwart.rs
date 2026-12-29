@@ -8,14 +8,14 @@ use crate::{http, paths, system};
 use base64::Engine;
 use registry::{
     schema::{
-        enums::{MtaIpStrategy, NetworkListenerProtocol, OAuthGrantType, OAuthScope, ServiceProtocol},
+        enums::{MtaIpStrategy, NetworkListenerProtocol, OAuthGrantType, OAuthScope, PolicyEnforcement, ServiceProtocol},
         prelude::Id as RegistryId,
         structs::{
-            Account, AcmeProvider, Application, CertificateManagement, DkimSignature, DnsManagement, DnsServer, Domain, MailingList,
-            MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener, OAuthClient,
+            Account, AcmeProvider, Application, Certificate, CertificateManagement, DkimSignature, DnsManagement, DnsServer, Domain,
+            MailingList, MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener, OAuthClient,
         },
     },
-    types::{list::List, map::Map},
+    types::{datetime::UTCDateTime, list::List, map::Map},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -55,6 +55,7 @@ objects!(
     Account,
     AppPassword,
     Application,
+    Certificate,
     DkimSignature,
     DnsServer,
     Domain,
@@ -141,6 +142,36 @@ pub enum DomainPatch<'a> {
 
 impl Patch for DomainPatch<'_> {
     type Of = Domain;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AcmeProviderPatch {
+    ReuseKey(bool),
+}
+
+impl Patch for AcmeProviderPatch {
+    type Of = AcmeProvider;
+}
+
+/// A certificate in Stalwart's registry, without its private key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCertificate {
+    pub id: Id<Certificate>,
+    /// Its names; a wildcard as `*.example.com`.
+    pub names: Vec<String>,
+    /// Seconds since 1970.
+    pub expires: i64,
+}
+
+impl StoredCertificate {
+    fn parse(item: &Value) -> Result<Self> {
+        let bad = |what: &str| format!("x:Certificate/get: {what}");
+        let names = item["subjectAlternativeNames"].as_object().ok_or_else(|| bad("no names"))?;
+        let expires: UTCDateTime =
+            serde_json::from_value(item["notValidAfter"].clone()).map_err(|e| bad(&format!("notValidAfter: {e}")))?;
+        Ok(StoredCertificate { id: id_in(Certificate::NAME, item)?, names: names.keys().cloned().collect(), expires: expires.timestamp() })
+    }
 }
 
 #[derive(Serialize)]
@@ -539,6 +570,50 @@ impl Stalwart {
         self.set("DataRetention", Change::Update(SINGLETON, patch)).map(|_| ())
     }
 
+    /// The ACME providers, and whether each keeps a certificate's key when it renews.
+    pub fn acme_providers(&self) -> Result<Vec<(Id<AcmeProvider>, bool)>> {
+        // Named properties: the account's key stays in Stalwart.
+        let resp = self.call(json!([["x:AcmeProvider/get", {"properties": ["id", "reuseKey"]}, "0"]]))?;
+        list_in(AcmeProvider::NAME, &resp)?.iter().map(|p| Ok((id_in(AcmeProvider::NAME, p)?, p["reuseKey"] == true))).collect()
+    }
+
+    /// Every certificate Stalwart holds, without its private key.
+    pub fn certificates(&self) -> Result<Vec<StoredCertificate>> {
+        let properties = ["id", "subjectAlternativeNames", "notValidAfter"];
+        let resp = self.call(json!([["x:Certificate/get", {"properties": properties}, "0"]]))?;
+        list_in(Certificate::NAME, &resp)?.iter().map(StoredCertificate::parse).collect()
+    }
+
+    /// The certificate for a client that names no server, or one Stalwart has none for.
+    pub fn default_certificate(&self) -> Result<Option<Id<Certificate>>> {
+        self.singleton("SystemSettings", &["defaultCertificateId"])?["defaultCertificateId"].as_str().map(Id::parse).transpose()
+    }
+
+    pub fn set_default_certificate(&self, id: Id<Certificate>) -> Result<()> {
+        self.set("SystemSettings", Change::Update(SINGLETON, json!({ "defaultCertificateId": id.to_string() })))?;
+        self.act("ReloadTlsCertificates")
+    }
+
+    /// The mode of the MTA-STS policy Stalwart serves for every domain.
+    pub fn mta_sts(&self) -> Result<PolicyEnforcement> {
+        serde_json::from_value(self.singleton("MtaSts", &["mode"])?["mode"].clone()).map_err(|e| format!("x:MtaSts/get: {e}"))
+    }
+
+    /// The mode in the policy other servers read. It is the one set only after a reload.
+    pub fn served_mta_sts(&self) -> Result<PolicyEnforcement> {
+        let url = format!("{}/.well-known/mta-sts.txt", self.base);
+        let mut resp = self.agent.get(&url).call().map_err(|e| format!("GET {url}: {e}"))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(PolicyEnforcement::Disable);
+        }
+        policy_mode(&resp.body_mut().read_to_string().map_err(|e| format!("GET {url}: {e}"))?)
+    }
+
+    pub fn set_mta_sts(&self, mode: PolicyEnforcement) -> Result<()> {
+        self.set("MtaSts", Change::Update(SINGLETON, json!({ "mode": mode })))?;
+        self.act("ReloadSettings")
+    }
+
     /// Those of `protocols` that Stalwart advertises, in SRV records and autoconfig.
     pub fn advertised(&self, protocols: &[ServiceProtocol]) -> Result<Vec<ServiceProtocol>> {
         let settings = self.singleton("SystemSettings", &["services"])?;
@@ -590,7 +665,21 @@ impl Stalwart {
 
     /// Has Stalwart load its web applications again.
     pub fn update_apps(&self) -> Result<()> {
-        self.set("Action", Change::Create(json!({ "@type": "UpdateApps" }))).map(|_| ())
+        self.act("UpdateApps")
+    }
+
+    fn act(&self, action: &str) -> Result<()> {
+        self.set("Action", Change::Create(json!({ "@type": action }))).map(|_| ())
+    }
+}
+
+/// The `mode` line of an MTA-STS policy (RFC 8461).
+fn policy_mode(text: &str) -> Result<PolicyEnforcement> {
+    match text.lines().find_map(|l| l.strip_prefix("mode:")).map(str::trim) {
+        Some("enforce") => Ok(PolicyEnforcement::Enforce),
+        Some("testing") => Ok(PolicyEnforcement::Testing),
+        Some("none") => Ok(PolicyEnforcement::Disable),
+        other => Err(format!("the MTA-STS policy has mode {other:?}")),
     }
 }
 
@@ -906,6 +995,13 @@ mod tests {
         assert_eq!(serde_json::to_value(strategy).unwrap(), json!({ "ipLookupStrategy": MtaIpStrategy::V4Only }));
         let ips: List<MtaConnectionIpHost> = List::default();
         assert_eq!(serde_json::to_value(MtaConnectionStrategyPatch::LocalIps(&ips)).unwrap(), json!({ "localIps": ips }));
+        assert_eq!(serde_json::to_value(AcmeProviderPatch::ReuseKey(true)).unwrap(), json!({ "reuseKey": true }));
+        let stored = json!({ "id": "b", "subjectAlternativeNames": { "*.a.b": true }, "notValidAfter": "2027-03-16T20:18:05Z" });
+        let stored = StoredCertificate::parse(&stored).unwrap();
+        assert_eq!((stored.names, stored.expires), (vec!["*.a.b".to_string()], 1_805_228_285));
+        assert_eq!(policy_mode("version: STSv1\r\nmode: enforce\r\nmx: a.b\r\n"), Ok(PolicyEnforcement::Enforce));
+        assert!(policy_mode("version: STSv1").is_err());
+        assert!(StoredCertificate::parse(&json!({ "id": "b", "subjectAlternativeNames": {} })).is_err());
         let app = ApplicationPatch { resource_url: "file:///x".into(), enable: true };
         assert_eq!(serde_json::to_value(app).unwrap(), json!({ "resourceUrl": "file:///x", "enable": true }));
         let listener =

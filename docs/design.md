@@ -214,7 +214,7 @@ Knot is authoritative for every hosted domain, and no one edits zone files. Post
 
 Posthold owns each zone’s CAA record: `iodef` to `postmaster@`, and one `issue` per ACME account that orders certificates in the zone, pinned by `accounturi`. Stalwart’s account comes from its registry; Posthold registers its own before it writes the record. Until every account is registered the record holds `iodef` only, so no first order is refused. When Stalwart wrote CAA, it pinned only its own account, and Let’s Encrypt refused every website certificate.
 
-Each domain is a Stalwart `Domain` with `dnsManagement: Automatic`, `publishRecords` set to every record type Stalwart offers except CAA, and `dnsServerId` pointing at a single `DnsServer::Tsig` (Knot on `127.0.0.1:53`, `hmac-sha256`). Stalwart then publishes the records, keeps them in sync with its config, and rotates DKIM keys once each new key is visible in DNS.
+Each domain is a Stalwart `Domain` with `dnsManagement: Automatic`, `publishRecords` set to Stalwart's defaults without CAA and with TLSA, and `dnsServerId` pointing at a single `DnsServer::Tsig` (Knot on `127.0.0.1:53`, `hmac-sha256`). Stalwart then publishes the records, keeps them in sync with its config, and rotates DKIM keys once each new key is visible in DNS.
 
 The Knot settings Posthold renders, simplified:
 
@@ -320,6 +320,7 @@ Stalwart does all mail, calendar, contacts and spam work, configured by Posthold
 | TLS certificates | Stalwart ACME, DNS-01 through Knot | Port 443 stays with nginx; no port 80 challenge |
 | Mail submission | Port 465, implicit TLS | One port; RFC 8314 prefers implicit TLS |
 | Mail access | IMAP on 993; JMAP, CalDAV, CardDAV, ActiveSync on 443 | POP3 and ManageSieve are off; JMAP covers Sieve |
+| Encryption from other servers | MTA-STS enforced, and TLSA records (DANE) | Both hold as long as the certificate does, which `check` watches |
 | DKIM | Automatic keys, rotated by Stalwart through Knot | No manual key handling |
 | Client setup | Autoconfig, Autodiscover and SRV records, published by Stalwart | Clients configure themselves from an email address |
 | Spam | Stalwart's built-in filter at defaults; the AI classifier stays off | No mail leaves the server for scoring |
@@ -360,6 +361,8 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
 | Firewall | The nftables ruleset is not loaded | Built |
+| Encryption from other servers | An ACME provider makes a new key at each renewal, the hostname's certificate is not the default where there are several domains, or MTA-STS has another mode than `Encryption::compare` wants | Built |
+| Reboot | `warn` while `/run/reboot-required` exists; unattended-upgrades' kernel hook makes it | Built |
 | SSH | `warn` when sshd accepts passwords, with the command that turns them off once root has a key | Built |
 | Reverse DNS | The PTR record for `ipv4` is missing or does not name the hostname. Install's preflight and `check` ask the same function (`install::reverse_dns_of`); a failed lookup is `info` | Built |
 | IPv6 | With `ipv6` set: the address is on no interface of this host, or its PTR record is not the hostname; without it, a lookup error is a warning | Built |
@@ -409,6 +412,17 @@ Install creates the repository password, takes the first local backup, and print
 The bucket must have S3 object lock, so a stolen key cannot delete the backups. Most providers only offer it when the bucket is created; setup refuses a bucket without it. Setup makes new objects locked for 30 days in governance mode, unless the bucket already locks for 30 days or more, and sets a lifecycle rule that deletes data a day after it is unused and unlocked. The rule leaves out delete-marker cleanup (`ExpiredObjectDeleteMarker`): Backblaze B2 accepts it only paired with an expiration by days, which would hide current data, and removes orphan markers itself. On other providers the markers stay; they hold no data. A lock counts from upload, so each backup extends the lock of every object still in use once fewer than 7 days are left; otherwise mail older than a month would sit unlocked. rustic needs no lock files and its backups never delete, so it works under object lock; pruning only adds delete markers. Uploads carry Content-MD5, which object lock requires. Governance mode was chosen over compliance so that locked data can be deleted early, at the cost that a key allowed to bypass governance can delete it too.
 
 `posthold restore` on a fresh server asks where the backup is: the bucket, or a directory holding a copy of `/var/backups/posthold`. It installs the pinned versions and reads the newest snapshot. It runs `knotc zone-restore +journal`, then `stalwart --restore-backup`, then `apply`, a first backup and `check`. It asks for the new server’s IPv4 and IPv6 and, when either changed, prints the new glue records. The restored database also holds the backup task that made the snapshot; restore removes it. After an attack on the bucket, the repository as it was before is copied out of the locked versions (for example `rclone copy --s3-version-at`) and restored from that directory. In container tests, restores onto new addresses from the locked bucket and from a copied local repository each brought back every message (3 users, 8 mailboxes each), the same DKIM keys and the same DNSSEC keys, so the DS records stay valid.
+
+### Encryption from other mail servers
+
+MTA-STS and DANE both make a sender hold mail back when the certificate is not what they promise, so each promise is tied to what keeps it true (`Encryption` in `src/apply/mail.rs`):
+
+- **The key stays.** Stalwart publishes `3 1 1` TLSA records, the hash of the certificate's key. By default it makes a new key at each renewal and then replaces the record, so for up to a TTL resolvers would serve a record for the old key. `apply` sets `reuseKey` on the ACME provider, before it has Stalwart publish any TLSA record.
+- **The default certificate.** Without `defaultCertificateId`, Stalwart presents any of its certificates to a client that sends no server name. `apply` names the hostname's, where there is more than one domain. Stalwart keeps the setting on the renewed one.
+- **In effect, not only set.** Stalwart loads both settings only on a reload action, so `apply` sends it, and `check` reads the policy as served and the certificate as presented.
+- **Enforced only when it can hold.** The policy is served for every domain, under each domain's own certificate. While the hostname has no valid certificate and another domain does, the mode is `testing`. With no certificate at all nobody can read the policy, so a new server starts with `enforce`.
+
+Stalwart publishes a TLSA record moments after it gets a certificate. `apply` and `check` look again for up to 15 seconds before they call one missing. Without a DS record at the parent, senders ignore TLSA.
 
 ### Security
 

@@ -25,9 +25,9 @@ use crate::{
 };
 use registry::schema::{
     enums::{AcmeChallengeType, DkimRotationStage, MtaIpStrategy, OAuthGrantType, OAuthScope},
-    enums::{DnsRecordType, NetworkListenerProtocol, ServiceProtocol},
+    enums::{DnsRecordType, NetworkListenerProtocol, PolicyEnforcement, ServiceProtocol},
     structs::{
-        AcmeProvider, Application, CertificateManagement, CertificateManagementProperties, DkimSignature, DnsManagement,
+        AcmeProvider, Application, Certificate, CertificateManagement, CertificateManagementProperties, DkimSignature, DnsManagement,
         DnsManagementProperties, DnsServer, Domain, MailingList, MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener,
         OAuthClient, Task, TaskStatus,
     },

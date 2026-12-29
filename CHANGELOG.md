@@ -11,6 +11,16 @@ request renames that section to the new version.
 
 - `install` and `restore` turn off SSH password sign-in when root already has an SSH key. Without a key they leave it on and say so.
 - `check` warns when SSH accepts passwords, with the command that turns them off. An upgrade changes nothing by itself; if your server accepts passwords, the next nightly mail mentions it once.
+- `check` warns when a security update, such as a new kernel, needs a reboot to take effect.
+- DANE: Posthold publishes TLSA records for the mail server, so servers that check them deliver only over encryption to this very server. They count once the domain's DS record is at the registrar. Certificates now keep their key when they renew, so the records stay valid.
+
+### Changed
+
+- MTA-STS is enforced instead of in testing mode: servers that follow it no longer deliver mail here without verified encryption. `check` has a line for it.
+
+### Fixed
+
+- With more than one domain, a mail server that did not say which name it wanted could be shown another domain's certificate. It now always gets the one for the server's name.
 
 ## [0.0.23] - 2026-12-29
 

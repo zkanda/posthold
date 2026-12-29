@@ -214,6 +214,7 @@ pub(super) fn check(cfg: &Config, r: &mut Report) -> Result<()> {
 
     check_firewall(r);
     check_ssh(r);
+    check_reboot(r);
 
     let drift = files_drift(cfg);
     let line = if drift.is_empty() {
@@ -272,6 +273,19 @@ fn check_firewall(r: &mut Report) {
     r.check(false, "firewall", format!("{}; `posthold apply` fixes it", what.join("; ")))
         .help(title, detail)
         .fix(Fix::run("posthold apply"));
+}
+
+/// Security updates install themselves, but a new kernel runs only after a reboot.
+fn check_reboot(r: &mut Report) {
+    let needed = std::path::Path::new(paths::REBOOT_REQUIRED).exists();
+    let (level, line) =
+        if needed { (Level::Warn, "a security update needs a reboot to take effect") } else { (Level::Ok, "no reboot needed for updates") };
+    r.push(level, "system", line)
+        .help(
+            "The server needs a reboot",
+            "A security update, usually the kernel, is installed but not running yet. Mail and websites are away for a minute or two; other servers try again.",
+        )
+        .fix(Fix::run("systemctl reboot"));
 }
 
 /// Whether SSH accepts passwords. `apply` leaves that alone: someone may
