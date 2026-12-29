@@ -573,6 +573,15 @@ impl Stalwart {
         }
     }
 
+    /// The status a page of a web application answers, without signing in.
+    pub fn page(&self, path: &str) -> Result<u16> {
+        match self.agent.get(&format!("{}{path}", self.base)).call() {
+            Ok(r) => Ok(r.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(e) => Err(format!("GET {path}: {e}")),
+        }
+    }
+
     /// Has Stalwart load its web applications again.
     pub fn update_apps(&self) -> Result<()> {
         self.set("Action", Change::Create(json!({ "@type": "UpdateApps" }))).map(|_| ())

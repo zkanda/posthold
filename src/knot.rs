@@ -21,7 +21,7 @@ use std::{
     iter::Peekable,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     process::Command,
-    str::Bytes,
+    str::{Bytes, FromStr},
     time::Duration,
 };
 
@@ -117,9 +117,9 @@ impl KnotConf {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DnsName(String);
 
-impl TryFrom<&str> for DnsName {
-    type Error = String;
-    fn try_from(s: &str) -> Result<Self> {
+impl FromStr for DnsName {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self> {
         let name = s.strip_suffix('.').unwrap_or(s);
         if (name.is_empty() && s != ".") || name.starts_with('.') || name.contains("..") || name.contains(char::is_whitespace) {
             return Err(format!("invalid DNS name {s:?}"));
@@ -299,7 +299,7 @@ impl Value {
             s.parse().map_err(|_| format!("unexpected {s:?}"))
         }
         fn name(field: &[u8]) -> Result<DnsName> {
-            DnsName::try_from(text(field)?)
+            DnsName::from_str(text(field)?)
         }
         Ok(match (kind, fields) {
             (Kind::A, [ip]) => Value::A(parsed(ip)?),
@@ -529,7 +529,7 @@ fn zone_line(line: &str) -> Result<(RrsetKey, Served)> {
     }
     let ttl = field()?;
     let kind = Kind::from(field()?);
-    let owner = DnsName::try_from(owner).map_err(fail)?;
+    let owner = DnsName::from_str(owner).map_err(fail)?;
     let ttl = Ttl(ttl.parse().map_err(|_| fail(format!("{ttl:?} is not a TTL")))?);
     let records = lex(rest).map_err(fail)?;
     let [fields] = records.as_slice() else { return Err(fail("no data".into())) };
@@ -618,7 +618,7 @@ pub fn zone_file(text: &str) -> Result<Vec<FileRecord>> {
         }
         let rest = if is_ttl(rest.first()?) { &rest[1..] } else { rest };
         let (kind, rdata) = rest.split_first()?;
-        let owner = DnsName::try_from(std::str::from_utf8(owner).ok()?).ok()?;
+        let owner = DnsName::from_str(std::str::from_utf8(owner).ok()?).ok()?;
         Some(FileRecord { key: RrsetKey { owner, kind: Kind::from(std::str::from_utf8(kind).ok()?) }, fields: rdata.to_vec() })
     };
     lex(text)?
@@ -971,14 +971,14 @@ impl Knot {
     /// TTL. Takes owners `Fqdn` rejects, such as `_acme-challenge.` names.
     pub fn add_txt(&self, zone: &Fqdn, owner: &str, ttl: u32, value: &str) -> Result<()> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
-        self.edit(zone, &[Action::Add { owner: DnsName::try_from(owner)?, ttl: Ttl(ttl), rdata }]).map(|_| ())
+        self.edit(zone, &[Action::Add { owner: DnsName::from_str(owner)?, ttl: Ttl(ttl), rdata }]).map(|_| ())
     }
 
     /// Removes the one TXT value `add_txt` added, in its own transaction.
     /// A value already gone is not an error: `Ok(false)`.
     pub fn remove_txt(&self, zone: &Fqdn, owner: &str, value: &str) -> Result<bool> {
         let rdata = Rdata::Txt(TxtValue::try_from(value.to_string())?);
-        let changed = self.edit(zone, &[Action::Remove { owner: DnsName::try_from(owner)?, rdata }])?;
+        let changed = self.edit(zone, &[Action::Remove { owner: DnsName::from_str(owner)?, rdata }])?;
         Ok(changed.contains(&true))
     }
 
@@ -1075,7 +1075,7 @@ mod tests {
     use super::*;
 
     fn key(owner: &str, kind: &str) -> RrsetKey {
-        RrsetKey { owner: DnsName::try_from(owner).unwrap(), kind: Kind::from(kind) }
+        RrsetKey { owner: DnsName::from_str(owner).unwrap(), kind: Kind::from(kind) }
     }
 
     fn fqdn(s: &str) -> Fqdn {

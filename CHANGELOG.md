@@ -7,6 +7,11 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Webmail and Stalwart's `/admin` no longer stop working after about 10 days. Stalwart unpacked them into `/tmp`, where Debian deletes files nobody has used for 10 days; they are now in `/var/lib/stalwart/tmp`. The first `apply` restarts Stalwart once. On an older version, `systemctl restart stalwart` brings them back for another 10 days.
+- `check` asks for a webmail page and reports one that doesn't load; `apply` has Stalwart load the webmail again.
+
 ## [0.0.20] - 2026-12-21
 
 ### Added

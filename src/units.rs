@@ -623,12 +623,14 @@ pub fn stalwart(cfg: &Config) -> String {
             ("User", s("stalwart")),
             ("Group", s("stalwart")),
             ("Environment", format!("STALWART_HOSTNAME={}", cfg.hostname)),
+            ("Environment", format!("TMPDIR={}", paths::STALWART_TMP)),
             ("EnvironmentFile", format!("-{}", paths::BOOTSTRAP_ENV)),
             ("ExecStart", format!("{} --config={}", paths::STALWART_BIN, paths::STALWART_CONF)),
             ("AmbientCapabilities", s("CAP_NET_BIND_SERVICE")),
             ("CapabilityBoundingSet", s("CAP_NET_BIND_SERVICE")),
             ("NoNewPrivileges", s("yes")),
-            ("StateDirectory", s("stalwart")),
+            // The second is `paths::STALWART_TMP`; systemd makes both.
+            ("StateDirectory", s("stalwart stalwart/tmp")),
             ("LogsDirectory", s("stalwart")),
             ("LimitNOFILE", s("65536")),
             ("Restart", s("on-failure")),
@@ -742,6 +744,10 @@ mod tests {
         }
         assert!(queue_path().contains(&format!("PathExistsGlob={}/*.json\n", paths::PANEL_QUEUE)));
         assert!(stalwart(&cfg).contains(&format!("ExecStart={} --config={}\n", paths::STALWART_BIN, paths::STALWART_CONF)));
+        // Stalwart unpacks its web apps where systemd made it a folder.
+        let tmp = paths::STALWART_TMP.strip_prefix("/var/lib/").unwrap();
+        assert!(stalwart(&cfg).contains(&format!("\nEnvironment=TMPDIR={}\n", paths::STALWART_TMP)));
+        assert!(stalwart(&cfg).contains(&format!("\nStateDirectory=stalwart {tmp}\n")));
         // Timers are enabled; their services are started by them.
         for t in [backup_timer(), report_timer(), renew_timer()] {
             assert!(t.ends_with("\n[Install]\nWantedBy=timers.target\n") && t.contains("Persistent=true\n"), "{t}");

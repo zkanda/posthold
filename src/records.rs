@@ -464,7 +464,7 @@ value = "2001:db8::1"
     }
 
     fn key(owner: &str, kind: Kind) -> RrsetKey {
-        RrsetKey { owner: owner.try_into().unwrap(), kind }
+        RrsetKey { owner: owner.parse().unwrap(), kind }
     }
 
     #[test]
