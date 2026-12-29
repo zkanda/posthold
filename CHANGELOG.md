@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.25] - 2026-12-29
+
 ### Added
 
 - `posthold unblock <address>` lets an address that Stalwart blocked connect again.
@@ -290,7 +292,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.24...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.25...HEAD
+[0.0.25]: https://github.com/zkanda/posthold/compare/v0.0.24...v0.0.25
 [0.0.24]: https://github.com/zkanda/posthold/compare/v0.0.23...v0.0.24
 [0.0.23]: https://github.com/zkanda/posthold/compare/v0.0.22...v0.0.23
 [0.0.22]: https://github.com/zkanda/posthold/compare/v0.0.21...v0.0.22
