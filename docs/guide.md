@@ -90,7 +90,7 @@ nothing.
 3. Copies itself to `/usr/local/bin/posthold`, then installs Debian packages:
    knot, nftables, unattended-upgrades. apt's output shows only if it fails.
 4. Generates the TSIG key Stalwart signs its DNS updates with.
-5. Downloads Stalwart 1.3.1 and verifies its pinned SHA-256.
+5. Downloads Stalwart 1.4.0 and verifies its pinned SHA-256.
 6. Writes the nftables ruleset (25, 53, 80, 443, 465, 993 and sshd's ports)
    as its own table, `inet posthold`. Other tables already loaded, such as
    Docker's or fail2ban's, stay; but `/etc/nftables.conf` is Posthold's, so
@@ -494,7 +494,7 @@ can no longer send as it, and forwarding to outside addresses fails SPF
   your domains is down whenever it is.
 - **Forwarding to another provider fails SPF.** This covers `postmaster@`
   and any alias or list with an outside address, such as one that forwards
-  to Gmail. Stalwart 1.3.1 does not rewrite the envelope sender (SRS) and
+  to Gmail. Stalwart 1.4.0 does not rewrite the envelope sender (SRS) and
   signs only its own users' mail with DKIM. So a forwarded message arrives
   only if its sender signed it with DKIM, as Gmail's and Microsoft's DMARC
   reports are; Gmail refuses the rest. Spam sent to these addresses is

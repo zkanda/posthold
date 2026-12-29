@@ -233,22 +233,9 @@ version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
- "aws-lc-sys 0.48.0",
+ "aws-lc-sys",
  "untrusted 0.7.1",
  "zeroize",
-]
-
-[[package]]
-name = "aws-lc-sys"
-version = "0.47.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
-dependencies = [
- "cc",
- "cmake",
- "dunce",
- "fs_extra",
- "pkg-config",
 ]
 
 [[package]]
@@ -1072,9 +1059,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "encodify"
-version = "1.0.3"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab7f638cb35e10aa08efd439d11ddcbeef7d52dd987c4956a6ff2cc1061020f3"
+checksum = "f92334f4c594236f80f4f6a59d60d5c800fcac843a74c773602d862fa35d5390"
 dependencies = [
  "memchr",
  "simdutf8",
@@ -1149,13 +1136,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
 name = "event_macro"
 version = "1.0.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.4.0#8bfeff87acb50e58a4a101fc65802dee424736d6"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -1226,12 +1213,6 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
-
-[[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "futures"
@@ -1451,9 +1432,9 @@ dependencies = [
 
 [[package]]
 name = "hashify"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04a037b1848eada162d6534c206770180e6bfc0eaa97292250c3e7179d8b1f73"
+checksum = "f1966622962302c79db357eb51f3ef711f31f484722dabda3fb1874d5edd82eb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1731,6 +1712,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_casemap"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a6f143e9349267b80ae071a6ec25d4797c45756d8b2671a8b24b7b25b81ab94"
+dependencies = [
+ "icu_casemap_data",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
+ "potential_utf",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_casemap_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71a5c321208537711696af55bc2ab5dad939e4f6e0aef92dd6a2555deceedf3a"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1738,6 +1741,7 @@ checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
 dependencies = [
  "displaydoc",
  "potential_utf",
+ "serde",
  "utf8_iter",
  "yoke",
  "zerofrom",
@@ -1752,6 +1756,7 @@ checksum = "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0"
 dependencies = [
  "displaydoc",
  "litemap",
+ "serde",
  "tinystr",
  "writeable",
  "zerovec",
@@ -1806,6 +1811,8 @@ checksum = "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514"
 dependencies = [
  "displaydoc",
  "icu_locale_core",
+ "serde",
+ "stable_deref_trait",
  "writeable",
  "yoke",
  "zerofrom",
@@ -2086,8 +2093,8 @@ dependencies = [
 
 [[package]]
 name = "jmap-tools"
-version = "1.3.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
+version = "1.4.0"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.4.0#8bfeff87acb50e58a4a101fc65802dee424736d6"
 dependencies = [
  "serde",
  "serde_json",
@@ -2170,9 +2177,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libredox"
@@ -2265,26 +2272,25 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lz4_flex"
-version = "0.14.2"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
 
 [[package]]
 name = "mail-auth"
-version = "0.17.2"
+version = "0.17.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e5a606e46c842aae19523dfec2842c968d4f9f8bbcf9563933837bb3cf2540d"
+checksum = "8c8f7a42acddc72f4e46ca4159bd90d318fadd76f6bbd5def34034bd6ac7afa8"
 dependencies = [
  "aws-lc-rs",
- "aws-lc-sys 0.47.0",
  "encodify",
- "getrandom 0.2.17",
  "getrandom 0.4.4",
  "hashify",
  "hickory-resolver",
  "idna",
  "mail-parser",
  "memchr",
+ "once_cell",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -2294,9 +2300,9 @@ dependencies = [
 
 [[package]]
 name = "mail-builder"
-version = "2.0.2"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "066112dbd8dc56cfff1dac9b11af2fafbd6ecc178c9856e86d34389c61bb39c5"
+checksum = "956dd27aa9e2b5b77e8805bef47f9c54e72cd2927bc75cdf6b504665238f3a37"
 dependencies = [
  "encodify",
  "gethostname",
@@ -2305,9 +2311,9 @@ dependencies = [
 
 [[package]]
 name = "mail-parser"
-version = "1.0.6"
+version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6379255df2007202a5aa9999f2fccbff6d74607e04a5692d708eda01c366a1c7"
+checksum = "4829854403a7f51f98df2a6d82eb772f808bb5e47b00bf3d553b2bbe85d76475"
 dependencies = [
  "encodify",
  "encoding_rs",
@@ -2546,7 +2552,7 @@ dependencies = [
  "log",
  "md-5 0.11.0",
  "percent-encoding",
- "quick-xml",
+ "quick-xml 0.42.0",
  "reqsign-core",
  "serde",
  "serde_json",
@@ -2604,7 +2610,7 @@ dependencies = [
  "log",
  "md-5 0.11.0",
  "opendal-core",
- "quick-xml",
+ "quick-xml 0.42.0",
  "reqsign-aws-v4",
  "reqsign-core",
  "reqsign-file-read-tokio",
@@ -2820,6 +2826,8 @@ version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
+ "serde_core",
+ "writeable",
  "zerovec",
 ]
 
@@ -2897,6 +2905,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quick_cache"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2906,6 +2923,18 @@ dependencies = [
  "foldhash",
  "hashbrown 0.17.2",
  "parking_lot 0.12.5",
+]
+
+[[package]]
+name = "quick_cache"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bf42689db56e1988eb14837165702f166f594d42935d3a6e60b9038584a9506"
+dependencies = [
+ "equivalent",
+ "foldhash",
+ "hashbrown 0.17.2",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
@@ -2962,7 +2991,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3116,8 +3145,8 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "registry"
-version = "1.3.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
+version = "1.4.0"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.4.0#8bfeff87acb50e58a4a101fc65802dee424736d6"
 dependencies = [
  "ahash",
  "compact_str",
@@ -3157,7 +3186,7 @@ dependencies = [
  "http",
  "log",
  "percent-encoding",
- "quick-xml",
+ "quick-xml 0.42.0",
  "reqsign-core",
  "rust-ini",
  "serde",
@@ -3175,7 +3204,7 @@ dependencies = [
  "bytes",
  "http",
  "log",
- "quick-xml",
+ "quick-xml 0.42.0",
  "reqsign-aws-core",
  "reqsign-core",
  "serde",
@@ -3428,7 +3457,7 @@ dependencies = [
  "nix",
  "pariter",
  "path-dedot",
- "quick_cache",
+ "quick_cache 0.7.0",
  "rand",
  "rayon",
  "runtime-format",
@@ -3469,7 +3498,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3550,7 +3579,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3927,8 +3956,8 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smtp-report"
-version = "1.3.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
+version = "1.4.0"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.4.0#8bfeff87acb50e58a4a101fc65802dee424736d6"
 dependencies = [
  "flate2",
  "hashify",
@@ -3936,7 +3965,7 @@ dependencies = [
  "mail-builder",
  "mail-parser",
  "memchr",
- "quick-xml",
+ "quick-xml 0.43.0",
  "serde",
  "serde_json",
  "simdutf8",
@@ -4115,7 +4144,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4184,6 +4213,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
+ "serde_core",
  "zerovec",
 ]
 
@@ -4195,9 +4225,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -4206,7 +4236,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -4348,8 +4378,8 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trc"
-version = "1.3.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
+version = "1.4.0"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.4.0#8bfeff87acb50e58a4a101fc65802dee424736d6"
 dependencies = [
  "ahash",
  "compact_str",
@@ -4388,8 +4418,8 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "types"
-version = "1.3.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
+version = "1.4.0"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.4.0#8bfeff87acb50e58a4a101fc65802dee424736d6"
 dependencies = [
  "blake3",
  "compact_str",
@@ -4500,8 +4530,8 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utils"
-version = "1.3.1"
-source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.3.1#711a43325094162de8aec4ad58bd404d1018ddf8"
+version = "1.4.0"
+source = "git+https://github.com/stalwartlabs/stalwart?tag=v1.4.0#8bfeff87acb50e58a4a101fc65802dee424736d6"
 dependencies = [
  "ahash",
  "arcstr",
@@ -4511,6 +4541,7 @@ dependencies = [
  "form_urlencoded",
  "futures",
  "hashify",
+ "icu_casemap",
  "idna",
  "jiff 1.1.1",
  "libc",
@@ -4518,7 +4549,7 @@ dependencies = [
  "memchr",
  "nohash-hasher",
  "psl",
- "quick_cache",
+ "quick_cache 1.0.0",
  "reqwest",
  "rkyv",
  "rustls",
@@ -4530,7 +4561,8 @@ dependencies = [
  "tokio-rustls",
  "trc",
  "url",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
+ "writeable",
  "xxhash-rust",
 ]
 
@@ -4710,7 +4742,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4829,6 +4861,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -5056,6 +5097,7 @@ dependencies = [
  "displaydoc",
  "yoke",
  "zerofrom",
+ "zerovec",
 ]
 
 [[package]]
@@ -5064,6 +5106,7 @@ version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40"
 dependencies = [
+ "serde",
  "yoke",
  "zerofrom",
  "zerovec-derive",
@@ -5082,9 +5125,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

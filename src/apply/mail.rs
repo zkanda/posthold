@@ -302,7 +302,7 @@ enum PostmasterChange {
 
 /// postmaster@ each hosted domain Stalwart has, with what it still needs:
 /// required by RFC 5321, and where DMARC, TLS-RPT and CAA reports go. A list
-/// forwarding to admin_email, and to no one else. Stalwart 1.3.1 does not
+/// forwarding to admin_email, and to no one else. Stalwart 1.4.0 does not
 /// rewrite the envelope sender (no SRS), so forwarded mail fails SPF at the
 /// admin's mailbox and arrives only if its sender signed it with DKIM.
 fn postmasters<'a>(cfg: &'a Config, domains: &[Obj<Domain>], lists: &[Obj<MailingList>]) -> Vec<(&'a Fqdn, Option<PostmasterChange>)> {
