@@ -96,7 +96,7 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/changes.rs`: typed apply events for the CLI and root queue
 - `src/findings.rs`: `check`'s typed results, for the CLI, the nightly mail and the panel
 - `src/report.rs`: `posthold report`, the nightly status mail
-- `src/stalwart.rs`: JMAP registry client over Stalwart's own `registry` crate (tag v1.3.1)
+- `src/stalwart.rs`: JMAP registry client over Stalwart's own `registry` crate (tag v1.4.0)
 - `src/knot.rs`: typed `knot.conf` and control-socket record transactions
 - `src/records.rs`: custom DNS records, the `[[record]]` tables
 - `src/dns.rs`: a minimal DNS client for install's and `check`'s lookups
@@ -108,6 +108,7 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/upgrade.rs`: `posthold upgrade`
 - `src/sshsig.rs`: checks release signatures (`ssh-keygen -Y sign`)
 - `src/backup.rs`: `backup`, `backup setup` and `restore`
+- `src/http.rs`: what the HTTP clients share: the system's root certificates, statuses as answers
 - `src/s3.rs`: the bucket's object lock, lifecycle and retention calls
 - `src/rustic_s3.rs`: the off-site repository's storage: S3 through OpenDAL, with only S3 compiled in
 - `src/web.rs`: `Routes`, the typed table of which name goes where on port 443

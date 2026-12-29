@@ -117,7 +117,7 @@ Stalwart's management types are generated Rust (`crates/registry/src/schema/stru
 
 The prototype found four rules for using the crate:
 
-- **Rust 1.98 or newer.** Stalwart 1.3.1's dependencies need it.
+- **Rust 1.98 or newer.** Stalwart 1.4.0's dependencies need it.
 - **Parse from JSON text, not from a parsed value.** Dates, IP addresses and ids deserialize from borrowed strings, so `serde_json::from_value` fails and `from_str` works.
 - **Strip server-set properties before a create.** The types carry `createdAt` and `credentialId`, which Stalwart refuses in a create ("Cannot modify server set property").
 - **Build without the `enterprise` feature.** The release binary sends three enterprise-only fields (`memberTenantId`, `directoryId`, `allowScimProvisioning`). Posthold leaves them at their defaults and never writes them, and the drift check lists them separately instead of failing.
@@ -195,7 +195,7 @@ A third test on 17 December 2026 upgraded the same server from v0.0.4 to v0.0.6 
 
 `apply` now keeps `postmaster@` each domain as a mailing list forwarding to `admin_email`. Stalwart 1.3.0 does not rewrite the envelope sender, so forwarded mail fails SPF at the admin’s mailbox and arrives only if its sender signed it with DKIM; Gmail’s and Microsoft’s reports are signed. Spam sent to `postmaster@` is forwarded from the server’s IP. A local postmaster mailbox avoids both, at the cost of one more mailbox to read; forwarding was chosen.
 
-The same holds for any alias or list that forwards outside. Stalwart 1.3.1 has no SRS and no ARC signing; its DKIM2 would fix forwarding, but receivers don't check it yet. By default it DKIM-signs only mail from its own signed-in users (`MtaStageData.dkimSignDomain`). Signing all incoming mail with the primary domain's key would let forwarded copies pass Gmail's "SPF or DKIM" rule without SRS. The rule is evaluated once per message, so mail delivered locally would be signed too, and forwarded spam would carry the domain's signature. Not done until someone needs it.
+The same holds for any alias or list that forwards outside. Stalwart 1.4.0 has no SRS and no ARC signing; its DKIM2 would fix forwarding, but receivers don't check it yet. By default it DKIM-signs only mail from its own signed-in users (`MtaStageData.dkimSignDomain`). Signing all incoming mail with the primary domain's key would let forwarded copies pass Gmail's "SPF or DKIM" rule without SRS. The rule is evaluated once per message, so mail delivered locally would be signed too, and forwarded spam would carry the domain's signature. Not done until someone needs it.
 
 Sending as a shared address: Stalwart lets a user send from their own addresses and their groups' addresses (in SMTP and JMAP), not from mailing lists'. Mail-in-a-Box's permitted senders and send-only aliases would map to a user alias (one sender) or a group (several, whose mail lands in a shared folder). `MtaStageAuth.mustMatchSender` could allow more, but in SMTP only, not in webmail. `migrate` reports these and creates nothing for them.
 

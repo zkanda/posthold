@@ -11,6 +11,7 @@ use crate::{
     config::{Config, ConfigFile, Delegation, Email, Fqdn, PublicIpv4, PublicIpv6},
     dns,
     findings::{Level, Report},
+    http,
     knot::Knot,
     paths, release,
     stalwart::Stalwart,
@@ -322,17 +323,18 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
 /// Downloads `url`, refusing more than `max` bytes.
 fn download_at_most(url: &str, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
+    let resp = http::config()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
         .build()
+        .new_agent()
         .get(url)
         .call()
-        .map_err(|e| format!("download failed: {e}"))?
-        .into_reader()
-        .take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("download failed: {e}"))?;
+        .map_err(|e| format!("download failed: {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("download failed: {url}: status {}", resp.status()));
+    }
+    resp.into_body().into_reader().take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("download failed: {e}"))?;
     if bytes.len() as u64 > max {
         return Err(format!("download failed: {url} is larger than {max} bytes"));
     }

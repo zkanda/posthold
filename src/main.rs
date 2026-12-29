@@ -12,6 +12,7 @@ mod desired;
 mod dns;
 mod findings;
 mod firewall;
+mod http;
 mod install;
 mod knot;
 mod miab;

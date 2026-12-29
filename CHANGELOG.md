@@ -7,6 +7,15 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Changed
+
+- Stalwart 1.4.0, with the security fixes of 1.3.2 and 1.4.0. Among them: the TLS handshake signature is checked on DANE deliveries, OAuth clients that register themselves can no longer get full access through the device sign-in, and one message can no longer use up the server's memory through a Sieve script. `apply` restarts Stalwart once. Stalwart's new public calendar links need permissions that its upgrade doesn't add to existing servers; see its [release notes](https://github.com/stalwartlabs/stalwart/releases/tag/v1.4.0).
+- The webmail is Bulwark 1.26.3, which Stalwart 1.4.0 needs. It fixes actions in a shared mailbox that could reach a message in the wrong one.
+
+### Fixed
+
+- `install` and `restore` work again on a new server. Stalwart's project removed the 1.3.1 download that 0.0.21 asks for.
+
 ## [0.0.21] - 2026-12-29
 
 ### Fixed

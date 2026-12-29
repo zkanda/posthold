@@ -36,7 +36,7 @@ use rustic_backend::local::LocalBackend;
 use rustic_core::{
     BackupOptions, ConfigOptions, Credentials, KeepOptions, KeyOptions, LocalDestination, LsOptions, OpenStatus, PathList, PruneOptions,
     PrunePlan, Repository, RepositoryBackends, RepositoryOptions, RestoreOptions, SnapshotOptions,
-    jiff::{ToSpan, Zoned},
+    jiff::{ToSpan, ZonedDateTime},
 };
 use serde::{Deserialize, Serialize};
 
@@ -566,7 +566,7 @@ fn upload(cfg: &Config, store: &Store, secrets: &BackupSecrets) -> Result<Saved>
     // Retention, then prune what no snapshot needs any more.
     let repo = repo.drop_index();
     let keep = KeepOptions::default().keep_daily(KEEP_DAILY).keep_weekly(KEEP_WEEKLY).keep_monthly(KEEP_MONTHLY);
-    let now = Zoned::now();
+    let now = ZonedDateTime::now();
     let all = repo.get_all_snapshots().map_err(rustic_err("listing snapshots"))?;
     let count = all.len();
     let forget: Vec<_> =
@@ -623,7 +623,7 @@ pub fn newest_age_hours(store: &Store) -> Result<Option<i64>> {
     }
     let repo = open(store, &secrets)?;
     let newest = repo.get_all_snapshots().map_err(rustic_err("listing snapshots"))?.into_iter().map(|s| s.time).max();
-    Ok(newest.map(|t| (Zoned::now().timestamp().as_second() - t.timestamp().as_second()) / 3600))
+    Ok(newest.map(|t| (ZonedDateTime::now().timestamp().as_second() - t.timestamp().as_second()) / 3600))
 }
 
 /// The bucket's object lock, for `check`: the first call there, so its error

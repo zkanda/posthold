@@ -150,7 +150,42 @@ impl WriteBackend for S3Repo {
 #[cfg(test)]
 mod tests {
     use super::S3Repo;
-    use rustic_core::{FileType, Id};
+    use crate::config::BackupTarget;
+    use rustic_core::{FileType, Id, ReadBackend};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    /// OpenDAL signs only with a crypto feature turned on; without it, it
+    /// compiles and every request fails.
+    #[test]
+    fn requests_are_signed() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = BackupTarget {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()).try_into().unwrap(),
+            region: "us-east-1".into(),
+            bucket: "phbackup".to_string().try_into().unwrap(),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                s.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            String::from_utf8(request).unwrap().to_lowercase()
+        });
+        // An empty bucket has no `config`: a repository not created yet.
+        let found = S3Repo::new(&target, "/posthold", "key", "secret").unwrap().list_with_size(FileType::Config);
+        assert_eq!(found.unwrap(), []);
+        let request = server.join().unwrap();
+        assert!(request.starts_with("head /phbackup/posthold/config "), "{request}");
+        assert!(request.contains("authorization: aws4-hmac-sha256 credential=key/"), "{request}");
+    }
 
     #[test]
     fn restic_layout() {
