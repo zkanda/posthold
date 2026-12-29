@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use std::{
+    collections::BTreeSet,
     fmt,
     net::{IpAddr, Ipv4Addr},
 };
@@ -853,16 +854,16 @@ struct Encryption {
     /// The hostname's certificate, when it is not the default and another
     /// domain has one too: Stalwart then picks any for a sender that names no server.
     default: Option<Id<Certificate>>,
-    /// The MTA-STS mode to set.
-    mode: Option<PolicyEnforcement>,
+    /// The MTA-STS policy to set.
+    policy: Option<StsPolicy>,
 }
 
 impl Encryption {
     fn read(cfg: &Config, s: &Stalwart) -> Result<Self> {
         // As in effect: set but not loaded yet counts as not set.
         let default = s.default_certificate()?.filter(|_| cfg.domains.len() < 2 || presented_by_default(cfg));
-        let modes = [s.mta_sts()?, s.served_mta_sts()?];
-        Ok(Self::compare(cfg, &s.acme_providers()?, &s.certificates()?, default, modes, acme::now()))
+        let policies = [s.mta_sts()?, s.served_mta_sts()?];
+        Ok(Self::compare(cfg, &s.acme_providers()?, &s.certificates()?, default, &s.mail_exchangers()?, policies, acme::now()))
     }
 
     fn compare(
@@ -870,7 +871,8 @@ impl Encryption {
         providers: &[(Id<AcmeProvider>, bool)],
         certificates: &[StoredCertificate],
         default: Option<Id<Certificate>>,
-        modes: [PolicyEnforcement; 2],
+        exchangers: &BTreeSet<String>,
+        policies: [StsPolicy; 2],
         now: i64,
     ) -> Self {
         let valid: Vec<_> = certificates.iter().filter(|c| c.expires > now).collect();
@@ -878,11 +880,18 @@ impl Encryption {
         // Another domain's certificate serves the policy even when the
         // hostname has none: enforced, it would then stop all mail there.
         // With no certificate at all, nobody can read the policy.
-        let want = if hosts.is_some() || valid.is_empty() { PolicyEnforcement::Enforce } else { PolicyEnforcement::Testing };
+        let mode = if hosts.is_some() || valid.is_empty() { PolicyEnforcement::Enforce } else { PolicyEnforcement::Testing };
+        // Resolvers can hold an old MX record for a day after a move. A sender
+        // that has it delivers only if the policy names that server too.
+        let mut old = web::routes(cfg).iter().filter(|(_, r)| matches!(r, web::Route::OldName(_))).map(|(n, _)| n.to_string()).peekable();
+        let own_only = old.peek().is_none();
+        let served = StsPolicy { mode, mx: exchangers.iter().cloned().chain(old).collect() };
+        // With none, the list stays empty and Stalwart fills in its own names.
+        let want = StsPolicy { mode, mx: if own_only { BTreeSet::new() } else { served.mx.clone() } };
         Encryption {
             new_keys: providers.iter().filter(|(_, reuse)| !reuse).map(|(id, _)| *id).collect(),
             default: hosts.filter(|id| cfg.domains.len() > 1 && default != Some(*id)),
-            mode: modes.iter().any(|m| *m != want).then_some(want),
+            policy: (policies != [want.clone(), served]).then_some(want),
         }
     }
 }
@@ -918,12 +927,13 @@ fn apply_encryption(cfg: &Config, s: &Stalwart, report: &mut ApplyReport) -> Res
         s.set_default_certificate(id)?;
         report.changed(Component::Stalwart, format!("the certificate for {} is the default", cfg.hostname));
     }
-    if let Some(mode) = todo.mode {
-        s.set_mta_sts(mode)?;
+    if let Some(policy) = todo.policy {
+        s.set_mta_sts(&policy)?;
+        let names = if policy.mx.is_empty() { String::new() } else { format!(" for {}", Vec::from_iter(policy.mx).join(" and ")) };
         report.changed(
             Component::Stalwart,
-            match mode {
-                PolicyEnforcement::Enforce => "MTA-STS enforced: other servers deliver here only over verified encryption".to_string(),
+            match policy.mode {
+                PolicyEnforcement::Enforce => format!("MTA-STS enforced{names}: other servers deliver here only over verified encryption"),
                 _ => format!("MTA-STS in testing mode, because {} has no certificate", cfg.hostname),
             },
         );
@@ -941,8 +951,8 @@ fn check_encryption(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
     if found.default.is_some() {
         wrong.push(format!("the certificate for {host} is not the default, so some senders may see another domain's"));
     }
-    match found.mode {
-        Some(PolicyEnforcement::Enforce) => wrong.push("MTA-STS is not enforced".to_string()),
+    match found.policy.map(|p| p.mode) {
+        Some(PolicyEnforcement::Enforce) => wrong.push("MTA-STS is not enforced, or not for the right server names".to_string()),
         Some(_) => wrong.push(format!("MTA-STS is enforced, but {host} has no certificate")),
         None => {}
     }
@@ -1328,9 +1338,14 @@ mod tests {
         };
         let host = cert("b", &["*.example.com", "example.com"], 200);
         let other = cert("c", &["*.example.org", "example.org"], 300);
-        let compare =
-            |certs: &[StoredCertificate], default, mode| Encryption::compare(&config(), &[(id("a"), true)], certs, default, [mode; 2], 100);
-        let fine = Encryption { new_keys: vec![], default: None, mode: None };
+        let own: BTreeSet<String> = [config().hostname.to_string()].into();
+        // As set, with no names of its own, and as served.
+        let policies = |set, served| [StsPolicy { mode: set, mx: BTreeSet::new() }, StsPolicy { mode: served, mx: own.clone() }];
+        let compare = |certs: &[StoredCertificate], default, mode| {
+            Encryption::compare(&config(), &[(id("a"), true)], certs, default, &own, policies(mode, mode), 100)
+        };
+        let mode = |e: Encryption| e.policy.map(|p| p.mode);
+        let fine = Encryption { new_keys: vec![], default: None, policy: None };
 
         // A new server: nobody can read the policy yet.
         assert_eq!(compare(&[], None, Enforce), fine);
@@ -1339,21 +1354,34 @@ mod tests {
         assert_eq!(compare(&[other.clone(), host.clone()], Some(id("b")), Enforce), fine);
         assert_eq!(
             compare(&[other.clone(), host.clone()], Some(id("c")), Testing),
-            Encryption { default: Some(id("b")), mode: Some(Enforce), ..compare(&[], None, Enforce) }
+            Encryption {
+                default: Some(id("b")),
+                policy: Some(StsPolicy { mode: Enforce, mx: BTreeSet::new() }),
+                ..compare(&[], None, Enforce)
+            }
         );
         // Renewed: the newer one.
         let renewed = cert("d", &["*.example.com", "example.com"], 400);
         assert_eq!(compare(&[host.clone(), renewed], Some(id("b")), Enforce).default, Some(id("d")));
         // Only another domain's, or the hostname's has expired: not enforced.
-        assert_eq!(compare(std::slice::from_ref(&other), None, Enforce).mode, Some(Testing));
-        assert_eq!(compare(&[other.clone(), cert("b", &["*.example.com"], 99)], None, Testing).mode, None);
+        assert_eq!(mode(compare(std::slice::from_ref(&other), None, Enforce)), Some(Testing));
+        assert_eq!(mode(compare(&[other.clone(), cert("b", &["*.example.com"], 99)], None, Testing)), None);
         // A wildcard covers one label only.
-        assert_eq!(compare(&[cert("b", &["example.com"], 200), other], None, Enforce).mode, Some(Testing));
+        assert_eq!(mode(compare(&[cert("b", &["example.com"], 200), other], None, Enforce)), Some(Testing));
         // Keys.
-        let found = Encryption::compare(&config(), &[(id("a"), false)], &[], None, [Enforce, Testing], 100);
+        let found = Encryption::compare(&config(), &[(id("a"), false)], &[], None, &own, policies(Enforce, Testing), 100);
         assert_eq!(found.new_keys, [id("a")]);
         // Set, but the old policy is still served.
-        assert_eq!(found.mode, Some(Enforce));
+        assert_eq!(mode(found), Some(Enforce));
+
+        // An old name is in the policy as long as a record points it here.
+        let old = Fqdn::try_from("box.example.com".to_string()).unwrap();
+        let moved = config().with(|f| f.records = crate::records::DnsRecord::pointing_here(&config(), &old).unwrap());
+        let compare = |cfg: &Config, policies| Encryption::compare(cfg, &[], &[], None, &own, policies, 100).policy;
+        let both = StsPolicy { mode: Enforce, mx: [config().hostname.to_string(), old.to_string()].into() };
+        assert_eq!(compare(&moved, policies(Enforce, Enforce)), Some(both.clone()));
+        assert_eq!(compare(&moved, [both.clone(), both.clone()]), None);
+        assert_eq!(compare(&config(), [both.clone(), both]), Some(StsPolicy { mode: Enforce, mx: BTreeSet::new() }));
     }
 
     /// A domain as `apply` leaves it, published through the DNS server `server`.

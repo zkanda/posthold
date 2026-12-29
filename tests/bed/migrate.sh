@@ -30,6 +30,10 @@ echo QUIT | openssl s_client -connect 127.0.0.1:25 -starttls smtp -servername bo
 # On port 443 the old name moves webmail, and turns away devices that still sync with
 # Mail-in-a-Box. At the hostname Stalwart blocks an address for that very request.
 old() { curl -sk -o /dev/null -w "$2" --resolve box.example.test:443:127.0.0.1 "https://box.example.test$1"; }
+# Senders that still have the old MX record may deliver to it under the policy.
+policy() { curl -s http://127.0.0.1:8080/.well-known/mta-sts.txt | tr -d '\r' | sed -n 's/^m[xo][de]*: *//p' | sort | xargs; }
+want "MTA-STS policy" "$(policy)" "box.example.test enforce mail.example.test"
+moved_id=$(dig +short TXT _mta-sts.example.test @127.0.0.1)
 want "old webmail" "$(old /mail/ '%{redirect_url}')" "https://mail.example.test/webmail/"
 want "old discovery" "$(old /.well-known/carddav '%{redirect_url}')" "https://mail.example.test/.well-known/carddav"
 want "old address book" "$(old "/cloud/remote.php/carddav/addressbooks/$alice/contacts/" '%{http_code}')" 503
@@ -70,6 +74,12 @@ want "messages" "$(total)" 16
 third=$(posthold migrate /root/miab-later) || fail "third run: $third"
 want "old name's records" "$(grep -c 'box.example.test' /etc/posthold/posthold.toml)" 2
 want "third run" "$(echo "$third" | summary)" "0 users, 0 aliases, 0 messages, 0 contacts, 0 events"
+
+# Without its records the old name leaves the policy, and the policy gets a new id.
+sed -i 's/box\.example\.test/other.example.test/; s/^value = "'"$(dig +short A mail.example.test @127.0.0.1)"'"/value = "203.0.113.9"/; s/^value = "'"$(dig +short AAAA mail.example.test @127.0.0.1)"'"/value = "2001:db8::9"/' /etc/posthold/posthold.toml
+applied=$(posthold apply) || fail "apply without the old name: $applied"
+want "MTA-STS policy after" "$(policy)" "enforce mail.example.test"
+[ "$(dig +short TXT _mta-sts.example.test @127.0.0.1)" != "$moved_id" ] || fail "the policy changed and its id did not"
 
 # The same request at the hostname blocks the address it comes from; `unblock` lifts it at once.
 here=$(dig +short A mail.example.test @127.0.0.1)

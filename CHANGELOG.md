@@ -18,7 +18,7 @@ request renames that section to the new version.
 
 ### Fixed
 
-- `migrate` keeps the old Mail-in-a-Box server's name working: it adds records that point it at this server. Other mail servers can use the old name for a day or more after the move, and their mail was returned.
+- `migrate` keeps the old Mail-in-a-Box server's name working: it adds records that point it at this server. Other mail servers can use the old name for a day or more after the move, and their mail was returned. The enforced MTA-STS policy names the old server too while those records exist, so Gmail and Outlook deliver there as well.
 - `restore` onto another address also changes your own `[[record]]` tables that pointed at the old one.
 
 ## [0.0.24] - 2026-12-29

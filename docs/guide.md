@@ -542,8 +542,9 @@ point it at this server, and runs `apply`. If its domain is not hosted here,
 
 At the old name:
 
-- **Mail** arrives, and mail apps set up with it go on working, on ports 993
-  and 465.
+- **Mail** arrives, also from servers that insist on encryption: the MTA-STS
+  policy names the old server too. Mail apps set up with it go on working, on
+  ports 993 and 465.
 - **Webmail** moves to `https://<hostname>/webmail/`.
 - **Contacts and calendars** stop syncing until they are set up again. Nothing
   is deleted from the devices by this server.

@@ -12,7 +12,7 @@ use registry::{
         prelude::Id as RegistryId,
         structs::{
             Account, AcmeProvider, Application, BlockedIp, Certificate, CertificateManagement, DkimSignature, DnsManagement, DnsServer,
-            Domain, MailingList, MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener, OAuthClient,
+            Domain, MailExchanger, MailingList, MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener, OAuthClient,
         },
     },
     types::{datetime::UTCDateTime, ipmask::IpAddrOrMask, list::List, map::Map},
@@ -595,24 +595,37 @@ impl Stalwart {
         self.act("ReloadTlsCertificates")
     }
 
-    /// The mode of the MTA-STS policy Stalwart serves for every domain.
-    pub fn mta_sts(&self) -> Result<PolicyEnforcement> {
-        serde_json::from_value(self.singleton("MtaSts", &["mode"])?["mode"].clone()).map_err(|e| format!("x:MtaSts/get: {e}"))
+    /// The MTA-STS policy set for every domain. No names stand for [`Self::mail_exchangers`].
+    pub fn mta_sts(&self) -> Result<StsPolicy> {
+        let set = self.singleton("MtaSts", &["mode", "mxHosts"])?;
+        let failed = |e: serde_json::Error| format!("x:MtaSts/get: {e}");
+        let hosts: Map<String> = serde_json::from_str(&set["mxHosts"].to_string()).map_err(failed)?;
+        Ok(StsPolicy { mode: serde_json::from_value(set["mode"].clone()).map_err(failed)?, mx: hosts.into_inner().into_iter().collect() })
     }
 
-    /// The mode in the policy other servers read. It is the one set only after a reload.
-    pub fn served_mta_sts(&self) -> Result<PolicyEnforcement> {
+    /// The policy other servers read. It is the one set only after a reload.
+    pub fn served_mta_sts(&self) -> Result<StsPolicy> {
         let url = format!("{}/.well-known/mta-sts.txt", self.base);
         let mut resp = self.agent.get(&url).call().map_err(|e| format!("GET {url}: {e}"))?;
         if resp.status().as_u16() == 404 {
-            return Ok(PolicyEnforcement::Disable);
+            return Ok(StsPolicy { mode: PolicyEnforcement::Disable, mx: BTreeSet::new() });
         }
-        policy_mode(&resp.body_mut().read_to_string().map_err(|e| format!("GET {url}: {e}"))?)
+        StsPolicy::parse(&resp.body_mut().read_to_string().map_err(|e| format!("GET {url}: {e}"))?)
     }
 
-    pub fn set_mta_sts(&self, mode: PolicyEnforcement) -> Result<()> {
-        self.set("MtaSts", Change::Update(SINGLETON, json!({ "mode": mode })))?;
+    pub fn set_mta_sts(&self, policy: &StsPolicy) -> Result<()> {
+        let hosts = Map::new(policy.mx.iter().cloned().collect());
+        self.set("MtaSts", Change::Update(SINGLETON, json!({ "mode": policy.mode, "mxHosts": hosts })))?;
         self.act("ReloadSettings")
+    }
+
+    /// The names Stalwart publishes in every domain's MX records.
+    pub fn mail_exchangers(&self) -> Result<BTreeSet<String>> {
+        let settings = self.singleton("SystemSettings", &["defaultHostname", "mailExchangers"])?;
+        let host = settings["defaultHostname"].as_str().ok_or("x:SystemSettings/get: no defaultHostname")?;
+        let list: List<MailExchanger> =
+            serde_json::from_str(&settings["mailExchangers"].to_string()).map_err(|e| format!("x:SystemSettings/get: {e}"))?;
+        Ok(list.iter().map(|mx| mx.hostname.as_deref().unwrap_or(host).to_string()).collect())
     }
 
     /// Those of `protocols` that Stalwart advertises, in SRV records and autoconfig.
@@ -695,13 +708,23 @@ fn covers(net: &IpAddrOrMask, ip: IpAddr) -> bool {
     }
 }
 
-/// The `mode` line of an MTA-STS policy (RFC 8461).
-fn policy_mode(text: &str) -> Result<PolicyEnforcement> {
-    match text.lines().find_map(|l| l.strip_prefix("mode:")).map(str::trim) {
-        Some("enforce") => Ok(PolicyEnforcement::Enforce),
-        Some("testing") => Ok(PolicyEnforcement::Testing),
-        Some("none") => Ok(PolicyEnforcement::Disable),
-        other => Err(format!("the MTA-STS policy has mode {other:?}")),
+/// An MTA-STS policy (RFC 8461): how strict, and for which mail servers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StsPolicy {
+    pub mode: PolicyEnforcement,
+    pub mx: BTreeSet<String>,
+}
+
+impl StsPolicy {
+    fn parse(text: &str) -> Result<Self> {
+        let values = |key: &'static str| text.lines().filter_map(move |l| l.strip_prefix(key)).map(str::trim);
+        let mode = match values("mode:").next() {
+            Some("enforce") => PolicyEnforcement::Enforce,
+            Some("testing") => PolicyEnforcement::Testing,
+            Some("none") => PolicyEnforcement::Disable,
+            other => return Err(format!("the MTA-STS policy has mode {other:?}")),
+        };
+        Ok(StsPolicy { mode, mx: values("mx:").map(str::to_string).collect() })
     }
 }
 
@@ -1030,8 +1053,11 @@ mod tests {
         let stored = json!({ "id": "b", "subjectAlternativeNames": { "*.a.b": true }, "notValidAfter": "2027-03-16T20:18:05Z" });
         let stored = StoredCertificate::parse(&stored).unwrap();
         assert_eq!((stored.names, stored.expires), (vec!["*.a.b".to_string()], 1_805_228_285));
-        assert_eq!(policy_mode("version: STSv1\r\nmode: enforce\r\nmx: a.b\r\n"), Ok(PolicyEnforcement::Enforce));
-        assert!(policy_mode("version: STSv1").is_err());
+        assert_eq!(
+            StsPolicy::parse("version: STSv1\r\nmode: enforce\r\nmax_age: 604800\r\nmx: a.b\r\nmx: c.b\r\n"),
+            Ok(StsPolicy { mode: PolicyEnforcement::Enforce, mx: ["a.b".to_string(), "c.b".to_string()].into() })
+        );
+        assert!(StsPolicy::parse("version: STSv1").is_err());
         assert!(StoredCertificate::parse(&json!({ "id": "b", "subjectAlternativeNames": {} })).is_err());
         let app = ApplicationPatch { resource_url: "file:///x".into(), enable: true };
         assert_eq!(serde_json::to_value(app).unwrap(), json!({ "resourceUrl": "file:///x", "enable": true }));

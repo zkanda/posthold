@@ -20,7 +20,7 @@ use crate::{
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
     nginx::NginxConf,
     panel, paths, probe, release, s3, ssh,
-    stalwart::{self, Stalwart},
+    stalwart::{self, Stalwart, StsPolicy},
     system, units, web,
 };
 use registry::schema::{
