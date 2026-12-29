@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.21] - 2026-12-29
+
 ### Fixed
 
 - Webmail and Stalwart's `/admin` no longer stop working after about 10 days. Stalwart unpacked them into `/tmp`, where Debian deletes files nobody has used for 10 days; they are now in `/var/lib/stalwart/tmp`. The first `apply` restarts Stalwart once. On an older version, `systemctl restart stalwart` brings them back for another 10 days.
@@ -239,7 +241,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.20...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.21...HEAD
+[0.0.21]: https://github.com/zkanda/posthold/compare/v0.0.20...v0.0.21
 [0.0.20]: https://github.com/zkanda/posthold/compare/v0.0.19...v0.0.20
 [0.0.19]: https://github.com/zkanda/posthold/compare/v0.0.18...v0.0.19
 [0.0.18]: https://github.com/zkanda/posthold/compare/v0.0.17...v0.0.18
