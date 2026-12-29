@@ -378,7 +378,9 @@ RECORDS
   # Stalwart picks at random without a default, anew at each start.
   for tries in 1 2 3; do
     out ph2 systemctl restart stalwart
-    out ph2 posthold check >/dev/null || fail "check after restarting Stalwart"
+    # It needs a few seconds before it answers.
+    out ph2 curl -s --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:8080/ || fail "Stalwart did not start again"
+    report=$(out ph2 posthold check) || fail "check after restarting Stalwart:"$'\n'"$report"
     [ "$(smtp_cert ph2 -noservername)" = "$(smtp_cert ph2 '-servername mail.example.test')" ] || fail "a sender without SNI got another certificate"
   done
 
