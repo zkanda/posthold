@@ -51,6 +51,7 @@ usage: posthold <command>
   restore              rebuild a fresh server from its backup
   upgrade              install the newest release, backing up first
   migrate <user-data>  import a Mail-in-a-Box /home/user-data
+  unblock <address>    let an IP address that Stalwart blocked connect again
   renew                order website certificates that are missing or due (hourly timer)
   report               mail check's problems to admin_email if they changed (nightly timer)
   panel                the panel, behind nginx on a local socket (run by systemd)
@@ -78,6 +79,7 @@ enum Command<'a> {
     Version,
     Upgrade,
     Migrate(&'a str),
+    Unblock(std::net::IpAddr),
 }
 
 impl<'a> Command<'a> {
@@ -98,6 +100,7 @@ impl<'a> Command<'a> {
             ["--version"] => Self::Version,
             ["upgrade"] => Self::Upgrade,
             ["migrate", dir] => Self::Migrate(dir),
+            ["unblock", address] => Self::Unblock(address.parse().map_err(|_| format!("{address} is not an IP address"))?),
             _ => return Err(format!("unknown command\n\n{HELP}")),
         })
     }
@@ -111,7 +114,8 @@ impl<'a> Command<'a> {
             | Self::Restore
             | Self::Renew
             | Self::Upgrade
-            | Self::Migrate(_) => true,
+            | Self::Migrate(_)
+            | Self::Unblock(_) => true,
             // Queue takes the lock per edit, and waits for services that take their own lock.
             Self::Queue | Self::Check | Self::Validate | Self::Panel | Self::Report | Self::Help | Self::Version => false,
         }
@@ -140,6 +144,10 @@ impl<'a> Command<'a> {
                 Ok(())
             }
             Self::Upgrade => upgrade::run(&Config::load()?),
+            Self::Unblock(ip) => Stalwart::local()?.unblock(ip).map(|blocks| match blocks.as_slice() {
+                [] => println!("unblock: {ip} was not on Stalwart's list"),
+                blocks => println!("unblock: removed {}", blocks.join(", ")),
+            }),
             Self::Migrate(dir) => miab::migrate(&Config::load()?, &Stalwart::local()?, dir),
         }
     }

@@ -10,7 +10,7 @@
 
 use crate::{
     changes::{ApplyReport, Component},
-    config::{Config, Fqdn, RecordName, TxtValue},
+    config::{Config, ConfigFile, Fqdn, RecordName, TxtValue},
     knot::{Action, Kind, Knot, Rdata, Retime, RrsetKey, STALWART_TTL, Ttl, Value, Zone},
     paths, system,
 };
@@ -79,6 +79,26 @@ fn default_ttl() -> CustomTtl {
 }
 fn is_default_ttl(t: &CustomTtl) -> bool {
     *t == default_ttl()
+}
+
+impl DnsRecord {
+    /// Whether it is an address record for this very server.
+    pub fn points_at(&self, cfg: &ConfigFile) -> bool {
+        match self.data {
+            RecordData::A { value } => value == cfg.ipv4.addr(),
+            RecordData::Aaaa { value } => cfg.ipv6.is_some_and(|ip| ip.addr() == value),
+            _ => false,
+        }
+    }
+
+    /// The addresses that point `name` at this server, for a name it had before a move.
+    /// Short-lived in caches, so they can go again soon.
+    pub fn pointing_here(cfg: &Config, name: &Fqdn) -> Result<Vec<DnsRecord>> {
+        let name = RecordName::try_from(name.to_string())?;
+        let record = |data| DnsRecord { name: name.clone(), ttl: CustomTtl(300), data };
+        let v6 = cfg.ipv6.map(|ip| record(RecordData::Aaaa { value: ip.addr() }));
+        Ok([record(RecordData::A { value: cfg.ipv4.addr() })].into_iter().chain(v6).collect())
+    }
 }
 
 /// One `[[record]]` table.

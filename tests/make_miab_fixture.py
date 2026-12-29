@@ -86,6 +86,11 @@ for email, *_ in users:
 
 os.makedirs(f"{out}/mail/dkim", exist_ok=True)
 subprocess.check_call(["openssl", "genrsa", "-out", f"{out}/mail/dkim/mail.private", "2048"], stderr=subprocess.DEVNULL)
+os.makedirs(f"{out}/ssl", exist_ok=True)
+subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{out}/ssl/ssl_private_key.pem", "-days", "90",
+                       "-out", f"{out}/ssl/box.example.test-fixture.pem", "-subj", "/CN=box.example.test",
+                       "-addext", "subjectAltName=DNS:box.example.test"], stderr=subprocess.DEVNULL)
+os.symlink("/home/user-data/ssl/box.example.test-fixture.pem", f"{out}/ssl/ssl_certificate.pem")
 os.makedirs(f"{out}/dns", exist_ok=True)
 with open(f"{out}/dns/custom.yaml", "w") as f:
     f.write("www.example.test: 198.51.100.7\nexample.test:\n  TXT: google-site-verification=abc123\n")

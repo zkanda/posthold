@@ -214,6 +214,7 @@ impl WebsitesPage {
                     Route::Site(d) => (format!("The website in {}/{d}/", www.display()), "Posthold"),
                     Route::RedirectToApex(d) => (format!("308 to https://{d}/"), "Posthold"),
                     Route::Panel(_) => ("This panel".to_string(), "Posthold"),
+                    Route::OldName(_) => (format!("An old name: webmail moves to {}", cfg.hostname), "Posthold"),
                 };
                 RouteRow { name: name.clone(), goes_to, cert_from }
             })

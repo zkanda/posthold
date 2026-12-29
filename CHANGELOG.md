@@ -7,6 +7,20 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Added
+
+- `posthold unblock <address>` lets an address that Stalwart blocked connect again.
+- The guide's Mail-in-a-Box part covers the whole move: the old server's name, contacts and calendars on each device, and what to do when an address is blocked.
+
+### Changed
+
+- A name that one of your address records points at this server is now answered by nginx: webmail moves to the hostname, and devices that still sync with Mail-in-a-Box there are turned away. Before, one such request made Stalwart block their address.
+
+### Fixed
+
+- `migrate` keeps the old Mail-in-a-Box server's name working: it adds records that point it at this server. Other mail servers can use the old name for a day or more after the move, and their mail was returned.
+- `restore` onto another address also changes your own `[[record]]` tables that pointed at the old one.
+
 ## [0.0.24] - 2026-12-29
 
 ### Added

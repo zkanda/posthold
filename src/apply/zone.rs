@@ -20,7 +20,7 @@ pub fn own_records(cfg: &Config, zone: &Fqdn) -> Vec<Record> {
     ];
     let routes = web::routes(cfg);
     let mut names: Vec<&Fqdn> = vec![&cfg.hostname, ns1, ns2];
-    names.extend(routes.decrypted_names());
+    names.extend(routes.published_names());
     names.sort();
     names.dedup();
     for name in names.into_iter().filter(|n| n.is_in(zone)) {

@@ -19,6 +19,12 @@ pub enum Route {
     /// `admin.<primary domain>`: the Posthold panel. Its certificate is the
     /// primary domain's.
     Panel(Fqdn),
+    /// A name an address `[[record]]` points at this server, such as the name
+    /// a server had before a move, with the hosted domain that covers it.
+    /// Webmail and discovery are redirected to the hostname; nothing else
+    /// reaches Stalwart, which would block devices that still ask for what
+    /// the old server had.
+    OldName(Fqdn),
 }
 
 impl Route {
@@ -26,7 +32,7 @@ impl Route {
     pub fn cert_domain(&self) -> Option<&Fqdn> {
         match self {
             Route::Stalwart => None,
-            Route::Site(d) | Route::RedirectToApex(d) | Route::Panel(d) => Some(d),
+            Route::Site(d) | Route::RedirectToApex(d) | Route::Panel(d) | Route::OldName(d) => Some(d),
         }
     }
 }
@@ -74,6 +80,14 @@ pub(crate) fn compile(cfg: &crate::config::ConfigFile, primary: &Fqdn) -> Routes
     if !cfg.records.iter().any(|r| r.name.as_str() == panel.as_str()) {
         m.entry(panel).or_insert_with(|| Route::Panel(primary.clone()));
     }
+    for r in cfg.records.iter().filter(|r| r.points_at(cfg)) {
+        // A wildcard is no single name; it stays with the unknown ones.
+        let Ok(name) = Fqdn::try_from(r.name.to_string()) else { continue };
+        let covering = cfg.domains.iter().filter(|d| name.is_in(d)).max_by_key(|d| d.as_str().len());
+        if let Some(domain) = covering {
+            m.entry(name).or_insert_with(|| Route::OldName(domain.clone()));
+        }
+    }
     Routes(m)
 }
 
@@ -88,9 +102,10 @@ impl Routes {
         self.0.iter()
     }
 
-    /// The names nginx decrypts and answers itself: each needs an A record and a certificate.
-    pub fn decrypted_names(&self) -> impl Iterator<Item = &Fqdn> {
-        self.0.iter().filter(|(_, r)| **r != Route::Stalwart).map(|(n, _)| n)
+    /// The names nginx answers itself whose address records Posthold
+    /// publishes. An old name has its own `[[record]]`.
+    pub fn published_names(&self) -> impl Iterator<Item = &Fqdn> {
+        self.0.iter().filter(|(_, r)| !matches!(r, Route::Stalwart | Route::OldName(_))).map(|(n, _)| n)
     }
 
     /// The panel's hostname, if it has one.
@@ -142,12 +157,35 @@ mod tests {
         assert_eq!(r.route(Some("admin.example.org")), &Route::Panel(name("example.org")));
         assert_eq!(r.route(Some("admin.example.net")), &Route::Stalwart);
         assert_eq!(r.panel(), Some(&name("admin.example.org")));
-        let names: Vec<String> = r.decrypted_names().map(|n| n.to_string()).collect();
+        let names: Vec<String> = r.published_names().map(|n| n.to_string()).collect();
         assert_eq!(names, ["admin.example.org", "example.net", "example.org", "www.example.net", "www.example.org"]);
         let certs = r.certs();
         assert_eq!(certs.len(), 2);
         assert_eq!(certs[1].domain, name("example.org"));
         assert_eq!(certs[1].names, [name("admin.example.org"), name("example.org"), name("www.example.org")]);
+    }
+
+    #[test]
+    fn names_a_record_points_here() {
+        let c = cfg("mail.example.org", &["example.org", "sub.example.org"]).with(|f| {
+            let here = f.ipv4;
+            let add = |name: &str, ip: String| toml::from_str(&format!("name = \"{name}\"\ntype = \"A\"\nvalue = \"{ip}\"")).unwrap();
+            f.records = vec![
+                add("box.example.org", here.to_string()),
+                add("box.sub.example.org", here.to_string()),
+                add("home.example.org", "203.0.113.24".into()),
+                add("*.example.org", here.to_string()),
+            ];
+        });
+        let r = routes(&c);
+        assert_eq!(r.route(Some("box.example.org")), &Route::OldName(name("example.org")));
+        assert_eq!(r.route(Some("box.sub.example.org")), &Route::OldName(name("sub.example.org")));
+        assert_eq!(r.route(Some("home.example.org")), &Route::Stalwart);
+        assert_eq!(r.route(Some("other.example.org")), &Route::Stalwart);
+        // On the domain's certificate, but its address is the record's to publish.
+        assert!(r.certs().iter().any(|p| p.names.contains(&name("box.example.org"))));
+        assert!(!r.published_names().any(|n| n.as_str().starts_with("box.")));
+        assert!(crate::records::validate(&c).is_ok());
     }
 
     #[test]

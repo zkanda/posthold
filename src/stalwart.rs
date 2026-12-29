@@ -11,11 +11,11 @@ use registry::{
         enums::{MtaIpStrategy, NetworkListenerProtocol, OAuthGrantType, OAuthScope, PolicyEnforcement, ServiceProtocol},
         prelude::Id as RegistryId,
         structs::{
-            Account, AcmeProvider, Application, Certificate, CertificateManagement, DkimSignature, DnsManagement, DnsServer, Domain,
-            MailingList, MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener, OAuthClient,
+            Account, AcmeProvider, Application, BlockedIp, Certificate, CertificateManagement, DkimSignature, DnsManagement, DnsServer,
+            Domain, MailingList, MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener, OAuthClient,
         },
     },
-    types::{datetime::UTCDateTime, list::List, map::Map},
+    types::{datetime::UTCDateTime, ipmask::IpAddrOrMask, list::List, map::Map},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -55,6 +55,7 @@ objects!(
     Account,
     AppPassword,
     Application,
+    BlockedIp,
     Certificate,
     DkimSignature,
     DnsServer,
@@ -668,8 +669,29 @@ impl Stalwart {
         self.act("UpdateApps")
     }
 
+    /// Removes every block that covers `ip`, and returns them. The running
+    /// server keeps its own copy of the list, so it loads that again.
+    pub fn unblock(&self, ip: IpAddr) -> Result<Vec<String>> {
+        let blocks: Vec<_> = self.get::<BlockedIp>()?.into_iter().filter(|b| covers(&b.value.address, ip)).collect();
+        for b in &blocks {
+            self.destroy(b.id)?;
+        }
+        // Also when none is listed: one removed in Stalwart's admin may still be in force.
+        self.act("ReloadBlockedIps")?;
+        Ok(blocks.iter().map(|b| b.value.address.to_string()).collect())
+    }
+
     fn act(&self, action: &str) -> Result<()> {
         self.set("Action", Change::Create(json!({ "@type": action }))).map(|_| ())
+    }
+}
+
+/// Whether a block of `net` covers `ip`. Stalwart blocks IPv6 by /64.
+fn covers(net: &IpAddrOrMask, ip: IpAddr) -> bool {
+    match (net, ip.to_canonical()) {
+        (IpAddrOrMask::V4 { addr, mask }, IpAddr::V4(ip)) => addr.to_bits() & mask == ip.to_bits() & mask,
+        (IpAddrOrMask::V6 { addr, mask }, IpAddr::V6(ip)) => addr.to_bits() & mask == ip.to_bits() & mask,
+        _ => false,
     }
 }
 
@@ -901,6 +923,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_block_covers_its_network() {
+        let covers = |net: &str, ip: &str| super::covers(&net.parse().unwrap(), ip.parse().unwrap());
+        assert!(covers("192.0.2.7", "192.0.2.7") && covers("192.0.2.7", "::ffff:192.0.2.7"));
+        assert!(!covers("192.0.2.7", "192.0.2.8") && !covers("192.0.2.7", "2001:db8::1"));
+        assert!(covers("192.0.2.0/24", "192.0.2.8"));
+        assert!(covers("2001:db8:1:2::/64", "2001:db8:1:2:3::4") && !covers("2001:db8:1:2::/64", "2001:db8:1:3::4"));
+    }
 
     #[test]
     fn ids_round_trip() {

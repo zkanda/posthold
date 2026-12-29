@@ -28,6 +28,8 @@ enum Kind {
     Redirect(Fqdn),
     /// The panel, on its own socket.
     Panel,
+    /// A name from before a move: redirects to the hostname, and refusals.
+    OldName,
 }
 
 /// One `server` block on the local socket.
@@ -48,6 +50,8 @@ pub struct NginxConf {
     servers: Vec<Server>,
     /// Every name this server answers, Stalwart's included: port 80 redirects them.
     known: Vec<Fqdn>,
+    /// This server's name, where an old name redirects.
+    hostname: Fqdn,
 }
 
 impl NginxConf {
@@ -62,11 +66,12 @@ impl NginxConf {
                 Route::Site(_) => Kind::Site,
                 Route::RedirectToApex(d) => Kind::Redirect(d.clone()),
                 Route::Panel(_) => Kind::Panel,
+                Route::OldName(_) => Kind::OldName,
             };
             let cert = route.cert_domain().expect("only Stalwart's names have no certificate").clone();
             servers.push(Server { name: name.clone(), kind, cert });
         }
-        NginxConf { ipv6: cfg.ipv6.is_some(), servers, known }
+        NginxConf { ipv6: cfg.ipv6.is_some(), servers, known, hostname: cfg.hostname.clone() }
     }
 
     pub fn render(&self) -> String {
@@ -230,6 +235,37 @@ impl NginxConf {
                 Kind::Redirect(apex) => {
                     let _ = write!(o, "        return 308 https://{apex}$request_uri;\n    }}\n");
                 }
+                Kind::OldName => {
+                    let _ = write!(
+                        o,
+                        "        # Mail-in-a-Box's webmail, and where apps look for contacts and calendars.\n        \
+                             location = / {{\n            \
+                                 return 308 https://{host}/webmail/;\n        \
+                             }}\n        \
+                             location = /mail {{\n            \
+                                 return 308 https://{host}/webmail/;\n        \
+                             }}\n        \
+                             location ^~ /mail/ {{\n            \
+                                 return 308 https://{host}/webmail/;\n        \
+                             }}\n        \
+                             location ~ ^/(webmail|dav|jmap|\\.well-known/(carddav|caldav|jmap))(/|$) {{\n            \
+                                 return 308 https://{host}$request_uri;\n        \
+                             }}\n        \
+                             # Devices still syncing with the old server. Not 404: some would take that as\n        \
+                             # deleted and drop their copy.\n        \
+                             location ^~ /cloud {{\n            \
+                                 return 503;\n        \
+                             }}\n        \
+                             location ^~ /Microsoft-Server-ActiveSync {{\n            \
+                                 return 503;\n        \
+                             }}\n        \
+                             location / {{\n            \
+                                 return 404;\n        \
+                             }}\n    \
+                         }}\n",
+                        host = self.hostname,
+                    );
+                }
                 Kind::Panel => {
                     let _ = write!(
                         o,
@@ -346,6 +382,25 @@ mod tests {
         assert!(conf.contains("return 308 https://$host$request_uri;"));
         // The hostname is Stalwart's: never decrypted here.
         assert!(!conf.contains("server_name mail.example.org;"));
+    }
+
+    #[test]
+    fn an_old_name_never_reaches_stalwart() {
+        let c = cfg("mail.example.org", &["example.org"]);
+        let old = Fqdn::try_from("box.example.org".to_string()).unwrap();
+        let c = c.with(|f| f.records = crate::records::DnsRecord::pointing_here(&c, &old).unwrap());
+        let conf = NginxConf::new(&c).render();
+        assert!(conf.contains("        box.example.org unix:/run/nginx-posthold/https.sock;"));
+        let old = block(&conf, "box.example.org");
+        for want in [
+            "ssl_certificate /var/lib/posthold/certs/example.org.crt;",
+            "return 308 https://mail.example.org/webmail/;",
+            "location ^~ /cloud {",
+            "location ~ ^/(webmail|dav|jmap|\\.well-known/(carddav|caldav|jmap))(/|$) {",
+        ] {
+            assert!(old.contains(&want), "{want} missing from {old:#?}");
+        }
+        assert_eq!(conf.matches('{').count(), conf.matches('}').count());
     }
 
     #[test]

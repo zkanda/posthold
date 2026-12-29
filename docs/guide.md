@@ -26,6 +26,7 @@ posthold apply                make the system match /etc/posthold/posthold.toml
 posthold check                report drift, DNS, delegation, reachability and disk
 posthold validate             check posthold.toml after editing it; changes nothing
 posthold migrate <user-data>  import a Mail-in-a-Box /home/user-data
+posthold unblock <address>     let an IP address that Stalwart blocked connect again
 posthold backup setup         add an off-site copy in an S3 bucket with object lock
 posthold backup               back up now (the nightly timer runs this)
 posthold restore              rebuild a fresh server from its newest backup
@@ -148,8 +149,10 @@ again, delete the file and run `systemctl reload ssh`.
 Addresses that keep trying are blocked without fail2ban:
 
 - **Mail, webmail and the panel:** Stalwart blocks an address after repeated
-  failed sign-ins, or when it scans for weak spots. The list is in Stalwart's
-  own admin, where you can also remove an address.
+  failed sign-ins, or when it scans for weak spots, with no end date. For IPv6
+  it blocks the whole /64 network. The list is in Stalwart's own admin. If the
+  blocked address is yours, run `posthold unblock <address>` over SSH, after
+  you stop the device that caused it.
 - **SSH:** Debian 13's OpenSSH refuses an address for a while, up to ten
   minutes, when it keeps failing.
 
@@ -506,17 +509,77 @@ An alias with several destinations becomes a mailing list, whose members
 can no longer send as it, and forwarding to outside addresses fails SPF
 (see Known limitations).
 
-1. Install Posthold on a new server with the same domains.
+### The steps
+
+1. Install Posthold on a new server with the same domains. Give it a new name,
+   such as `mail.<domain>` when the old server is `box.<domain>`: see The old
+   server's name.
 2. Copy `/home/user-data` from the old server and run
    `posthold migrate /path/to/user-data`.
-3. At the registrar, point the nameservers and glue records at the new
+3. On every phone and computer, remove the contacts and calendars that sync
+   with the old server: see Contacts and calendars.
+4. At the registrar, point the nameservers and glue records at the new
    server, and set the DS record `posthold check` prints.
-4. Once the old nameservers have expired from caches, copy and run
-   `posthold migrate` again. It brings over the mail, contacts and events
+5. Once the old nameservers have expired from caches, copy and run
+   `posthold migrate` again. Reach the old server by its IP address: its name
+   leads to the new one now. This brings over the mail, contacts and events
    that are new on the old server, and leaves alone what it already imported:
    what users changed, moved or deleted on the new server stays that way.
    Changes made on the old server to something already imported don't come
    over.
+6. Send a mail from an outside address, such as Gmail, to each domain, and
+   reply to it.
+7. After a week at least, once nobody uses the old name, remove its records in
+   the panel, under DNS.
+
+### The old server's name
+
+Other mail servers can go on using the old name for a day or more after the
+nameservers change, and would return mail if it led nowhere. So `migrate`
+reads the name from the copied certificate, adds `[[record]]` tables that
+point it at this server, and runs `apply`. If its domain is not hosted here,
+`migrate` says what to change instead.
+
+At the old name:
+
+- **Mail** arrives, and mail apps set up with it go on working, on ports 993
+  and 465.
+- **Webmail** moves to `https://<hostname>/webmail/`.
+- **Contacts and calendars** stop syncing until they are set up again. Nothing
+  is deleted from the devices by this server.
+
+Any name an address `[[record]]` points at this server is answered this way.
+
+### Contacts and calendars
+
+Mail-in-a-Box kept them in Nextcloud, at an address that Posthold doesn't
+have. `migrate` imports them, but each device needs its account set up again.
+If someone added contacts or events after the last copy, export those first.
+
+- **Thunderbird, contacts:** in the Address Book, right-click a book and open
+  Properties. If its address has the old server's name, delete the book. Then
+  add a CardDAV address book.
+- **Thunderbird, calendars:** do the same in the calendar list. If it asks,
+  choose Unsubscribe, not Delete. Then add a calendar on the network.
+- **Phones:** remove the old CardDAV, CalDAV or Exchange account, then add
+  CardDAV and CalDAV accounts.
+
+The new ones use the server `https://<hostname>`, the full email address and
+the mail password.
+
+**If the new server keeps the old one's name,** remove the old accounts before
+the nameservers change. Their requests go to Stalwart, which takes them for an
+attack and blocks the address they come from. Everyone behind that address
+then loses webmail and mail. See the next part.
+
+### Webmail and mail stop at one place, and work elsewhere
+
+Stalwart has probably blocked that address. A device there still syncs with
+the old server, or has an old password.
+
+1. Remove the old account from the device, or it is blocked again.
+2. Find the address: open a "what is my IP" page from that network.
+3. On the server, run `posthold unblock <address>`.
 
 ## Files
 

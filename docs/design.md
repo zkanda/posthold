@@ -464,6 +464,7 @@ Stalwart keeps its listeners and certificates; its https listener moves to loopb
 | --- | --- | --- |
 | The server hostname (`mail.example.org`) | Stalwart, passed through: webmail, JMAP, `/admin`, `/account` | Stalwart’s, DNS-01 through Knot |
 | Every other name Stalwart publishes (autoconfig, autodiscover, mta-sts) | Stalwart, passed through | Stalwart’s |
+| A name an address `[[record]]` points here, such as a migrated server's old name | nginx: webmail and discovery redirect to the hostname, the rest is refused | Posthold’s, the domain’s |
 | No SNI | Stalwart, passed through, so mail clients behave as today | Stalwart’s |
 | `admin.<primary domain>` | nginx, then `posthold panel`: the panel, and redirects to Stalwart’s web apps | Posthold’s, the primary domain’s, DNS-01 through Knot |
 | `<domain>` and `www.<domain>` for each mail domain | nginx: static site; www redirects to the bare domain | Posthold’s: Let’s Encrypt, one per domain for it and www, DNS-01 through Knot; self-signed until issued |
@@ -764,6 +765,7 @@ Run on 18 December 2026 in the test bed. The shared bed's network was IPv4-only 
 | Send-only alias (permitted senders, no destination) | Not migrated; reported | Reported |
 | TOTP secrets | Not migrated; reported | See below |
 | `dns/custom.yaml` | Reported; belongs in `posthold.toml` | Reported |
+| The server's own name (`PRIMARY_HOSTNAME`) | `[[record]]` tables that point it here | Added later |
 | DKIM selector `mail` | Replaced by Stalwart's keys | Reported |
 
 TOTP is deliberately left behind. In Mail-in-a-Box it protects only the control panel. In Stalwart, a TOTP on the password also gates IMAP, SMTP and JMAP logins: in the prototype, a migrated TOTP made the user's mail client login fail with HTTP 402 (second factor required). Users re-enroll after creating app passwords for their mail clients.
@@ -776,6 +778,14 @@ Cutover:
 4. After the old NS records expire from caches, run `posthold migrate` again for mail that reached the old server in between. A repeat run skips what an earlier one imported, and users and lists that exist.
 
 **What a repeat run knows.** `/var/lib/posthold/migrated.json` records what earlier runs imported: messages by folder and Message-ID (or, without one, arrival time and size), contacts and events by their Nextcloud address, lists and catch-alls by name. Comparing with the server alone is not enough: what a user moved or deleted there would come back. The record is kept after a failed run too. For a run cut off before it could keep it, messages already in the same mailbox count as imported, and contacts and events are sent with `If-None-Match: *`, so one that is there is never overwritten. A user who had to be created starts with an empty record, and on a server with none of the users the whole record is dropped. Changes made on the old server to something already imported, flags included, are not carried over.
+
+**The old name.** Mail-in-a-Box puts its own name in every domain's MX record, with a TTL of a day. In a real move, public resolvers still served that MX hours after the nameservers changed, while the name itself was gone from the new zone, so senders could not deliver. `migrate` reads the name from `ssl/ssl_certificate.pem` (`user-data` holds it nowhere plainer) and adds A and AAAA records for it through `ConfigEdit::AddRecord`, then runs `apply`. This happens before the mail import, which can take hours. The certificate of the domain, a wildcard, covers a name directly under it, so senders that check it (MTA-STS) accept it. 
+
+**The old name on port 443.** Phones and mail apps go on asking the old name for Nextcloud's `/cloud/remote.php/…`. `*.php*` is among Stalwart's `scanBanPaths`, so one request blocks the address, for good, on every port. This happened in the same move. So nginx ends TLS for the old name (`Route::OldName`) and Stalwart never sees those requests. `/cloud` and ActiveSync get 503 rather than 404, which a client may take as deleted. The route follows from the `[[record]]` alone, so there is no setting for it. When the new server keeps the old name, its requests have to reach Stalwart; `migrate` and the guide say to remove the accounts first. Stalwart's ban list stays as it is: it stops real scans.
+
+`posthold unblock <address>` exists because a blocked admin can reach neither Stalwart's admin nor the panel's sign-in. It removes each block that covers the address (IPv6 is blocked by /64) and has Stalwart load the list again: removing the entry alone leaves the running server blocking.
+
+`restore` onto another address moves every `[[record]]` that held the old address of the server.
 
 **No invitations.** Over CalDAV, Stalwart invites the guests of every upcoming event it is given, with no header to turn that off. It does so only if the login has the `calendarSchedulingSend` permission, so `migrate` writes contacts and events with an app password that lacks it, which it deletes at the end and which expires after a day in any case.
 
