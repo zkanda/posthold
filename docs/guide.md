@@ -6,6 +6,7 @@ posthold.org.
 
 - [The commands](#the-commands)
 - [What install does](#what-install-does)
+- [SSH and blocked addresses](#ssh-and-blocked-addresses)
 - [The panel](#the-panel)
 - [Websites](#websites)
 - [Adding a domain](#adding-a-domain)
@@ -124,6 +125,31 @@ nothing.
     when to add it (24 to 48 hours after the nameserver change).
 
 Every step is idempotent: a failed install can be run again.
+
+Before the last `apply`, install turns off password sign-in over SSH, if root
+already has an SSH key (see SSH and blocked addresses).
+
+## SSH and blocked addresses
+
+`install` and `restore` make SSH accept keys only, in
+`/etc/ssh/sshd_config.d/00-posthold.conf`. They do it only when root can
+already sign in with a key from `/root/.ssh/authorized_keys`. A key with
+options in front, such as the `command=` some cloud images put there, doesn't
+count. Otherwise they leave SSH alone and say so. If you sign in as another
+user with a password, give that user a key first.
+
+`apply` and `upgrade` never change this. On a server that still accepts
+passwords, `posthold check` warns and prints the command that turns them off.
+Keep the session you have open while you try a new one. To accept passwords
+again, delete the file and run `systemctl reload ssh`.
+
+Addresses that keep trying are blocked without fail2ban:
+
+- **Mail, webmail and the panel:** Stalwart blocks an address after repeated
+  failed sign-ins, or when it scans for weak spots. The list is in Stalwart's
+  own admin, where you can also remove an address.
+- **SSH:** Debian 13's OpenSSH refuses an address for a while, up to ten
+  minutes, when it keeps failing.
 
 ## The panel
 

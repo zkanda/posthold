@@ -102,6 +102,7 @@ mise x rust@stable aqua:EmbarkStudios/cargo-deny@latest -- cargo-deny check
 - `src/dns.rs`: a minimal DNS client for install's and `check`'s lookups
 - `src/blocklist.rs`: `check`'s blocklist lookups
 - `src/firewall.rs`: the nftables ruleset
+- `src/ssh.rs`: whether sshd accepts passwords, and turning them off
 - `src/system.rs`: checked wrappers around commands, files and services
 - `src/units.rs`: the systemd units Posthold writes, their names, and `is_active` / `is_enabled`
 - `src/release.rs`, `src/paths.rs`: pinned versions, the release signing key and the fixed file layout

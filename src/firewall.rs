@@ -375,11 +375,7 @@ impl Table {
 /// Debian hosts without sshd keep 22 for a later install. If an installed
 /// sshd cannot tell us its ports, never guess before replacing live rules.
 fn ssh_ports() -> Result<Vec<u16>> {
-    let path = std::path::Path::new("/usr/sbin/sshd");
-    if !path.try_exists().map_err(|e| format!("sshd: {e}"))? {
-        return Ok(vec![22]);
-    }
-    parse_ssh_ports(&system::run("/usr/sbin/sshd", &["-T"])?)
+    crate::ssh::effective()?.map_or_else(|| Ok(vec![22]), |text| parse_ssh_ports(&text))
 }
 
 fn parse_ssh_ports(text: &str) -> Result<Vec<u16>> {

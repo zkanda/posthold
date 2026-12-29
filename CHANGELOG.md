@@ -7,6 +7,11 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+### Added
+
+- `install` and `restore` turn off SSH password sign-in when root already has an SSH key. Without a key they leave it on and say so.
+- `check` warns when SSH accepts passwords, with the command that turns them off. An upgrade changes nothing by itself; if your server accepts passwords, the next nightly mail mentions it once.
+
 ## [0.0.23] - 2026-12-29
 
 ### Fixed

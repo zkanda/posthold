@@ -167,6 +167,9 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 # One command's output on a server, with nothing on its stdin.
 out() { run "$@" </dev/null 2>&1; }
 
+# Whether a server's sshd has this setting.
+sshd_says() { grep -qx "$2" <<<"$(out "$1" sshd -T)"; }
+
 # Migrates a synthetic Mail-in-a-Box into a server, twice, with changes in
 # between: tests/bed/migrate.sh has the expectations.
 migrate() {
@@ -195,6 +198,11 @@ test_all() {
   podman rm -f ph1 ph2 >/dev/null 2>&1 || true
   server ph1 10 >/dev/null
 
+  # As some cloud images do: this key signs nobody in, so passwords stay on.
+  local key
+  key=$(out ph1 sh -c 'ssh-keygen -q -t ed25519 -N "" -f /root/bed && cat /root/bed.pub') || fail "making an SSH key: $key"
+  out ph1 sh -c 'install -d -m 700 /root/.ssh && (printf "command=\"echo use another user\" "; cat /root/bed.pub) > /root/.ssh/authorized_keys'
+
   say "ph1: install"
   printf '\n\nadmin@elsewhere.test\n%s.10\n\n\n' $pub_prefix | run ph1 posthold install || fail "install"
 
@@ -208,6 +216,10 @@ test_all() {
 
   say "ph1: check"
   out ph1 posthold check || fail "check on ph1"
+
+  say "ph1: SSH still accepts passwords, as root has no usable key"
+  sshd_says ph1 'passwordauthentication yes' || fail "install turned SSH passwords off without a usable key"
+  grep -q '^warn system: SSH accepts passwords, and root has no SSH key' <<<"$(out ph1 posthold check)" || fail "expected an SSH warning"
 
   say "ph1: repair live firewall drift with the file still correct"
   out ph1 nft add counter inet posthold bed_unused >/dev/null
@@ -304,6 +316,9 @@ RECORDS
   server ph2 11 >/dev/null
   podman stop ph1 >/dev/null
 
+  out ph2 sh -c 'ssh-keygen -q -t ed25519 -N "" -f /root/bed && install -d -m 700 /root/.ssh && cp /root/bed.pub /root/.ssh/authorized_keys' ||
+    fail "making an SSH key on ph2"
+
   say "ph2: restore"
   printf '%s\n%s\n%s.11\n\n' "$answers" "$password" $pub_prefix | run ph2 posthold restore || fail "restore"
 
@@ -313,6 +328,15 @@ RECORDS
   again=$(out ph2 posthold apply) || fail "apply on ph2: $again"
   [ "$again" = "apply: done" ] || fail "apply on ph2 printed more than 'apply: done':"$'\n'"$again"
   out ph2 posthold check || fail "check on ph2"
+
+  say "ph2: SSH accepts root's key and no password"
+  sshd_says ph2 'passwordauthentication no' || fail "restore left SSH passwords on"
+  grep -q '^ok   system: SSH accepts keys only' <<<"$(out ph2 posthold check)" || fail "expected SSH to accept keys only"
+  local ssh_to=(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
+  out ph2 "${ssh_to[@]}" -i /root/bed root@127.0.0.1 true || fail "root's key does not sign in"
+  # The running daemon, not only its files: it must not offer passwords.
+  report=$(out ph2 "${ssh_to[@]}" -o PubkeyAuthentication=no root@127.0.0.1 true) && fail "signed in without a key"
+  grep -q 'Permission denied (publickey)' <<<"$report" || fail "sshd still offers another way in: $report"
 
   say "ph2: the second domain gets a certificate for mail setup"
   # Ordered by the restore's apply, once the domain was delegated here.

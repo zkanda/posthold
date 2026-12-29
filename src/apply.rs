@@ -19,7 +19,7 @@ use crate::{
     install,
     knot::{self, Knot, KnotConf, Rdata, Record, TsigKey},
     nginx::NginxConf,
-    panel, paths, probe, release, s3,
+    panel, paths, probe, release, s3, ssh,
     stalwart::{self, Stalwart},
     system, units, web,
 };

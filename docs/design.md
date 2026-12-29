@@ -360,6 +360,7 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |
 | Firewall | The nftables ruleset is not loaded | Built |
+| SSH | `warn` when sshd accepts passwords, with the command that turns them off once root has a key | Built |
 | Reverse DNS | The PTR record for `ipv4` is missing or does not name the hostname. Install's preflight and `check` ask the same function (`install::reverse_dns_of`); a failed lookup is `info` | Built |
 | IPv6 | With `ipv6` set: the address is on no interface of this host, or its PTR record is not the hostname; without it, a lookup error is a warning | Built |
 | Outbound route | Stalwart's MX route or source address differs from `posthold.toml`: IPv4 only, or IPv4 then IPv6 from `ipv6` | Built |
@@ -425,7 +426,9 @@ The nftables ruleset is generated from a typed `Ruleset` and allows inbound traf
 
 Posthold owns one table, `inet posthold`, and `apply` replaces only that one (`destroy table`, not `flush ruleset`), so tables added by Docker, fail2ban or the provider stay while the system runs. It writes the whole of `/etc/nftables.conf`, which nftables loads at boot, so rules that only that file held are gone after a reboot; Docker and fail2ban add theirs again when they start. It has no forward chain: in nftables a drop is final across tables, so a forward chain with `policy drop` would break Docker's forwarding, and Debian leaves forwarding off anyway.
 
-Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans abusive IP addresses itself, so Posthold adds no fail2ban. Unattended upgrades install Debian security patches daily.
+Knot accepts updates only from `127.0.0.1` with a valid TSIG key. Stalwart bans abusive IP addresses itself, so Posthold adds no fail2ban. Debian 13's OpenSSH refuses addresses that keep failing for a while (`PerSourcePenalties`).
+
+`install` and `restore` turn SSH password sign-in off (`src/ssh.rs`), only when root can sign in with a key: sshd allows it, and a key file that sshd trusts holds a key without options. Keys with options don't count, because cloud images give root one that only prints a message. sshd must report the new setting before it is reloaded, or the file is removed. `apply` never changes it and `check` only warns, since on a running server someone may still depend on a password. Unattended upgrades install Debian security patches daily.
 
 ## Panel and websites
 

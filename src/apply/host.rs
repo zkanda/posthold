@@ -213,6 +213,7 @@ pub(super) fn check(cfg: &Config, r: &mut Report) -> Result<()> {
         .fix(Fix::run("posthold apply"));
 
     check_firewall(r);
+    check_ssh(r);
 
     let drift = files_drift(cfg);
     let line = if drift.is_empty() {
@@ -271,6 +272,30 @@ fn check_firewall(r: &mut Report) {
     r.check(false, "firewall", format!("{}; `posthold apply` fixes it", what.join("; ")))
         .help(title, detail)
         .fix(Fix::run("posthold apply"));
+}
+
+/// Whether SSH accepts passwords. `apply` leaves that alone: someone may
+/// still depend on one, and only they know.
+fn check_ssh(r: &mut Report) {
+    let title = "SSH accepts passwords";
+    match ssh::access() {
+        Ok(ssh::Access::NoSshd) => {}
+        Ok(ssh::Access::KeysOnly) => {
+            r.check(true, "system", "SSH accepts keys only");
+        }
+        Ok(ssh::Access::Passwords { root_has_key: true }) => {
+            r.push(Level::Warn, "system", format!("SSH accepts passwords; to accept keys only: {}", ssh::keys_only_command()))
+                .help(title, "Anyone can keep guessing them. First make sure everyone who signs in to this server has a key.")
+                .fix(Fix::run(ssh::keys_only_command()));
+        }
+        Ok(ssh::Access::Passwords { root_has_key: false }) => {
+            r.push(Level::Warn, "system", "SSH accepts passwords, and root has no SSH key; add one to /root/.ssh/authorized_keys first")
+                .help(title, "Anyone can keep guessing them. Add your SSH key to /root/.ssh/authorized_keys; this page then shows how to turn passwords off.");
+        }
+        Err(e) => {
+            r.push(Level::Info, "system", format!("could not read SSH's settings: {e}"));
+        }
+    }
 }
 
 /// What differs among the system's settings files, the backup's units and

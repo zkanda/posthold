@@ -27,6 +27,7 @@ mod report;
 mod rustic_s3;
 mod s3;
 mod services;
+mod ssh;
 mod sshsig;
 mod stalwart;
 mod system;

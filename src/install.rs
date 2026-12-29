@@ -13,7 +13,7 @@ use crate::{
     findings::{Level, Report},
     http,
     knot::Knot,
-    paths, release,
+    paths, release, ssh,
     stalwart::Stalwart,
     system::{self, ROOT},
     units,
@@ -59,10 +59,25 @@ pub fn install() -> Result<()> {
 /// The end of `install` and `restore`, once `posthold.toml` is written: the
 /// same `apply` as for every later change.
 pub(crate) fn finish(cfg: &Config) -> Result<()> {
+    step("SSH sign-in");
+    ssh_keys_only();
     step("Applying posthold.toml");
     apply::apply(cfg).map_err(|e| {
         format!("{e}\n{} is written, so don't start over: fix the cause, run `posthold apply`, then `posthold check`.", paths::CONFIG)
     })
+}
+
+/// Never stops the install: `check` warns while passwords are accepted.
+fn ssh_keys_only() {
+    match ssh::keys_only() {
+        Ok(ssh::Outcome::NothingToDo) => println!("ssh: passwords are not accepted; nothing to change"),
+        Ok(ssh::Outcome::TurnedOff) => println!("ssh: password sign-in turned off; root signs in with a key ({})", paths::SSHD_KEYS_ONLY),
+        Ok(ssh::Outcome::NoKey) => {
+            println!("ssh: password sign-in left on, because root has no SSH key yet.");
+            println!("  Add yours to /root/.ssh/authorized_keys; `posthold check` then says how to turn passwords off.");
+        }
+        Err(e) => println!("ssh: password sign-in left as it was: {e}"),
+    }
 }
 
 pub(crate) fn step(what: &str) {
