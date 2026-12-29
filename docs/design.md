@@ -154,7 +154,7 @@ The admin downloads one signed, static `posthold` binary and runs `posthold inst
 | `posthold upgrade` | Installs the newest Posthold release, backing up first, then runs its `apply` |
 | `posthold backup setup` | Adds the S3 bucket with object lock, then backs up |
 | `posthold panel` | The panel, behind nginx on a Unix socket, run by systemd |
-| `posthold renew` | Orders due website certificates and refreshes CAA; an hourly timer runs it |
+| `posthold renew` | Orders due website certificates, turns on Stalwart's certificates for domains delegated since, and refreshes CAA; an hourly timer runs it |
 | `posthold report` | Mails `check`'s problems to `admin_email` when they changed; a nightly timer runs it |
 | `posthold migrate <dir>` | Imports a Mail-in-a-Box data directory |
 
@@ -355,6 +355,7 @@ Stalwart builds SRV records and autoconfig from the `services` list in `x:System
 | DKIM keys | A domain has no active or pending key; a pending key prints a wait line, not a failure | Built |
 | Hostname | The system hostname or `/etc/hosts` differs from `hostname` in `posthold.toml` | Built |
 | Stalwart's certificate | The certificate Stalwart presents for the hostname on IMAP is not trusted by the system's roots, or has less than a sixth of its lifetime left; it waits while the domain is not yet delegated, and names a missing ACME provider, which `apply` registers | Built |
+| Mail setup certificates | For each domain but the hostname's: the certificate Stalwart presents for `autoconfig.<domain>` is not trusted, or has less than a sixth of its lifetime left. It waits while the domain is not yet delegated and while Stalwart's first order runs; a failed order prints Stalwart's reason | Built |
 | Websites | nginx, the panel or the renewal timer is not running, `nginx.conf` differs from what `apply` writes, the panel's unit, user or file modes drift, the hostname does not reach Stalwart through port 443, a site does not answer, or port 80 does not redirect | Built |
 | Certificates | A website certificate is missing once its domain is delegated, lacks a name, has less than a sixth of its lifetime left, or is not the one served | Built |
 | Backups | The newest snapshot in either repository is more than 26 hours old, or the bucket lacks its lock or lifecycle rule | Built |

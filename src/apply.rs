@@ -29,7 +29,7 @@ use registry::schema::{
     structs::{
         AcmeProvider, Application, CertificateManagement, CertificateManagementProperties, DkimSignature, DnsManagement,
         DnsManagementProperties, DnsServer, Domain, MailingList, MtaConnectionIpHost, MtaConnectionStrategy, MtaRoute, NetworkListener,
-        OAuthClient,
+        OAuthClient, Task, TaskStatus,
     },
 };
 use registry::types::{list::List, map::Map};

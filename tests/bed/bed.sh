@@ -314,6 +314,19 @@ RECORDS
   [ "$again" = "apply: done" ] || fail "apply on ph2 printed more than 'apply: done':"$'\n'"$again"
   out ph2 posthold check || fail "check on ph2"
 
+  say "ph2: the second domain gets a certificate for mail setup"
+  # Ordered by the restore's apply, once the domain was delegated here.
+  local tries
+  for tries in $(seq 30); do
+    report=$(out ph2 posthold check) || fail "check while pending.test's certificate is ordered:"$'\n'"$report"
+    grep -q '^ok   stalwart: mail setup certificate for pending.test' <<<"$report" && break
+    [ "$tries" -lt 30 ] || fail "no mail setup certificate for pending.test:"$'\n'"$(grep pending.test <<<"$report")"
+    sleep 3
+  done
+  out ph2 curl -fsS --resolve autoconfig.pending.test:443:127.0.0.1 \
+    'https://autoconfig.pending.test/mail/config-v1.1.xml?emailaddress=me@pending.test' | grep -q '<hostname>mail.example.test' ||
+    fail "autoconfig for pending.test"
+
   say "ph2: ownership survived restore, removing a TXT preserves SPF"
   local txt
   txt=$(out ph2 knotc zone-read example.test example.test. TXT)

@@ -760,21 +760,38 @@ pub(super) fn same_panel_client(a: &OAuthClient, b: &OAuthClient) -> bool {
 
 // ---------- Stalwart's own certificate ----------
 
-/// The hostname's domain, when Stalwart does not order its certificates automatically.
-fn manual_certificates<'a>(cfg: &'a Config, domains: &[Obj<Domain>]) -> Option<(&'a Fqdn, Id<Domain>)> {
-    let zone = cfg.domains.iter().find(|d| cfg.hostname.is_in(d))?;
-    let domain = find_domain(domains, zone)?;
-    (!matches!(domain.value.certificate_management, CertificateManagement::Automatic(_))).then_some((zone, domain.id))
+/// The domain the hostname is in. Its certificate is the one mail clients see.
+fn host_domain(cfg: &Config) -> Option<&Fqdn> {
+    cfg.domains.iter().find(|d| cfg.hostname.is_in(d))
 }
 
-/// Stalwart's own certificate, for the hostname's domain: an ACME provider
-/// (DNS-01 through Knot), and that domain on automatic certificates. Bootstrap
-/// sets up both, but only when its account registration succeeds; this
-/// repairs an install where it did not. Stalwart registers the account when
-/// the provider is created, and orders as soon as the domain points at it.
-fn stalwart_certificate(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], report: &mut ApplyReport) -> Result<()> {
+/// The domains Stalwart does not order certificates for automatically.
+fn manual_certificates<'a>(cfg: &'a Config, domains: &[Obj<Domain>]) -> Vec<(&'a Fqdn, Id<Domain>)> {
+    let manual = |d: &Obj<Domain>| !matches!(d.value.certificate_management, CertificateManagement::Automatic(_));
+    cfg.domains.iter().filter_map(|zone| find_domain(domains, zone).filter(|d| manual(d)).map(|d| (zone, d.id))).collect()
+}
+
+/// Stalwart's own certificates: an ACME provider (DNS-01 through Knot), and
+/// every domain on automatic certificates. The hostname's domain has the one
+/// mail clients see; the others need theirs for `autoconfig`, `autodiscover`
+/// and `mta-sts`. Bootstrap sets up the provider and the hostname's domain,
+/// but only when its account registration succeeds; this repairs an install
+/// where it did not. Stalwart registers the account when the provider is
+/// created, and orders as soon as a domain points at it, so a domain added
+/// later waits until it is delegated here: an order before that fails.
+fn stalwart_certificates(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], report: &mut ApplyReport) -> Result<()> {
     let host = &cfg.hostname;
-    let Some((zone, domain)) = manual_certificates(cfg, domains) else { return Ok(()) };
+    let (due, waiting): (Vec<_>, Vec<_>) =
+        manual_certificates(cfg, domains).into_iter().partition(|(zone, _)| Some(*zone) == host_domain(cfg) || acme::delegated(cfg, zone));
+    for (zone, _) in waiting {
+        report.pending(
+            Component::Stalwart,
+            format!("{zone}: the mail setup certificate waits until resolvers see this server's nameservers; retried hourly"),
+        );
+    }
+    if due.is_empty() {
+        return Ok(());
+    }
     // Ids only: the provider's account key stays in Stalwart.
     let provider = match s.ids::<AcmeProvider>()?.first() {
         Some(id) => *id,
@@ -782,7 +799,7 @@ fn stalwart_certificate(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], rep
             let directory = acme::directory();
             let provider = AcmeProvider {
                 challenge_type: AcmeChallengeType::Dns01,
-                contact: Map::new(vec![format!("postmaster@{zone}")]),
+                contact: Map::new(vec![format!("postmaster@{}", host_domain(cfg).unwrap_or(host))]),
                 description: format!("Posthold: {}", acme::caa_issuer(&directory)),
                 directory,
                 ..Default::default()
@@ -807,9 +824,17 @@ fn stalwart_certificate(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], rep
         acme_provider_id: provider.raw(),
         subject_alternative_names: Default::default(),
     });
-    s.update(domain, &DomainPatch::CertificateManagement(&automatic))?;
-    report.changed(Component::Stalwart, format!("{zone}: certificates ordered automatically; {host}'s follows within minutes"));
+    for (zone, domain) in due {
+        s.update(domain, &DomainPatch::CertificateManagement(&automatic))?;
+        report.changed(Component::Stalwart, format!("{zone}: mail certificates ordered automatically; the first follows within minutes"));
+    }
     Ok(())
+}
+
+/// `posthold renew`, hourly: the domains delegated here since the last `apply`.
+pub(super) fn renew_stalwart_certificates(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
+    let s = Stalwart::local()?;
+    stalwart_certificates(cfg, &s, &s.get::<Domain>()?, report)
 }
 
 /// Stalwart's certificate for the hostname, as mail clients see it on IMAP:
@@ -818,7 +843,7 @@ fn stalwart_certificate(cfg: &Config, s: &Stalwart, domains: &[Obj<Domain>], rep
 /// delegated here, and fails after.
 fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, o: &Observed, r: &mut Report) {
     let host = &cfg.hostname;
-    let manual = manual_certificates(cfg, &o.domains);
+    let manual = manual_certificates(cfg, &o.domains).into_iter().find(|(zone, _)| Some(*zone) == host_domain(cfg));
     let why = match probe::tls_chain(&Service::Imaps.local().to_string(), host.as_str()) {
         Ok((chain, Ok(()))) => match acme::parse_der(&chain[0]) {
             Ok(info) => {
@@ -873,6 +898,96 @@ fn check_stalwart_certificate(cfg: &Config, s: &Stalwart, o: &Observed, r: &mut 
     }
 }
 
+/// Where Stalwart's order for a domain's certificate is.
+#[derive(Debug, PartialEq, Eq)]
+enum Order {
+    /// Queued or running, and nothing has gone wrong.
+    Running,
+    /// The last try failed, with Stalwart's reason. It may try again.
+    Failed(String),
+    /// Stalwart has no order for it.
+    None,
+}
+
+fn order(tasks: &[Obj<Task>], domain: Id<Domain>) -> Order {
+    let status = tasks.iter().find_map(|t| match &t.value {
+        Task::AcmeRenewal(task) if task.domain_id == domain.raw() => Some(&task.status),
+        _ => None,
+    });
+    match status {
+        Some(TaskStatus::Pending(_)) => Order::Running,
+        Some(TaskStatus::Retry(s) | TaskStatus::Stalled(s)) => Order::Failed(s.failure_reason.clone()),
+        Some(TaskStatus::Failed(s)) => Order::Failed(s.failure_reason.clone()),
+        None => Order::None,
+    }
+}
+
+/// The certificate for the names Stalwart answers under each domain but the
+/// hostname's: `autoconfig` and `autodiscover`, with which mail apps set
+/// themselves up, and `mta-sts`.
+fn check_setup_certificates(cfg: &Config, s: &Stalwart, o: &Observed, r: &mut Report) {
+    let manual = manual_certificates(cfg, &o.domains);
+    let harm =
+        "Mail apps can't set themselves up from an address there, and other servers can't read its MTA-STS policy. Mail still arrives.";
+    let mut tasks = None;
+    for zone in cfg.domains.iter().filter(|d| Some(*d) != host_domain(cfg)) {
+        // `check` reports a domain missing from Stalwart on its own line.
+        let Some(domain) = find_domain(&o.domains, zone) else { continue };
+        let title = format!("{zone} has no certificate for mail setup");
+        let waits = |r: &mut Report| {
+            r.push(Level::Wait, "stalwart", format!("{zone}: the mail setup certificate waits until resolvers see this server's nameservers"))
+                .help(format!("{zone}'s mail setup certificate waits for its nameservers"), format!("Resolvers don't see this server as {zone}'s nameserver yet. That can take up to a day after changing nameservers at the registrar."));
+        };
+        if manual.iter().any(|(z, _)| *z == zone) {
+            if acme::delegated(cfg, zone) {
+                r.check(
+                    false,
+                    "stalwart",
+                    format!("{zone}: mail certificates are not ordered automatically; `posthold apply` turns it on"),
+                )
+                .help(title, harm)
+                .fix(Fix::run("posthold apply"));
+            } else {
+                waits(r);
+            }
+            continue;
+        }
+        let why = match probe::tls_chain(&Service::Imaps.local().to_string(), &format!("autoconfig.{zone}")) {
+            Ok((chain, Ok(()))) => match acme::parse_der(&chain[0]) {
+                Ok(info) => {
+                    let now = acme::now();
+                    let ok = now < info.overdue_after();
+                    let note = if ok { "" } else { "; Stalwart's renewal is failing, see `journalctl -u stalwart`" };
+                    r.check(ok, "stalwart", format!("mail setup certificate for {zone}, {} days left{note}", info.days_left(now)))
+                        .help(format!("{zone}'s mail setup certificate is not renewing"), harm)
+                        .fix(Fix::run("journalctl -u stalwart"));
+                    continue;
+                }
+                Err(e) => e,
+            },
+            Ok((_, Err(e))) | Err(e) => e,
+        };
+        if !acme::delegated(cfg, zone) {
+            waits(r);
+            continue;
+        }
+        let tasks = tasks.get_or_insert_with(|| s.get::<Task>());
+        let why = match tasks.as_deref().map(|tasks| order(tasks, domain.id)) {
+            Ok(Order::Running) => {
+                r.push(Level::Wait, "stalwart", format!("{zone}: the mail setup certificate is being ordered"))
+                    .help(format!("{zone}'s mail setup certificate is being ordered"), "It usually takes a few minutes.");
+                continue;
+            }
+            Ok(Order::Failed(reason)) => reason.split_whitespace().collect::<Vec<_>>().join(" "),
+            Ok(Order::None) => why,
+            Err(e) => e.clone(),
+        };
+        r.check(false, "stalwart", format!("{zone} has no trusted mail setup certificate ({why}); see `journalctl -u stalwart`"))
+            .help(title, harm)
+            .fix(Fix::run("journalctl -u stalwart"));
+    }
+}
+
 // ---------- the rest, apply and check ----------
 
 /// Services Stalwart advertises (SRV records, autoconfig) that Posthold does not
@@ -896,7 +1011,7 @@ pub fn stalwart(cfg: &Config, report: &mut ApplyReport) -> Result<()> {
     }
     // Again, with the ones just created.
     let domains = s.get::<Domain>()?;
-    stalwart_certificate(cfg, &s, &domains, report)?;
+    stalwart_certificates(cfg, &s, &domains, report)?;
     panel_client(cfg, &s, report)?;
     apply_postmasters(cfg, &s, &domains, report)?;
 
@@ -1030,6 +1145,7 @@ pub(super) fn check(cfg: &Config, s: &Stalwart, r: &mut Report) -> Result<()> {
     check_dkim(cfg, &o, r);
     check_outbound(cfg, &o, r);
     check_stalwart_certificate(cfg, s, &o, r);
+    check_setup_certificates(cfg, s, &o, r);
 
     // Blocklists: a listing is a warning, since most receivers still accept the mail.
     let mut clear = Vec::new();
@@ -1269,15 +1385,40 @@ mod tests {
     }
 
     #[test]
-    fn automatic_certificates_need_no_change() {
+    fn every_domain_gets_automatic_certificates() {
         let cfg = config();
-        // Only the hostname's domain counts.
         let mut domains = [domain("c", "example.com", "b", None), domain("d", "example.org", "b", None)];
-        domains[0].value.certificate_management = CertificateManagement::Automatic(CertificateManagementProperties {
+        let manual = |domains: &[Obj<Domain>]| -> Vec<String> {
+            manual_certificates(&cfg, domains).into_iter().map(|(zone, id)| format!("{zone} {id}")).collect()
+        };
+        assert_eq!(manual(&domains), ["example.com c", "example.org d"]);
+        let automatic = CertificateManagement::Automatic(CertificateManagementProperties {
             acme_provider_id: id::<AcmeProvider>("b").raw(),
             subject_alternative_names: Default::default(),
         });
-        assert_eq!(manual_certificates(&cfg, &domains), None);
-        assert_eq!(manual_certificates(&cfg, &[]), None);
+        domains[0].value.certificate_management = automatic.clone();
+        assert_eq!(manual(&domains), ["example.org d"]);
+        domains[1].value.certificate_management = automatic;
+        assert_eq!(manual(&domains), [""; 0]);
+        // One Stalwart does not have yet is created first.
+        assert_eq!(manual(&[]), [""; 0]);
+    }
+
+    #[test]
+    fn an_order_is_running_until_a_try_fails() {
+        let task = |at: &str, kind: &str, domain: &str, status: serde_json::Value| -> Obj<Task> {
+            obj(at, serde_json::from_value(json!({ "@type": kind, "domainId": domain, "status": status })).unwrap())
+        };
+        let failed = |kind: &str| json!({ "@type": kind, "failureReason": "CAA prevents issuance" });
+        let tasks = [
+            task("b", "DkimManagement", "c", failed("Stalled")),
+            task("c", "AcmeRenewal", "c", json!({ "@type": "Pending" })),
+            task("d", "AcmeRenewal", "d", failed("Retry")),
+            task("e", "AcmeRenewal", "e", failed("Failed")),
+        ];
+        assert_eq!(order(&tasks, id("c")), Order::Running);
+        assert_eq!(order(&tasks, id("d")), Order::Failed("CAA prevents issuance".into()));
+        assert_eq!(order(&tasks, id("e")), Order::Failed("CAA prevents issuance".into()));
+        assert_eq!(order(&tasks, id("f")), Order::None);
     }
 }

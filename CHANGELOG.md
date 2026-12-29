@@ -7,6 +7,12 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.23] - 2026-12-29
+
+### Fixed
+
+- Every domain now gets a certificate for mail setup, not only the one the server's name is in. Without it, mail apps could not set themselves up from an address in the other domains, and other servers could not read those domains' MTA-STS policy. The first `apply` orders the missing ones; a new domain waits until its nameservers point here, and the hourly renewal orders it then. `check` has a line for each.
+
 ## [0.0.22] - 2026-12-29
 
 ### Changed
@@ -252,7 +258,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.22...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.23...HEAD
+[0.0.23]: https://github.com/zkanda/posthold/compare/v0.0.22...v0.0.23
 [0.0.22]: https://github.com/zkanda/posthold/compare/v0.0.21...v0.0.22
 [0.0.21]: https://github.com/zkanda/posthold/compare/v0.0.20...v0.0.21
 [0.0.20]: https://github.com/zkanda/posthold/compare/v0.0.19...v0.0.20
