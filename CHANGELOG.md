@@ -7,6 +7,8 @@ request renames that section to the new version.
 
 ## [Unreleased]
 
+## [0.0.24] - 2026-12-29
+
 ### Added
 
 - `install` and `restore` turn off SSH password sign-in when root already has an SSH key. Without a key they leave it on and say so.
@@ -273,7 +275,8 @@ request renames that section to the new version.
 ### Added
 - `posthold install`, `apply`, `check` and `migrate`, with Stalwart for mail and Knot for DNS.
 
-[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.23...HEAD
+[Unreleased]: https://github.com/zkanda/posthold/compare/v0.0.24...HEAD
+[0.0.24]: https://github.com/zkanda/posthold/compare/v0.0.23...v0.0.24
 [0.0.23]: https://github.com/zkanda/posthold/compare/v0.0.22...v0.0.23
 [0.0.22]: https://github.com/zkanda/posthold/compare/v0.0.21...v0.0.22
 [0.0.21]: https://github.com/zkanda/posthold/compare/v0.0.20...v0.0.21
